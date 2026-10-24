@@ -205,7 +205,10 @@ public sealed class AotStage5B4B1ContractTests
             "ItemsSource=\"{x:Bind CustomRules, Mode=OneWay}\"",
             xaml,
             StringComparison.Ordinal);
-        Assert.Equal(33, CountOccurrences(bindableViewModel, "nameof("));
+        // 39 = upstream 1.5.9's 33 nameof bindings plus the fork's six
+        // frame-rate/title-alignment raiseProperty surfaces kept by the
+        // merge (widgetAnimationFrameRate, widgetTitleAlignment chain).
+        Assert.Equal(39, CountOccurrences(bindableViewModel, "nameof("));
         Assert.Contains("nameof(AvailableAutoStartModeOptions)", bindableViewModel, StringComparison.Ordinal);
         // Batch 50: the performance section (and the General section's
         // inline preset combo + attachment-storage combo) bind through the
@@ -334,8 +337,8 @@ public sealed class AotStage5B4B1ContractTests
         string baseline = ReadRepositoryFile("tests/DeskBox.Tests/JsonSerializationBaselineContractTests.cs");
         string source = ReadRepositoryFile("src/DeskBox/App.AotManagedUiSmoke.cs");
 
-        Assert.Contains("Assert.Equal(41, actual.Count);", baseline, StringComparison.Ordinal);
-        Assert.Contains("Assert.Equal(96, actual.Values.Sum());", baseline, StringComparison.Ordinal);
+        Assert.Contains("Assert.Equal(42, actual.Count);", baseline, StringComparison.Ordinal);
+        Assert.Contains("Assert.Equal(99, actual.Values.Sum());", baseline, StringComparison.Ordinal);
         Assert.Contains("\"src/DeskBox/App.AotManagedUiSmoke.cs\"", baseline, StringComparison.Ordinal);
         Assert.Equal(1, CountOccurrences(source, "JsonSerializer.Serialize("));
     }
@@ -350,8 +353,7 @@ public sealed class AotStage5B4B1ContractTests
         // Pin the semantics, not the literal: the launcher rejects any audit
         // summary whose profile/schema version differs from what it requires,
         // so the two scripts must declare the same numbers. Extracting both
-        // and comparing them catches a bump that lands on only one side —
-        // pinning each literal separately cannot.
+        // and comparing them catches a bump that lands on only one side 鈥?        // pinning each literal separately cannot.
         var auditProfileMatch = System.Text.RegularExpressions.Regex.Match(
             audit, @"\$auditProfileVersion\s*=\s*(\d+)");
         var requiredProfileMatch = System.Text.RegularExpressions.Regex.Match(
@@ -390,12 +392,12 @@ public sealed class AotStage5B4B1ContractTests
         Assert.Contains("stage5B4B1RequiredCommandXamlPatterns", audit, StringComparison.Ordinal);
         Assert.Contains("stage5B4B1RequiredCapsuleCommandXamlPatterns", audit, StringComparison.Ordinal);
         Assert.Contains("stage5B4B1RequiredCapsuleCodeBehindPatterns", audit, StringComparison.Ordinal);
-        Assert.Contains("stage5B4B1ExpectedBindableViewModelPropertyCount = 33", audit, StringComparison.Ordinal);
+        Assert.Contains("stage5B4B1ExpectedBindableViewModelPropertyCount = 39", audit, StringComparison.Ordinal);
         Assert.Contains("stage5B4B1RequiredSmokeScriptPatterns", audit, StringComparison.Ordinal);
         Assert.Contains("stage5B4B1MissingRoutePatterns", audit, StringComparison.Ordinal);
         Assert.Contains("stage5B4B1UnsafeMutationPatterns", audit, StringComparison.Ordinal);
         Assert.Contains("stage5B4B1SourceWarningMessages", audit, StringComparison.Ordinal);
-        Assert.Contains("stage5B4B1ExpectedWmc1510Count = 796", audit, StringComparison.Ordinal);
+        Assert.Contains("stage5B4B1ExpectedWmc1510Count = 808", audit, StringComparison.Ordinal);
     }
 
     private static int CountOccurrences(string value, string token)

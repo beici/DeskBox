@@ -57,12 +57,23 @@ public sealed class AppSettingsFacadeNarrowingContractTests
         // transition style; additive, absent files deserialize to Auto).
         // +1 = musicHideTimelineWhenUnavailable (music timeline-row hiding;
         // additive, absent files deserialize to the hide default true).
+        // +1 = fullyElevatedNoticeAcknowledgedUtcTicks (one-time
+        // fully-elevated-desktop notice ack; nullable, additive — absent
+        // files deserialize as null, carried by Migration_14_To_15).
+        // +2 = showReleaseNotesAfterUpdate + lastRunVersion (post-update
+        // release-notes window; additive — absent files deserialize to the
+        // show default true and a null previous version, which the policy
+        // treats as "first observed run, stamp silently").
+        // +2 = autoDownloadUpdates + showUpdateToastNotification (background
+        // auto-download and update toasts; additive — both deserialize to
+        // the enabled default true).
         // +2 = the two fork-only WidgetShell passthroughs this merge keeps
         // (widgetTitleAlignment, widgetAnimationFrameRate; both delegate to
-        // WidgetShellSettingsSlice). Upstream's batch-51 level is 238; the
-        // merged facade is 240, which is also what
-        // SettingsSliceOwnershipContractTests re-derives for this tree.
-        Assert.Equal(240, Passthroughs.Length);
+        // WidgetShellSettingsSlice). Upstream's batch-51 level is 238 and
+        // its 1.5.9 additions bring it to 243; the merged facade is 245,
+        // which is also what SettingsSliceOwnershipContractTests re-derives
+        // for this tree.
+        Assert.Equal(245, Passthroughs.Length);
         Assert.Equal(13, SliceAccessors.Length);
     }
 
@@ -70,7 +81,7 @@ public sealed class AppSettingsFacadeNarrowingContractTests
     public void EveryPassthrough_IsAFrozenSchemaMember_AndViceVersa()
     {
         // The facade IS the schema: with the WhenWritingNull member forced on,
-        // the serialized member set is exactly schemaVersion plus the 240
+        // the serialized member set is exactly schemaVersion plus the 245
         // passthrough wire names (camelCase unless a JsonPropertyName
         // overrides it). This proves there is no dead passthrough sitting
         // outside the wire, and no wire member without a passthrough owner.
@@ -80,8 +91,8 @@ public sealed class AppSettingsFacadeNarrowingContractTests
         expected.Add("schemaVersion");
         Assert.True(
             SerializedMemberNames.SetEquals(expected),
-            "Serialized member set must equal schemaVersion + the 240 passthrough wire names.");
-        Assert.Equal(241, SerializedMemberNames.Count);
+            "Serialized member set must equal schemaVersion + the 245 passthrough wire names.");
+        Assert.Equal(246, SerializedMemberNames.Count);
     }
 
     [Fact]

@@ -60,14 +60,14 @@ public sealed class AotStage4D1BContractTests
         // expectation tracks the seven surviving tag/property pairs only.
         IReadOnlyDictionary<string, int> usages = ReadLocalizedXamlUsages();
         Assert.Equal(7, usages.Count);
-        Assert.Equal(223, usages["toolkit:SettingsCard|HeaderKey"]);
-        Assert.Equal(190, usages["toolkit:SettingsCard|DescriptionKey"]);
+        Assert.Equal(226, usages["toolkit:SettingsCard|HeaderKey"]);
+        Assert.Equal(193, usages["toolkit:SettingsCard|DescriptionKey"]);
         Assert.Equal(37, usages["toolkit:SettingsExpander|HeaderKey"]);
         Assert.Equal(23, usages["toolkit:SettingsExpander|DescriptionKey"]);
         Assert.Equal(2, usages["TextBox|HeaderKey"]);
         Assert.Equal(6, usages["InfoBar|HeaderKey"]);
         Assert.Equal(6, usages["InfoBar|DescriptionKey"]);
-        Assert.Equal(487, usages.Values.Sum());
+        Assert.Equal(493, usages.Values.Sum());
     }
 
     [Fact]
@@ -75,7 +75,7 @@ public sealed class AotStage4D1BContractTests
     {
         string script = ReadRepositoryFile("scripts/publish-aot-audit.ps1");
 
-        Assert.Contains("$auditProfileVersion = 64", script, StringComparison.Ordinal);
+        Assert.Contains("$auditProfileVersion = 65", script, StringComparison.Ordinal);
         Assert.Contains("schemaVersion = 55", script, StringComparison.Ordinal);
         Assert.Contains("stage4D1BWarningMessages", script, StringComparison.Ordinal);
         Assert.Contains("QuickCaptureSurfaceContent.xaml.cs", script, StringComparison.Ordinal);

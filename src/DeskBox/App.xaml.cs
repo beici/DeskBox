@@ -2,6 +2,7 @@
 
 using CommunityToolkit.Mvvm.Input;
 using DeskBox.Controls.WidgetContents;
+using DeskBox.Core.Persistence;
 using DeskBox.Features.Todo;
 using DeskBox.Features.Search;
 using DeskBox.Features.Backup;
@@ -11,6 +12,10 @@ using DeskBox.Models;
 using DeskBox.Platform;
 using DeskBox.Services;
 using DeskBox.Views;
+// App carries DI instance members named Services and AppUpdateService, which
+// shadow the DeskBox.Services.AppUpdateService class name inside this file;
+// static calls go through this alias.
+using AppUpdateServiceStatic = DeskBox.Services.AppUpdateService;
 using System.Diagnostics;
 using H.NotifyIcon;
 using H.NotifyIcon.Core;
@@ -126,6 +131,25 @@ public partial class App : Application
     private string? _onboardingRaisedFileWidgetId;
     internal event Action<int>? OnboardingFileImportCompleted;
     private ElevationNoticeWindow? _elevationNoticeWindow;
+    private RecoveryOfferWindow? _recoveryOfferWindow;
+    private RecoveryOfferStore? _recoveryOfferStore;
+    private bool _recoveryOfferShownThisSession;
+    private bool _recoveryOfferInFlight;
+    private DateTimeOffset? _lastSnapshotPausedReminderAtUtc;
+    private RecoveryOfferOutcome _lastRecoveryOfferOutcome = RecoveryOfferOutcome.NotOffered;
+    private readonly DateTimeOffset _startupProcessStartUtc =
+        new DateTimeOffset(Process.GetCurrentProcess().StartTime).ToUniversalTime();
+
+    internal RecoveryOfferStore RecoveryOfferStore =>
+        _recoveryOfferStore ??= new RecoveryOfferStore();
+
+    /// <summary>
+    /// Wipe-recovery detection, offer and snapshot suppression stay off
+    /// development data roots: smoke harnesses and portable runs deliberately
+    /// start without settings and their snapshots are test fixtures.
+    /// </summary>
+    internal bool IsWipeRecoveryEligible =>
+        !DeskBoxDataPathService.Current.IsDevelopmentRoot;
     internal event Action<bool>? OnboardingWidgetsVisibilityChanged;
 
     /// <summary>
@@ -184,7 +208,9 @@ public partial class App : Application
     private SearchResultActionService? _searchActionService;
     private bool _widgetsRaisedFromTray;
     private bool _hasUpdateAvailable;
-    private bool _updateNotificationShown;
+    private string? _updateNotificationShownVersion;
+    private string? _updateReadyNotificationShownVersion;
+    private ReleaseNotesWindow? _appReleaseNotesWindow;
     private DateTimeOffset _lastSettingsPersistenceNotificationAt = DateTimeOffset.MinValue;
     private string _availableUpdateVersion = string.Empty;
     private int _externalStateRecoveryScheduled;
@@ -194,6 +220,14 @@ public partial class App : Application
     private DateTimeOffset? _lastBareExternalActivationAtUtc;
     private readonly bool _processStartupLaunchDetected;
     private readonly StartupElevationAssessment _startupElevationAssessment = new(false, false, false, false);
+
+    /// <summary>
+    /// Cached launch-time elevation snapshot. Same-level fully-elevated
+    /// sessions read <see cref="ShellIntegrityMismatch.None"/> here; surface
+    /// code uses the mismatch leg to tell "drag-in is blocked" (app above
+    /// shell) apart from same-level sessions where drag-in works.
+    /// </summary>
+    internal StartupElevationAssessment StartupElevation => _startupElevationAssessment;
     private bool _cloudBackupUnverifiedToastShown;
 
     public static new App Current => (App)Application.Current;
@@ -452,6 +486,16 @@ public partial class App : Application
         SettingsService.PersistenceFailed += OnSettingsPersistenceFailed;
         DataBackupService = Services.GetRequiredService<DeskBoxDataBackupService>();
         DataBackupService.AutomaticSnapshotFallbackDetected += OnAutomaticBackupFallbackDetected;
+        // While a wipe-recovery decision is pending, scheduled automatic
+        // snapshots stay paused so the fresh-default profile cannot evict the
+        // pre-wipe snapshots the offer restores from.
+        DataBackupService.SetRecoveryOfferPauseProbe(
+            () => RecoveryOfferStore.TryRead() is not null);
+        // The pending offer's referenced snapshot survives retention pruning
+        // (without consuming a slot) so manual backups during the pending
+        // window cannot evict the archive the offer restores from.
+        DataBackupService.SetRecoverySnapshotRetentionPin(
+            () => RecoveryOfferStore.TryRead()?.SnapshotPath);
         CloudBackupService = Services.GetRequiredService<CloudBackupService>();
         CloudBackupService.BackupRunCompleted += OnCloudBackupRunCompleted;
         _ = LegacySearchIndexCleanupService.TryCleanup();
@@ -1143,6 +1187,13 @@ public partial class App : Application
             await RunOptionalStartupStepAsync(
                 "apply-pending-restore",
                 async () => restoreResult = await DataBackupService.ApplyPendingRestoreAsync());
+            if (restoreResult.Kind == DeskBoxRestoreApplyKind.Full && restoreResult.Succeeded)
+            {
+                // A completed restore answers the wipe-recovery question by
+                // definition; a marker carried in through an archive written
+                // before the exclusion existed must not re-offer it.
+                await RecoveryOfferStore.ClearAsync();
+            }
             bool hadSettingsBeforeStartup = File.Exists(Path.Combine(
                 DeskBoxDataPathService.Current.DataDirectory,
                 "settings.json"));
@@ -1158,8 +1209,32 @@ public partial class App : Application
             _backupRuntime = new BackupRuntime(
                 new BackupBackend(SettingsService, DataBackupService, CloudBackupService),
                 new DispatcherBackupTimer(UiDispatcherQueue),
-                completion => Log($"[BackupRuntime] kind={completion.Kind} scheduled={completion.Scheduled} " +
-                    $"outcome={completion.Outcome}" + (completion.Error is null ? string.Empty : $" error={completion.Error}")));
+                completion =>
+                {
+                    string line = $"[BackupRuntime] kind={completion.Kind} scheduled={completion.Scheduled} " +
+                        $"outcome={completion.Outcome}" + (completion.Error is null ? string.Empty : $" error={completion.Error}");
+                    // Skipped (not due / not configured), AlreadyRunning and the
+                    // shutdown-time Canceled are the per-minute routine: two
+                    // lines every tick would dominate the log. Succeeded and
+                    // Failed are real events.
+                    if (completion.Outcome is DeskBox.Contracts.BackupOutcome.Skipped
+                        or DeskBox.Contracts.BackupOutcome.AlreadyRunning
+                        or DeskBox.Contracts.BackupOutcome.Canceled)
+                    {
+                        LogVerbose(line);
+                        // A skip while the recovery decision is pending is the
+                        // pause doing its job; make sure the user knows the
+                        // pause exists (at most one reminder per day).
+                        if (completion.Outcome == DeskBox.Contracts.BackupOutcome.Skipped)
+                        {
+                            ScheduleSnapshotPausedReminderIfNeeded();
+                        }
+
+                        return;
+                    }
+
+                    Log(line);
+                });
             // The snapshot copy tolerates concurrent writers (per-file length
             // and write-time stability checks with retries), so it runs
             // alongside the early startup phases instead of gating the tray,
@@ -1175,6 +1250,15 @@ public partial class App : Application
             // a foreign account's directory tree under permissive ACLs). The
             // pre-restore safety archive from the apply already protects this
             // state; the next launch snapshots with rebased options.
+            // Phase 1: Load settings (must complete first). The task is
+            // created ahead of the snapshot task below so the snapshot's
+            // wipe gate can await it and key on the load outcome
+            // deterministically — the gate must see DefaultsAfterFailure,
+            // which only exists after the load.
+            MarkStartupProgress();
+            Task settingsLoadTask = RunCriticalStartupStepAsync(
+                "settings-load",
+                () => SettingsService.LoadAsync());
             bool skipStartupAutomaticSnapshot = PostRestoreRecoveryPolicy
                 .ShouldSkipStartupScheduledSnapshot(restoreResult.Kind, restoreResult.Succeeded);
             Task startupAutomaticSnapshotTask = RunOptionalStartupStepAsync(
@@ -1188,12 +1272,30 @@ public partial class App : Application
                         return;
                     }
 
+                    // A defaults launch (missing settings, or settings that
+                    // failed to load) with surviving recovery snapshots is the
+                    // wipe signature: snapshotting now archives the defaults
+                    // this session created, pollutes the candidate pool and
+                    // starts evicting the pre-wipe snapshots the offer exists
+                    // to serve. The recovery marker is written later in the
+                    // pipeline, so the service-level pause cannot cover this
+                    // first snapshot; later launches pause through the probe.
+                    await settingsLoadTask;
+                    if (IsWipeRecoveryEligible &&
+                        (SettingsService.LastLoadRecoveryState
+                            is SettingsLoadRecoveryState.DefaultsForMissingFile
+                            or SettingsLoadRecoveryState.DefaultsAfterFailure) &&
+                        await DataBackupService.HasRecoverySnapshotNotAfterAsync(_startupProcessStartUtc))
+                    {
+                        Log("[DataBackup] Skipped the startup automatic snapshot: settings started from " +
+                            $"defaults ({SettingsService.LastLoadRecoveryState}) but pre-existing recovery " +
+                            "snapshots survive; keeping the recovery offer's candidate pool clean.");
+                        return;
+                    }
+
                     await _backupRuntime.RunScheduledLocalAsync();
                 });
-
-            // Phase 1: Load settings (must complete first)
-            MarkStartupProgress();
-            await RunCriticalStartupStepAsync("settings-load", () => SettingsService.LoadAsync());
+            await settingsLoadTask;
             // Runs only on the launch that applied a full restore, before the
             // backup options refresh below so a rebased snapshot folder is the
             // one this session uses. The await is accepted because restore
@@ -1300,9 +1402,17 @@ public partial class App : Application
             var localizationService = LocalizationService;
 
             // Parallel: theme refresh only. Clipboard event subscription must stay on the UI thread.
+            // RunAsync keeps the refresh on the UI thread (inline while the
+            // dispatcher is idle here, enqueued once startup starts awaiting);
+            // the old Task.Run hop made ThemeService's off-thread tripwire
+            // fire on every single launch.
             Task themeTask = RunOptionalStartupStepAsync(
                 "theme-refresh",
-                () => Task.Run(() => themeService.RefreshAppearance()));
+                () => DeskBox.Platform.UiDispatch.RunAsync(() =>
+                {
+                    themeService.RefreshAppearance();
+                    return Task.CompletedTask;
+                }));
             RunOptionalStartupStep("quick-capture-clipboard", () => RefreshQuickCaptureClipboardService());
 
             // Parallel: independent UI setup. The tray is the lifeline: once its
@@ -1469,17 +1579,81 @@ public partial class App : Application
             {
                 RunOptionalStartupStep("storage-unavailable-notification", ShowManagedStorageUnavailableNotification);
             }
-            if (!hadSettingsBeforeStartup ||
-                SettingsService.LastLoadRecoveryState == SettingsLoadRecoveryState.DefaultsAfterFailure)
+            if (IsWipeRecoveryEligible &&
+                (!hadSettingsBeforeStartup ||
+                 SettingsService.LastLoadRecoveryState == SettingsLoadRecoveryState.DefaultsAfterFailure))
             {
                 await RunOptionalStartupStepAsync("recovery-snapshot-notification", async () =>
+                {
+                    RecoverySnapshotCandidate? wipeRecoveryCandidate = null;
+                    try
+                    {
+                        wipeRecoveryCandidate = await DataBackupService
+                            .GetLatestValidRecoverySnapshotAsync(_startupProcessStartUtc);
+                    }
+                    catch (Exception ex)
+                    {
+                        // The wipe is only detectable on this single launch; a
+                        // transient enumeration failure must not escalate into
+                        // a lost offer — fall through to the legacy toast and
+                        // leave the settings-page restore entry as the net.
+                        Log($"[RecoveryOffer] Candidate detection failed: {ex.Message}");
+                    }
+
+                    if (wipeRecoveryCandidate is not null)
+                    {
+                        // The toast is one-shot and easy to miss, and the next
+                        // boot loads the just-written defaults as Primary — the
+                        // wipe stops being detectable. The marker keeps the
+                        // offer alive until the user answers it.
+                        await RecoveryOfferStore.WriteAsync(new RecoveryOfferMarker(
+                            wipeRecoveryCandidate.Path,
+                            wipeRecoveryCandidate.CreatedAtUtc,
+                            wipeRecoveryCandidate.AppVersion,
+                            wipeRecoveryCandidate.WidgetCount,
+                            DateTimeOffset.UtcNow));
+                        Log(
+                            "[RecoveryOffer] Configuration wipe detected with a surviving recovery " +
+                            $"snapshot ('{wipeRecoveryCandidate.Path}', {wipeRecoveryCandidate.WidgetCount} " +
+                            "widgets); offer armed for the next interactive activation.");
+                    }
+
                     ShowRecoverySnapshotAvailableNotification(
-                        await DataBackupService.GetLatestRecoverySnapshotAsync()));
+                        wipeRecoveryCandidate is null
+                            ? await DataBackupService.GetLatestRecoverySnapshotAsync()
+                            : ToRecoverySnapshotInfo(wipeRecoveryCandidate));
+                });
+            }
+
+            // The recovery offer precedes the first-run flows it gates: an
+            // interactive launch must not walk a wipe victim through onboarding
+            // and a default widget before the restore question is answered.
+            // Unattended launches defer the whole block — the offer surfaces on
+            // the first external activation instead.
+            RecoveryOfferOutcome recoveryOfferOutcome = RecoveryOfferOutcome.NotOffered;
+            if (!IsStartupMode && !IsShuttingDown)
+            {
+                recoveryOfferOutcome = await ShowRecoveryOfferIfNeededAsync();
+                if (recoveryOfferOutcome == RecoveryOfferOutcome.RestoreScheduled)
+                {
+                    return;
+                }
+            }
+
+            // A restore may also have been scheduled from an activation that
+            // ran during the startup's own activation initialization; either
+            // way the process is shutting down and first-run flows must not
+            // run inside it.
+            if (IsShuttingDown)
+            {
+                return;
             }
 
             await RunOptionalStartupStepAsync(
                 "initial-file-widget-setup",
-                () => EnsureInitialFileWidgetSetupAsync(isInteractiveLaunch: !IsStartupMode));
+                () => EnsureInitialFileWidgetSetupAsync(
+                    isInteractiveLaunch: !IsStartupMode,
+                    allowDefaultAfterRecoveryFailure: recoveryOfferOutcome == RecoveryOfferOutcome.FreshStart));
             await RunOptionalStartupStepAsync(
                 "managed-storage-desktop-shortcut",
                 () => ManagedStorageDesktopShortcutService.SyncAsync());
@@ -1528,6 +1702,10 @@ public partial class App : Application
             await RunOptionalStartupStepAsync(
                 "onboarding",
                 () => EnsureOnboardingAsync(isInteractiveLaunch: !IsStartupMode));
+
+            RunOptionalStartupStep(
+                "release-notes-after-update",
+                () => ShowReleaseNotesAfterUpdateOnce());
 
             RunOptionalStartupStep("background-update-check", ScheduleBackgroundUpdateCheck);
             RunOptionalStartupStep("diagnostics-service", () =>
@@ -2168,7 +2346,8 @@ public partial class App : Application
             {
                 _hookHealthWatchdog = new HookHealthWatchdog(
                     UiDispatcherQueue,
-                    static message => Log(message));
+                    static message => Log(message),
+                    static message => LogVerbose(message));
                 _hookHealthWatchdog.Watch(() => GlobalHotkeyService);
                 _hookHealthWatchdog.Watch(() => _searchHotkeyService);
                 _hookHealthWatchdog.Watch(() => DesktopDoubleClickActivationService);
@@ -2290,12 +2469,50 @@ public partial class App : Application
             return;
         }
 
-        _ = Task.Run(async () =>
+        _ = Task.Run(() => BackgroundUpdateCheckLoopAsync(
+            IsStartupMode ? TimeSpan.FromSeconds(45) : TimeSpan.FromSeconds(12)));
+    }
+
+    /// <summary>
+    /// Periodic update-check loop: a definitive answer waits a day, a failed
+    /// or inconclusive check retries in two hours. The wait targets a
+    /// wall-clock deadline and recomputes the remaining delay after every
+    /// wake because timers pause while the system sleeps — a blind
+    /// full-interval delay would silently stretch across suspend.
+    /// </summary>
+    private async Task BackgroundUpdateCheckLoopAsync(TimeSpan initialDelay)
+    {
+        DateTimeOffset nextCheckAt = DateTimeOffset.Now + initialDelay;
+        while (!IsShuttingDown)
         {
+            while (!IsShuttingDown)
+            {
+                TimeSpan remaining = nextCheckAt - DateTimeOffset.Now;
+                if (remaining <= TimeSpan.Zero)
+                {
+                    break;
+                }
+
+                await Task.Delay(remaining);
+            }
+
+            if (IsShuttingDown)
+            {
+                return;
+            }
+
+            // Re-read the toggle every cycle: turning auto-check off stops
+            // the loop for this session; the next launch reschedules it.
+            if (!SettingsService.Settings.AutoCheckForUpdates)
+            {
+                return;
+            }
+
+            AppUpdateCheckStatus? status = null;
             try
             {
-                await Task.Delay(IsStartupMode ? TimeSpan.FromSeconds(45) : TimeSpan.FromSeconds(12));
                 var result = await AppUpdateService.CheckForUpdatesAsync();
+                status = result.Status;
                 SettingsService.Settings.LastUpdateCheckAt = DateTimeOffset.Now;
                 SettingsService.SaveDebounced(notifySubscribers: false);
 
@@ -2312,7 +2529,136 @@ public partial class App : Application
             {
                 Log($"[Update] Background check crashed: {ex}");
             }
-        });
+
+            nextCheckAt = DateTimeOffset.Now + BackgroundUpdateCheckPolicy.GetDelayUntilNextCheck(status);
+        }
+    }
+
+    /// <summary>
+    /// Opens the release-notes window once per observed version change (the
+    /// PowerToys What's-New pattern). The marker is stamped unconditionally
+    /// on the first interactive run of a version, so a suppressed,
+    /// offline-failed, or instantly-closed showing never repeats on later
+    /// launches. Unattended (logon-time) launches defer without stamping,
+    /// leaving the window for the first interactive launch — the updater's
+    /// relaunch is interactive, so right after an update the window shows,
+    /// and an external activation of a still-running startup instance counts
+    /// as that first interactive launch (it cannot re-enter the startup
+    /// pipeline, so the activation hook calls this with
+    /// <paramref name="isInteractiveActivation"/>).
+    /// </summary>
+    private void ShowReleaseNotesAfterUpdateOnce(bool isInteractiveActivation = false)
+    {
+        if ((!isInteractiveActivation && IsStartupMode) || IsShuttingDown)
+        {
+            return;
+        }
+
+        string currentVersion = AppUpdateServiceStatic.GetCurrentAppVersion();
+        try
+        {
+            if (ReleaseNotesAfterUpdatePolicy.ShouldShowWindow(
+                    SettingsService.Settings.ShowReleaseNotesAfterUpdate,
+                    SettingsService.Settings.HasCompletedOnboarding,
+                    SettingsService.Settings.LastRunVersion,
+                    currentVersion))
+            {
+                OpenAppReleaseNotesWindow(currentVersion);
+            }
+        }
+        catch (Exception ex)
+        {
+            Log($"[Update] Post-update release notes failed: {ex.Message}");
+        }
+        finally
+        {
+            SettingsService.Settings.LastRunVersion = currentVersion;
+            SettingsService.SaveDebounced(notifySubscribers: false);
+        }
+    }
+
+    private void OpenAppReleaseNotesWindow(string version)
+    {
+        if (IsShuttingDown)
+        {
+            return;
+        }
+
+        try
+        {
+            if (_appReleaseNotesWindow is null)
+            {
+                var window = new ReleaseNotesWindow(
+                    manifest: null,
+                    version,
+                    ThemeService,
+                    LocalizationService,
+                    manifestLoader: cancellationToken => LoadReleaseNotesManifestForVersionAsync(version, cancellationToken));
+                _appReleaseNotesWindow = window;
+                window.Closed += (_, _) =>
+                {
+                    if (ReferenceEquals(_appReleaseNotesWindow, window))
+                    {
+                        _appReleaseNotesWindow = null;
+                    }
+                };
+            }
+
+            _appReleaseNotesWindow.ShowWindow();
+        }
+        catch (Exception ex)
+        {
+            Log($"[Update] Failed to open release-notes window: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// Resolves notes for one exact version: the published content manifest
+    /// while it still describes that version (locale-aware inline notes, no
+    /// GitHub dependency), otherwise a display-only manifest pointing at the
+    /// GitHub release tag — which the loader converts to the API endpoint and
+    /// seeds the offline disk cache from.
+    /// </summary>
+    private async Task<AppUpdateManifest?> LoadReleaseNotesManifestForVersionAsync(
+        string version,
+        CancellationToken cancellationToken)
+    {
+        var contentManifest = await AppUpdateServiceStatic.FetchContentManifestAsync(cancellationToken);
+        if (contentManifest is not null &&
+            string.Equals(contentManifest.Version.Trim(), version.Trim(), StringComparison.Ordinal))
+        {
+            return contentManifest;
+        }
+
+        return AppUpdateServiceStatic.CreateReleaseNotesOnlyManifest(version);
+    }
+
+    private void ShowUpdateReleaseNotesFromReminder()
+    {
+        // Cold activation (toast clicked after the process exited) has no
+        // reminder state in memory; the About page still carries the notes.
+        if (string.IsNullOrWhiteSpace(_availableUpdateVersion))
+        {
+            OpenAboutSettingsFromTray();
+            return;
+        }
+
+        OpenAppReleaseNotesWindow(_availableUpdateVersion);
+    }
+
+    private async Task RunOneClickUpdateFromToastAsync()
+    {
+        try
+        {
+            if (_settingsWindow is not null)
+            {
+                await _settingsWindow.RunOneClickUpdateFlowAsync();
+            }
+        }
+        catch (Exception ex)
+        {
+            Log($"[Update] Toast-triggered one-click update failed: {ex.Message}");
+        }
     }
 
     internal void RefreshQuickCaptureClipboardService(bool captureCurrent = false)
@@ -2530,8 +2876,25 @@ public partial class App : Application
                      "update",
                      StringComparison.OrdinalIgnoreCase))
         {
-            // Same target as the tray's About entry, without the tray-flyout
-            // close delay the tray path waits out.
+            if (notificationArguments.TryGetValue("action", out string? updateAction))
+            {
+                if (string.Equals(updateAction, "start", StringComparison.OrdinalIgnoreCase))
+                {
+                    // Same target as the tray's About entry, without the
+                    // tray-flyout close delay the tray path waits out; the
+                    // one-click flow then spares the user finding the button.
+                    OpenAboutSettingsFromTray();
+                    _ = RunOneClickUpdateFromToastAsync();
+                    return;
+                }
+
+                if (string.Equals(updateAction, "notes", StringComparison.OrdinalIgnoreCase))
+                {
+                    ShowUpdateReleaseNotesFromReminder();
+                    return;
+                }
+            }
+
             OpenAboutSettingsFromTray();
         }
         else if (notificationArguments.TryGetValue("type", out string? settingsNotificationType) &&
@@ -3132,6 +3495,7 @@ public partial class App : Application
         if (result.IsUpdateAvailable && result.Manifest is not null)
         {
             SetUpdateAvailableReminder(result.Manifest);
+            MaybeAutoDownloadUpdate(result.Manifest);
         }
         else if (result.Status == AppUpdateCheckStatus.UpToDate)
         {
@@ -3141,6 +3505,109 @@ public partial class App : Application
         _settingsWindow?.RefreshUpdateStateFromService();
     }
 
+    /// <summary>
+    /// Background auto-download (the PowerToys downloadUpdatesAutomatically
+    /// flow): after any check that offers an update, download it silently —
+    /// never on a metered connection, never twice at once, never when an
+    /// installer is already on disk. The ready-to-install toast follows.
+    /// </summary>
+    private void MaybeAutoDownloadUpdate(AppUpdateManifest manifest)
+    {
+        string? readyInstaller = AppUpdateService.LastDownloadedInstallerPath;
+        if (!UpdateAutoDownloadPolicy.ShouldAutoDownload(
+                SettingsService.Settings.AutoDownloadUpdates,
+                isDirectInstallerDelivery: !DistributionService.IsMicrosoftStore,
+                isMeteredConnection: UpdateNetworkCostPolicy.IsMeteredConnection(),
+                isDownloadInProgress: AppUpdateService.IsDownloadInProgress,
+                hasReadyInstaller: readyInstaller is not null && File.Exists(readyInstaller)))
+        {
+            return;
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                var result = await AppUpdateService.DownloadUpdateAsync(manifest);
+                if (result.Success)
+                {
+                    Log($"[Update] Auto-download finished: {manifest.Version}");
+                    if (UiDispatcherQueue is { } queue)
+                    {
+                        queue.TryEnqueue(() => SetUpdateReadyToInstallReminder(manifest));
+                    }
+                }
+                else if (result.FailureKind != AppUpdateDownloadFailureKind.Cancelled)
+                {
+                    Log($"[Update] Auto-download failed ({result.FailureKind}): {result.ErrorMessage}");
+                }
+            }
+            catch (Exception ex)
+            {
+                Log($"[Update] Auto-download crashed: {ex.Message}");
+            }
+        });
+    }
+
+    private void SetUpdateReadyToInstallReminder(AppUpdateManifest manifest)
+    {
+        if (IsShuttingDown)
+        {
+            return;
+        }
+
+        _hasUpdateAvailable = true;
+        _availableUpdateVersion = manifest.Version;
+        RefreshTrayMenuText();
+        RefreshTrayToolTipText();
+
+        if (_updateReadyNotificationShownVersion == manifest.Version ||
+            !SettingsService.Settings.ShowUpdateToastNotification)
+        {
+            return;
+        }
+
+        // The settings page shows the downloaded state live; a toast on top
+        // of it would repeat what is already on screen.
+        if (_settingsWindow is { IsVisibleToUser: true })
+        {
+            return;
+        }
+
+        string title = LocalizationService.T("Tray.UpdateAvailableTitle");
+        string message = LocalizationService.Format("Tray.UpdateDownloadedMessage", manifest.Version);
+        var updateNowArguments = new Dictionary<string, string>
+        {
+            ["type"] = "update",
+            ["action"] = "start"
+        };
+        var viewNotesArguments = new Dictionary<string, string>
+        {
+            ["type"] = "update",
+            ["action"] = "notes"
+        };
+        if (_nativeNotificationService?.TryShow(
+                title,
+                message,
+                updateNowArguments,
+                [
+                    new NativeAppNotificationAction(
+                        LocalizationService.T("Tray.UpdateInstallNow"),
+                        updateNowArguments),
+                    new NativeAppNotificationAction(
+                        LocalizationService.T("Tray.UpdateViewNotes"),
+                        viewNotesArguments)
+                ],
+                options: new NativeAppNotificationOptions(
+                    Tag: "update-available",
+                    Group: "update")) != true)
+        {
+            return;
+        }
+
+        _updateReadyNotificationShownVersion = manifest.Version;
+    }
+
     private void SetUpdateAvailableReminder(AppUpdateManifest manifest)
     {
         _hasUpdateAvailable = true;
@@ -3148,7 +3615,11 @@ public partial class App : Application
         RefreshTrayMenuText();
         RefreshTrayToolTipText();
 
-        if (_updateNotificationShown)
+        // One toast per version rather than per process: a re-check that
+        // still sees the same version stays silent, while a genuinely newer
+        // find (relevant once periodic checks exist) may notify again.
+        if (_updateNotificationShownVersion == manifest.Version ||
+            !SettingsService.Settings.ShowUpdateToastNotification)
         {
             return;
         }
@@ -3162,24 +3633,37 @@ public partial class App : Application
             return;
         }
 
-        var updateArguments = new Dictionary<string, string>
+        var openSettingsArguments = new Dictionary<string, string>
         {
             ["type"] = "update"
+        };
+        var updateNowArguments = new Dictionary<string, string>
+        {
+            ["type"] = "update",
+            ["action"] = "start"
+        };
+        var viewNotesArguments = new Dictionary<string, string>
+        {
+            ["type"] = "update",
+            ["action"] = "notes"
         };
         if (_nativeNotificationService?.TryShow(
                 title,
                 message,
-                updateArguments,
+                openSettingsArguments,
                 [
                     new NativeAppNotificationAction(
-                        LocalizationService.T("Tray.UpdateOpenSettings"),
-                        updateArguments)
+                        LocalizationService.T("Tray.UpdateInstallNow"),
+                        updateNowArguments),
+                    new NativeAppNotificationAction(
+                        LocalizationService.T("Tray.UpdateViewNotes"),
+                        viewNotesArguments)
                 ],
                 options: new NativeAppNotificationOptions(
                     Tag: "update-available",
                     Group: "update")) == true)
         {
-            _updateNotificationShown = true;
+            _updateNotificationShownVersion = manifest.Version;
             return;
         }
 
@@ -3200,7 +3684,7 @@ public partial class App : Application
                 respectQuietTime: true,
                 realtime: false,
                 timeout: TimeSpan.FromSeconds(8));
-            _updateNotificationShown = true;
+            _updateNotificationShownVersion = manifest.Version;
         }
         catch (Exception ex)
         {
@@ -3336,11 +3820,40 @@ public partial class App : Application
                     continue;
                 }
 
-                await EnsureInitialFileWidgetSetupAsync(isInteractiveLaunch: true);
+                // The wipe-recovery offer outranks the first-run flows: a wipe
+                // victim must answer the restore question before onboarding or
+                // a default widget appears. RestoreScheduled: the process is
+                // shutting down for the relaunch. Dismissed: keep the decision
+                // pending and defer the first-run flows to a later activation.
+                RecoveryOfferOutcome activationRecoveryOffer =
+                    await ShowRecoveryOfferIfNeededAsync();
+                if (activationRecoveryOffer == RecoveryOfferOutcome.RestoreScheduled ||
+                    _recoveryOfferWindow is not null ||
+                    _recoveryOfferInFlight)
+                {
+                    // RestoreScheduled: the process is shutting down for the
+                    // relaunch. Window open or another surface mid-show: the
+                    // decision is still live — defer this activation's
+                    // first-run flows until it lands. A settled Dismissed
+                    // needs no deferral: it already cleared the marker as an
+                    // implicit fresh start.
+                    continue;
+                }
+
+                await EnsureInitialFileWidgetSetupAsync(
+                    isInteractiveLaunch: true,
+                    allowDefaultAfterRecoveryFailure:
+                        activationRecoveryOffer == RecoveryOfferOutcome.FreshStart);
                 if (await EnsureOnboardingAsync(isInteractiveLaunch: true))
                 {
                     continue;
                 }
+
+                // The first interactive activation of a startup-mode session
+                // stands in for the startup pipeline's deferred
+                // release-notes step (the recovery offer and onboarding
+                // above outrank it).
+                ShowReleaseNotesAfterUpdateOnce(isInteractiveActivation: true);
 
                 if (WidgetManager is not null)
                 {
@@ -3675,7 +4188,14 @@ public partial class App : Application
             "BackupRestoreSettings");
     }
 
-    private void ShowSettingsNotification(
+    /// <summary>
+    /// Shows a settings deep-linking notification: toast first, tray
+    /// balloon fallback. Returns true only when at least one channel
+    /// actually displayed — one-time notices (the fully-elevated informed
+    /// notice) ack on this verdict so a machine with toasts disabled and no
+    /// tray yet retries next launch instead of swallowing the notice.
+    /// </summary>
+    private bool ShowSettingsNotification(
         string titleKey,
         string bodyKey,
         NotificationIcon icon,
@@ -3683,7 +4203,7 @@ public partial class App : Application
     {
         if (LocalizationService is null || IsShuttingDown)
         {
-            return;
+            return false;
         }
 
         // Failure notices deep-link their body click into the owning settings
@@ -3698,9 +4218,14 @@ public partial class App : Application
             };
         string title = LocalizationService.T(titleKey);
         string message = LocalizationService.T(bodyKey);
-        if (_nativeNotificationService?.TryShow(title, message, arguments) == true || _trayIcon is null)
+        if (_nativeNotificationService?.TryShow(title, message, arguments) == true)
         {
-            return;
+            return true;
+        }
+
+        if (_trayIcon is null)
+        {
+            return false;
         }
 
         try
@@ -3715,10 +4240,12 @@ public partial class App : Application
                 respectQuietTime: true,
                 realtime: false,
                 timeout: TimeSpan.FromSeconds(10));
+            return true;
         }
         catch (Exception ex)
         {
             Log($"[SettingsService] Persistence notification failed: {ex.Message}");
+            return false;
         }
     }
 
@@ -3770,7 +4297,9 @@ public partial class App : Application
         }
 
         string title = LocalizationService.T("Settings.Recovery.AvailableTitle");
-        string message = LocalizationService.T("Settings.Recovery.AvailableBody");
+        string message = LocalizationService.Format(
+            "Settings.Recovery.AvailableBody",
+            snapshot.CreatedAtUtc.ToLocalTime().ToString("g"));
         Log($"[DataBackup] Recovery snapshot available after fresh settings start: {snapshot.Path}");
 
         if (_nativeNotificationService?.TryShow(
@@ -4013,7 +4542,9 @@ public partial class App : Application
         settingsWindow.ShowGlanceSection(widgetId);
     }
 
-    private async Task EnsureInitialFileWidgetSetupAsync(bool isInteractiveLaunch)
+    private async Task EnsureInitialFileWidgetSetupAsync(
+        bool isInteractiveLaunch,
+        bool allowDefaultAfterRecoveryFailure = false)
     {
         if (WidgetManager is null)
         {
@@ -4026,7 +4557,8 @@ public partial class App : Application
                 isInteractiveLaunch,
                 SettingsService.LastLoadRecoveryState,
                 settings.HasResolvedInitialFileWidgetSetup,
-                InitialFileWidgetSetupPolicy.HasConfiguredFileWidget(settings)));
+                InitialFileWidgetSetupPolicy.HasConfiguredFileWidget(settings),
+                allowDefaultAfterRecoveryFailure));
         Log(
             $"[InitialFileWidgetSetup] decision={decision} interactive={isInteractiveLaunch} " +
             $"loadState={SettingsService.LastLoadRecoveryState} " +
@@ -4080,36 +4612,423 @@ public partial class App : Application
     }
 
     /// <summary>
-    /// Shows the elevated-launch notice once startup has produced a usable
+    /// Shows the wipe-recovery offer when its marker is pending and a valid
+    /// candidate still exists. Called at interactive surfaces only — the
+    /// startup pipeline's interactive path and external activations — because
+    /// a freshly activated process holds the foreground rights a logon-time
+    /// window cannot rely on. One show per session: a second surface gets the
+    /// first surface's decision back (the outcome propagates), and closing
+    /// the window counts as a fresh start — the marker is cleared so the
+    /// first-run flows that follow are treated as the user's answer, and the
+    /// offer never resurfaces over a profile the user has already rebuilt.
+    /// </summary>
+    private async Task<RecoveryOfferOutcome> ShowRecoveryOfferIfNeededAsync()
+    {
+        if (_recoveryOfferShownThisSession)
+        {
+            // Whichever surface showed the offer already recorded the user's
+            // decision; hand it to this caller so the pipeline and activation
+            // paths act on the same answer.
+            return _lastRecoveryOfferOutcome;
+        }
+
+        if (_recoveryOfferInFlight)
+        {
+            // Another surface is mid-way through showing the offer; its window
+            // decision has not landed yet, so defer this caller's first-run
+            // flows rather than racing a second window.
+            return RecoveryOfferOutcome.Dismissed;
+        }
+
+        if (IsShuttingDown || !IsWipeRecoveryEligible)
+        {
+            return RecoveryOfferOutcome.NotOffered;
+        }
+
+        RecoveryOfferMarker? marker;
+        try
+        {
+            marker = RecoveryOfferStore.TryRead();
+        }
+        catch (Exception ex)
+        {
+            Log($"[RecoveryOffer] Marker read failed: {ex.Message}");
+            return RecoveryOfferOutcome.NotOffered;
+        }
+
+        if (marker is null)
+        {
+            return RecoveryOfferOutcome.NotOffered;
+        }
+
+        _recoveryOfferInFlight = true;
+        try
+        {
+            RecoverySnapshotCandidate? candidate;
+            try
+            {
+                candidate = await DataBackupService
+                    .GetLatestValidRecoverySnapshotAsync(_startupProcessStartUtc);
+            }
+            catch (Exception ex)
+            {
+                Log($"[RecoveryOffer] Candidate validation failed: {ex.Message}");
+                return RecoveryOfferOutcome.NotOffered;
+            }
+
+            if (candidate is null)
+            {
+                await RecoveryOfferStore.ClearAsync();
+                Log("[RecoveryOffer] Marker cleared; no valid recovery snapshot remains.");
+                return RecoveryOfferOutcome.NotOffered;
+            }
+
+            _recoveryOfferShownThisSession = true;
+            RecoveryOfferOutcome outcome;
+            try
+            {
+                _recoveryOfferWindow = new RecoveryOfferWindow(LocalizationService, candidate);
+                _recoveryOfferWindow.Closed += (_, _) => _recoveryOfferWindow = null;
+                ThemeService.TrackWindow(_recoveryOfferWindow);
+                _recoveryOfferWindow.Activate();
+                Log($"[RecoveryOffer] Offer shown for snapshot '{candidate.Path}'.");
+
+                RecoveryOfferDecision decision = await _recoveryOfferWindow.Completion;
+                outcome = decision switch
+                {
+                    RecoveryOfferDecision.FreshStart => RecoveryOfferOutcome.FreshStart,
+                    RecoveryOfferDecision.Restore => RecoveryOfferOutcome.RestoreScheduled,
+                    _ => RecoveryOfferOutcome.Dismissed,
+                };
+            }
+            catch (Exception ex)
+            {
+                Log($"[RecoveryOffer] Offer failed: {ex.Message}");
+                outcome = RecoveryOfferOutcome.Dismissed;
+            }
+
+            // Restore is pre-recorded so activations arriving while the
+            // restore transaction is being prepared see the user's answer
+            // instead of NotOffered (which would run the first-run flows in a
+            // process that is about to relaunch).
+            _lastRecoveryOfferOutcome = outcome;
+
+            switch (outcome)
+            {
+                case RecoveryOfferOutcome.RestoreScheduled:
+                    if (!await TryScheduleRecoveryRestoreAsync(candidate))
+                    {
+                        _lastRecoveryOfferOutcome = outcome = RecoveryOfferOutcome.Dismissed;
+                    }
+
+                    break;
+                case RecoveryOfferOutcome.FreshStart:
+                    await HandleRecoveryOfferFreshStartAsync(relaxDefaultWidgetPolicy: true);
+                    break;
+                default:
+                    // Closing the window counts as a fresh start (decision A):
+                    // clear the marker so the rebuilt profile is never
+                    // re-offered, but without the explicit button's
+                    // DefaultsAfterFailure relaxation.
+                    await HandleRecoveryOfferFreshStartAsync(relaxDefaultWidgetPolicy: false);
+                    break;
+            }
+
+            Log($"[RecoveryOffer] Offer outcome={outcome}.");
+            return outcome;
+        }
+        finally
+        {
+            _recoveryOfferInFlight = false;
+        }
+    }
+
+    /// <summary>
+    /// Prepares, confirms and schedules the full restore the offer proposed.
+    /// The offer window already presented the snapshot's date, version and
+    /// widget count, so its Restore button is the confirmation — the marker is
+    /// cleared here as well because the pre-restore safety backup (which the
+    /// pending restore keeps) could otherwise carry it back in.
+    /// </summary>
+    private async Task<bool> TryScheduleRecoveryRestoreAsync(RecoverySnapshotCandidate candidate)
+    {
+        bool restartScheduled = false;
+        try
+        {
+            await DataBackupService.PrepareRestoreAsync(candidate.Path);
+            if (!await DataBackupService.ConfirmPendingFullRestoreAsync())
+            {
+                await DataBackupService.CancelPendingRestoreAsync();
+                Log("[RecoveryOffer] Restore confirmation failed; pending restore cancelled.");
+                ShowRecoveryNotification(
+                    "Settings.DataBackup.RestoreFailedTitle",
+                    "Settings.DataBackup.RestoreFailedBody",
+                    errorMessage: null,
+                    isError: true);
+                return false;
+            }
+
+            AppRelaunchScheduleResult relaunch = AppRelaunchService.ScheduleAfterCurrentProcessExit();
+            if (!relaunch.Started)
+            {
+                await DataBackupService.CancelPendingRestoreAsync();
+                Log($"[RecoveryOffer] Relaunch scheduling failed: {relaunch.ErrorMessage}");
+                ShowRecoveryNotification(
+                    "Settings.DataBackup.RestoreFailedTitle",
+                    "Settings.DataBackup.RestoreFailedBody",
+                    relaunch.ErrorMessage,
+                    isError: true);
+                return false;
+            }
+
+            restartScheduled = true;
+            await RecoveryOfferStore.ClearAsync();
+            Log($"[RecoveryOffer] Restore from '{candidate.Path}' scheduled; restarting.");
+            await ShutdownForRestartAsync();
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Log($"[RecoveryOffer] Restore scheduling failed: {ex}");
+            // A restore that already scheduled its relaunch helper must not be
+            // cancelled by a later failure (e.g. the shutdown call itself
+            // throwing): the helper owns the restart and the confirmed marker
+            // is exactly what the next launch applies. Mirrors the manual
+            // restore flow's restartScheduled guard.
+            if (!restartScheduled)
+            {
+                try
+                {
+                    await DataBackupService.CancelPendingRestoreAsync();
+                }
+                catch (Exception cancelEx)
+                {
+                    Log($"[RecoveryOffer] Pending restore cleanup failed: {cancelEx.Message}");
+                }
+
+                ShowRecoveryNotification(
+                    "Settings.DataBackup.RestoreFailedTitle",
+                    "Settings.DataBackup.RestoreFailedBody",
+                    ex.Message,
+                    isError: true);
+            }
+
+            return restartScheduled;
+        }
+    }
+
+    private async Task HandleRecoveryOfferFreshStartAsync(bool relaxDefaultWidgetPolicy)
+    {
+        try
+        {
+            await RecoveryOfferStore.ClearAsync();
+        }
+        catch (Exception ex)
+        {
+            Log($"[RecoveryOffer] Marker clear failed: {ex.Message}");
+        }
+
+        if (!relaxDefaultWidgetPolicy)
+        {
+            return;
+        }
+
+        // DefaultsAfterFailure resolves initial setup at load so a recovery
+        // launch never manufactures widgets; the explicit fresh start reopens
+        // that first-run decision (the policy's allow flag covers the rest).
+        if (SettingsService.LastLoadRecoveryState == SettingsLoadRecoveryState.DefaultsAfterFailure &&
+            SettingsService.Settings.HasResolvedInitialFileWidgetSetup)
+        {
+            SettingsService.Settings.HasResolvedInitialFileWidgetSetup = false;
+            await SettingsService.SaveAsync();
+        }
+    }
+
+    private void ShowRecoveryNotification(
+        string titleKey,
+        string bodyKey,
+        string? errorMessage,
+        bool isError = false)
+    {
+        if (LocalizationService is null)
+        {
+            return;
+        }
+
+        string title = LocalizationService.T(titleKey);
+        string message = LocalizationService.Format(bodyKey, errorMessage ?? string.Empty);
+        if (_nativeNotificationService?.TryShow(
+                title,
+                message,
+                new Dictionary<string, string>
+                {
+                    ["type"] = "settings",
+                    ["section"] = "BackupRestoreSettings"
+                }) != true)
+        {
+            _trayIcon?.ShowNotification(
+                title,
+                message,
+                isError ? NotificationIcon.Error : NotificationIcon.Info,
+                customIconHandle: null,
+                largeIcon: false,
+                sound: false,
+                respectQuietTime: true,
+                realtime: false,
+                timeout: TimeSpan.FromSeconds(10));
+        }
+    }
+
+    /// <summary>
+    /// While the recovery decision is pending, automatic snapshots are paused
+    /// (see <see cref="DeskBoxDataBackupService.SetRecoveryOfferPauseProbe"/>);
+    /// a silent pause is its own data risk, so the user gets at most one
+    /// reminder per process run (the gate is in-memory; a fresh boot can
+    /// remind again) telling them a decision is waiting. Bounded nagging:
+    /// the offer window and the pause end together as soon as they answer.
+    /// </summary>
+    private void ScheduleSnapshotPausedReminderIfNeeded()
+    {
+        if (IsShuttingDown ||
+            _recoveryOfferWindow is not null ||
+            (_lastSnapshotPausedReminderAtUtc is { } last &&
+             DateTimeOffset.UtcNow - last < TimeSpan.FromHours(20)))
+        {
+            return;
+        }
+
+        try
+        {
+            if (RecoveryOfferStore.TryRead() is null)
+            {
+                return;
+            }
+        }
+        catch
+        {
+            return;
+        }
+
+        _lastSnapshotPausedReminderAtUtc = DateTimeOffset.UtcNow;
+        Log("[RecoveryOffer] Automatic backups are paused; reminding the user a recovery decision is pending.");
+        UiDispatcherQueue?.TryEnqueue(() => ShowRecoveryNotification(
+            "Settings.Recovery.SnapshotPausedReminderTitle",
+            "Settings.Recovery.SnapshotPausedReminderBody",
+            errorMessage: null));
+    }
+
+    private static DeskBoxBackupSnapshotInfo ToRecoverySnapshotInfo(
+        RecoverySnapshotCandidate candidate) =>
+        new(
+            candidate.Path,
+            "automatic",
+            candidate.CreatedAtUtc,
+            0,
+            IsReadable: true,
+            candidate.AppVersion,
+            candidate.BackupSchemaVersion);
+
+    /// <summary>
+    /// Shows the elevation notice once startup has produced a usable
     /// surface. Skipped for unattended launches (the constructor already
     /// attempted a silent unelevated relaunch; nobody is watching a dialog)
-    /// and on shutdown. Only the asymmetric mismatch warns: on a fully
-    /// elevated desktop (company machines, UAC-off) DeskBox and the shell
-    /// share an integrity level, drag works, and a "running as
-    /// administrator" warning would be a false alarm.
+    /// and on shutdown. The asymmetric mismatch keeps its every-time notice
+    /// (self-healable, the user should act each elevated launch); since
+    /// 2026-10-22 the same-level elevated desktop — silent for years — gets
+    /// a one-time informed notice instead, because WinUI forbids XAML
+    /// drag-out in an elevated process: the session is degraded in a way
+    /// only a system-level change fixes, and the user deserves to know.
+    /// Acknowledgement persists in settings, so the interruption is once
+    /// per install, not once per launch.
     /// </summary>
     private void ShowElevationNoticeIfNeeded()
     {
         if (!_startupElevationAssessment.IsCurrentProcessElevated ||
-            _startupElevationAssessment.Mismatch != ShellIntegrityMismatch.AppAboveShell ||
-            IsStartupMode ||
             IsShuttingDown ||
             _elevationNoticeWindow is not null)
         {
             return;
         }
 
-        // Persisted RUNASADMIN-style compatibility layers keep relaunching
-        // DeskBox elevated, so scrub them while the notice is up — whether
-        // the user exits via the button or the window X, their next normal
-        // launch must be able to land unelevated. Failures log only.
-        _ = DragDropPermissionService.ClearElevationCompatibilityFlags();
+        if (_startupElevationAssessment.Mismatch == ShellIntegrityMismatch.AppAboveShell)
+        {
+            if (IsStartupMode)
+            {
+                return;
+            }
+
+            // Persisted RUNASADMIN-style compatibility layers keep relaunching
+            // DeskBox elevated, so scrub them while the notice is up — whether
+            // the user exits via the button or the window X, their next normal
+            // launch must be able to land unelevated. Failures log only.
+            _ = DragDropPermissionService.ClearElevationCompatibilityFlags();
+
+            _elevationNoticeWindow = new ElevationNoticeWindow(LocalizationService, _startupElevationAssessment);
+            _elevationNoticeWindow.Closed += (_, _) => _elevationNoticeWindow = null;
+            ThemeService.TrackWindow(_elevationNoticeWindow);
+            _elevationNoticeWindow.Activate();
+            Log("[Elevation] Notice shown for interactive elevated launch");
+            return;
+        }
+
+        // Same-level elevated desktop (built-in Administrator / UAC off).
+        if (_startupElevationAssessment.FullyElevatedAttribution == FullyElevatedSessionAttribution.None ||
+            SettingsService.Settings.Core.FullyElevatedNoticeAcknowledgedUtcTicks is not null)
+        {
+            return;
+        }
+
+        if (IsStartupMode)
+        {
+            ShowFullyElevatedNoticeToast();
+            return;
+        }
 
         _elevationNoticeWindow = new ElevationNoticeWindow(LocalizationService, _startupElevationAssessment);
         _elevationNoticeWindow.Closed += (_, _) => _elevationNoticeWindow = null;
         ThemeService.TrackWindow(_elevationNoticeWindow);
         _elevationNoticeWindow.Activate();
-        Log("[Elevation] Notice shown for interactive elevated launch");
+        // Ack on show: the window being seen completes the notice's job.
+        MarkFullyElevatedNoticeAcknowledged();
+        Log("[Elevation] Fully-elevated informed notice shown for interactive launch");
+    }
+
+    /// <summary>
+    /// Unattended form of the fully-elevated informed notice: a toast (or
+    /// tray balloon fallback) deep-linking into the compatibility diagnostic
+    /// section, shown once per install. Ack only when at least one channel
+    /// displayed — see <see cref="ShowSettingsNotification"/>.
+    /// </summary>
+    private void ShowFullyElevatedNoticeToast()
+    {
+        bool shown = ShowSettingsNotification(
+            "Tray.FullyElevatedNotice.Title",
+            "Tray.FullyElevatedNotice.Message",
+            NotificationIcon.Info,
+            "CompatibilityDiagnosticsSettings");
+        if (shown)
+        {
+            MarkFullyElevatedNoticeAcknowledged();
+        }
+
+        Log($"[Elevation] Fully-elevated toast shown={shown}");
+    }
+
+    private void MarkFullyElevatedNoticeAcknowledged()
+    {
+        try
+        {
+            // Slice-direct access: new settings code reads the slice, keeping
+            // the App.xaml.cs facade-access ratchet from growing.
+            SettingsService.Settings.Core.FullyElevatedNoticeAcknowledgedUtcTicks =
+                DateTimeOffset.UtcNow.UtcTicks;
+            _ = SettingsService.SaveCheckedAsync();
+        }
+        catch (Exception ex)
+        {
+            // A failed persist only means the notice reappears next launch.
+            Log($"[Elevation] Failed to persist fully-elevated notice ack: {ex.Message}");
+        }
     }
 
     /// <summary>
@@ -5852,6 +6771,7 @@ public partial class App : Application
             ShutdownStep.Sync("settings-window", () => { _settingsWindow?.CloseForShutdown(); _settingsWindow = null; }),
             ShutdownStep.Sync("backup-settings", () => _backupSettings?.Dispose()),
             ShutdownStep.Sync("onboarding-window", () => { _onboardingWindow?.Close(); _onboardingWindow = null; }),
+            ShutdownStep.Sync("recovery-offer-window", () => { _recoveryOfferWindow?.Close(); _recoveryOfferWindow = null; }),
             ShutdownStep.Sync("elevation-notice-window", () => { _elevationNoticeWindow?.Close(); _elevationNoticeWindow = null; }),
             // Closing a surface may commit its final edit/order. Flush after
             // those consumers are closed, while persistence services still live.

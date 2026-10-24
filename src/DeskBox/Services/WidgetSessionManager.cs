@@ -14,13 +14,23 @@ public enum WidgetSessionState
 /// </summary>
 public sealed class WidgetSessionManager
 {
+    private static readonly TimeSpan StaleEndGraceAfterForceReset = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan PostResetDepthReconcileDelay = TimeSpan.FromSeconds(3);
+
     private readonly Action<string>? _log;
+    private readonly Action<string>? _logImportant;
     private int _interactionDepth;
+    private DateTime _forceResetInteractionsUtc = DateTime.MinValue;
+    private DateTime _lastSwallowedEndUtc = DateTime.MinValue;
+    private bool _beginSinceLastSwallow;
     private WidgetSessionState _stateBeforeInteraction = WidgetSessionState.DesktopResting;
 
-    public WidgetSessionManager(Action<string>? log = null)
+    public WidgetSessionManager(
+        Action<string>? log = null,
+        Action<string>? logImportant = null)
     {
         _log = log;
+        _logImportant = logImportant;
     }
 
     public WidgetSessionState State { get; private set; } = WidgetSessionState.DesktopResting;
@@ -46,9 +56,32 @@ public sealed class WidgetSessionManager
         }
     }
 
+    /// <summary>
+    /// Watchdog escape hatch for a leaked interaction depth: the restore
+    /// monitor, idle normalization, and the pinned bedding watchdog all skip
+    /// while any interaction is active, and the natural resets
+    /// (MarkDesktopResting/MarkHidden) only run after a restore that the leak
+    /// itself is gating — a leak is therefore self-sustaining.
+    /// </summary>
+    public void ForceResetInteractions(string reason)
+    {
+        if (_interactionDepth == 0)
+        {
+            return;
+        }
+
+        _interactionDepth = 0;
+        _forceResetInteractionsUtc = DateTime.UtcNow;
+        ClearPostResetSwallowTracking();
+        OnInteractionDepthChanged();
+        SetState(_stateBeforeInteraction, reason);
+        _log?.Invoke($"[WidgetSession] interactions force-reset reason={reason}");
+    }
+
     public void MarkDesktopResting(string reason)
     {
         _interactionDepth = 0;
+        ClearPostResetSwallowTracking();
         SetState(WidgetSessionState.DesktopResting, reason);
     }
 
@@ -66,11 +99,13 @@ public sealed class WidgetSessionManager
     public void MarkHidden(string reason)
     {
         _interactionDepth = 0;
+        ClearPostResetSwallowTracking();
         SetState(WidgetSessionState.Hidden, reason);
     }
 
     public void BeginInteraction(string reason)
     {
+        _beginSinceLastSwallow = true;
         if (_interactionDepth == 0 && State != WidgetSessionState.InteractionActive)
         {
             _stateBeforeInteraction = State;
@@ -93,9 +128,26 @@ public sealed class WidgetSessionManager
             return;
         }
 
+        // A watchdog force-reset may have already cleared the interaction
+        // this End belongs to; letting it through would zero a NEW
+        // interaction opened after the reset and reopen every gated funnel
+        // mid-use. Swallow ends that would zero the depth within the grace
+        // window — the watchdog's post-reset reconciliation clears the
+        // resulting phantom depth once no new interaction has begun.
+        if (_interactionDepth == 1 &&
+            DateTime.UtcNow - _forceResetInteractionsUtc < StaleEndGraceAfterForceReset)
+        {
+            _lastSwallowedEndUtc = DateTime.UtcNow;
+            _beginSinceLastSwallow = false;
+            (_logImportant ?? _log)?.Invoke(
+                $"[WidgetSession] stale end swallowed post force-reset reason={reason}");
+            return;
+        }
+
         _interactionDepth--;
         if (_interactionDepth == 0)
         {
+            ClearPostResetSwallowTracking();
             OnInteractionDepthChanged();
         }
 
@@ -103,22 +155,39 @@ public sealed class WidgetSessionManager
     }
 
     /// <summary>
-    /// Safety net for interaction-depth leaks ([重要勿删] §4.1 / pitfall #4):
-    /// if a Begin was never paired with an End, the depth stays above zero and
-    /// permanently blocks the raised-state restore monitor. The watchdog calls
-    /// this to snap back to the state captured before the (leaked) interaction,
-    /// after which normal Begin/End pairing resumes cleanly.
+    /// Clears a phantom depth-one left by a swallowed post-reset End: once
+    /// the reconcile delay has passed with no new Begin and the foreground is
+    /// consistent with no live widget interaction (checked by the caller),
+    /// the depth cannot belong to a live interaction and every gated funnel
+    /// should reopen. A Begin after the swallow protects the depth — it may
+    /// belong to a real interaction opened since the reset.
     /// </summary>
-    public void ForceResetInteractions(string reason)
+    public bool ReconcilePostResetDepth(
+        DateTime utcNow,
+        bool foregroundConsistentWithNoLiveInteraction)
     {
-        if (_interactionDepth == 0 && State != WidgetSessionState.InteractionActive)
+        if (_interactionDepth != 1 ||
+            _lastSwallowedEndUtc == DateTime.MinValue ||
+            _beginSinceLastSwallow ||
+            utcNow - _lastSwallowedEndUtc < PostResetDepthReconcileDelay ||
+            !foregroundConsistentWithNoLiveInteraction)
         {
-            return;
+            return false;
         }
 
-        _log?.Invoke($"[WidgetSession] force reset reason={reason} leakedDepth={_interactionDepth} state={State}");
         _interactionDepth = 0;
-        SetState(_stateBeforeInteraction, reason);
+        ClearPostResetSwallowTracking();
+        OnInteractionDepthChanged();
+        SetState(_stateBeforeInteraction, "post-reset-depth-reconciled");
+        (_logImportant ?? _log)?.Invoke(
+            $"[WidgetSession] post-reset depth reconciled state={State}");
+        return true;
+    }
+
+    private void ClearPostResetSwallowTracking()
+    {
+        _lastSwallowedEndUtc = DateTime.MinValue;
+        _beginSinceLastSwallow = false;
     }
 
     private void SetState(WidgetSessionState nextState, string reason)

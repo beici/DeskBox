@@ -39,17 +39,21 @@ public sealed class SettingsSliceOwnershipContractTests
     [Fact]
     public void EveryFacadeProperty_MapsToExactlyOneSliceProperty()
     {
-        // 240 = the merged facade: upstream's batch-51 level (238) plus the two
-        // fork-only WidgetShell passthroughs kept by this merge —
-        // WidgetAnimationFrameRate (frame-rate cap, DEF-05x) and
-        // WidgetTitleAlignment (title alignment). Both delegate to
-        // WidgetShellSettingsSlice. Re-derived from the merged
+        // 245 = the merged facade: upstream's 1.5.9 level (243 — batch-51's
+        // 236 plus widgetGroupSwitchAnimationStyle,
+        // musicHideTimelineWhenUnavailable,
+        // fullyElevatedNoticeAcknowledgedUtcTicks (schema v15),
+        // showReleaseNotesAfterUpdate, lastRunVersion, autoDownloadUpdates,
+        // showUpdateToastNotification) plus the two fork-only WidgetShell
+        // passthroughs kept by this merge — WidgetAnimationFrameRate
+        // (frame-rate cap) and WidgetTitleAlignment (title alignment). Both
+        // delegate to WidgetShellSettingsSlice. Re-derived from the merged
         // src/DeskBox/Models/AppSettings.cs by applying this test's own
         // predicate (public instance property, CanRead && CanWrite, not
-        // SchemaVersion, property type not *SettingsSlice) over the file body;
-        // the same scan yields 220 at the merge base, 221 on the pre-merge
-        // fork, and 238 on upstream/main.
-        Assert.Equal(240, FacadeProperties.Length);
+        // SchemaVersion, property type not *SettingsSlice) over the file
+        // body; the same scan yields 220 at the merge base, 221 on the
+        // pre-merge fork, and 243 on upstream/main.
+        Assert.Equal(245, FacadeProperties.Length);
 
         foreach (PropertyInfo facade in FacadeProperties)
         {
@@ -176,6 +180,8 @@ public sealed class SettingsSliceOwnershipContractTests
             return 0.137;
         if (type == typeof(long))
             return 638000000000000000L;
+        if (type == typeof(long?))
+            return 638000000000000000L;
         if (type == typeof(DateTimeOffset?))
             return new DateTimeOffset(2030, 1, 2, 3, 4, 5, TimeSpan.Zero);
         if (type.IsEnum)
@@ -235,7 +241,10 @@ public sealed class SettingsSliceOwnershipContractTests
         ["src/DeskBox/App.DiagnosticsBundle.cs"] = 6,
         ["src/DeskBox/App.ImmediateHiddenWorkingSetTrim.cs"] = 2,
         ["src/DeskBox/App.Tray.cs"] = 3,
-        ["src/DeskBox/App.xaml.cs"] = 28,
+        // 38 = fork's 36 plus upstream 1.5.9's update-check wiring reads
+        // (LastRunVersion, ShowUpdateToastNotification, ShowReleaseNotes-
+        // AfterUpdate, AutoDownloadUpdates) adopted by the merge.
+        ["src/DeskBox/App.xaml.cs"] = 38,
         ["src/DeskBox/Controls/DesktopOrganizationPreviewCard.xaml.cs"] = 11,
         ["src/DeskBox/Controls/DesktopOrganizationTaskView.Appearance.cs"] = 1,
         ["src/DeskBox/Controls/DesktopOrganizationTaskView.xaml.cs"] = 1,
@@ -392,7 +401,9 @@ public sealed class SettingsSliceOwnershipContractTests
         ["src/DeskBox/ViewModels/SettingsViewModel.RuntimeDiagnostics.cs"] = 1,
         // Fork-only: the frame-rate cap selection options read the facade.
         ["src/DeskBox/ViewModels/SettingsViewModel.SelectionOptions.cs"] = 3,
-        ["src/DeskBox/ViewModels/SettingsViewModel.SettingsSync.cs"] = 133,
+        // 1.5.9 dropped the SettingsSync facade reads to 7 (the file is
+        // byte-identical across the fork and upstream at this merge).
+        ["src/DeskBox/ViewModels/SettingsViewModel.SettingsSync.cs"] = 7,
         // SettingsViewModel.FeatureCallbacks.cs is gone: the batch-47/51
         // facade retirement deleted the fork's feature-toggle callback
         // partial and moved the chain onto the per-section editors, so the
@@ -403,7 +414,9 @@ public sealed class SettingsSliceOwnershipContractTests
         // stays at the pre-merge fork level (71) as legal slack in case the
         // fork's facade writes return to it.
         ["src/DeskBox/ViewModels/SettingsViewModel.FeatureOptions.cs"] = 71,
-        ["src/DeskBox/ViewModels/SettingsViewModel.cs"] = 141,
+        // The merged SettingsViewModel.cs is upstream's 1.5.9 body (verified
+        // by blob hash), whose facade reads re-measured to 19.
+        ["src/DeskBox/ViewModels/SettingsViewModel.cs"] = 19,
         ["src/DeskBox/ViewModels/TodoWidgetViewModel.DetailAndAttachments.cs"] = 1,
         ["src/DeskBox/ViewModels/TodoWidgetViewModel.FilteringAndAppearance.cs"] = 21,
         ["src/DeskBox/ViewModels/TodoWidgetViewModel.cs"] = 12,
