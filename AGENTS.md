@@ -33,7 +33,7 @@ DeskBox is a free, open-source Windows desktop organizer with native-feeling Win
 ## Architecture boundaries
 
 - New feature widgets must follow the shared content-window path: `WidgetKind -> WidgetRegistry -> WidgetContentDescriptor -> WidgetContentFactory / IWidgetContentProvider -> IWidgetContent -> ContentWidgetWindow -> WidgetManager`. QuickCapture also runs through this unified host; the legacy `WidgetWindow` and dedicated `QuickCaptureWidgetWindow` hosts are removed.
-- Widget kinds are `File`, `QuickCapture`, `Weather`, `Todo`, `Music`, `Search`, `Glance` (plus planned `Tags`/`SystemMonitor` placeholders). Do not reintroduce the legacy `Productivity` kind into active creation paths. Reuse `WidgetShell` / `WidgetShellContentHost` for shared shell, menu, and lifecycle behavior.
+- Widget kinds are `File`, `QuickCapture`, `Weather`, `Todo`, `Music`, `Search`, `Glance`, `Pomodoro` (plus planned `Tags`/`SystemMonitor` placeholders). Do not reintroduce the legacy `Productivity` kind into active creation paths. Reuse `WidgetShell` / `WidgetShellContentHost` for shared shell, menu, and lifecycle behavior.
 - `docs/architecture/[重要勿删]widget_zorder_lifecycle.md` is explicitly marked do-not-delete; consult it before changing widget z-order or desktop-layer window lifecycle code.
 
 ## Conventions
