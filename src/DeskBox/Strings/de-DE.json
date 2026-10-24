@@ -3138,5 +3138,11 @@
   "Settings.Animation.FrameRate.Tier.Max": "Maximal (120 fps)",
   "QuickCapture.ClipboardColor.Menu": "Eintragsfarben",
   "Onboarding.Task.Step4.StatusHidden": "Die Widgets sind ausgeblendet. Wählen Sie erneut, um sie anzuzeigen.",
-  "Settings.QuickCapture.RecordColors.Reset.Title": "Auf Standard zurücksetzen"
+  "Settings.QuickCapture.RecordColors.Reset.Title": "Auf Standard zurücksetzen",
+  "Settings.FileWidget.PerWidget.Title": "Verwaltung pro Box",
+  "Settings.FileWidget.PerWidget.Description": "Wähle eine Datei-Box und passe ihre Darstellung an, ohne andere Boxen zu beeinflussen.",
+  "Settings.FileWidget.PerWidget.Placeholder": "Zu verwaltende Box wählen",
+  "Settings.FileWidget.PerWidget.IconLabelTitle": "Iconbeschriftungen ausblenden",
+  "Settings.FileWidget.PerWidget.IconLabelDescription": "Gilt nur für die Symbolansicht dieser Box: Dateinamen werden ausgeblendet und Elemente nur als Symbole angezeigt. Beim Ausschalten folgt die Box wieder der globalen Einstellung für Dateinamen.",
+  "Widget.IconLabel.Hidden": "Iconbeschriftungen ausblenden"
 }

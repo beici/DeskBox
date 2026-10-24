@@ -3138,5 +3138,11 @@
   "Settings.Animation.FrameRate.Tier.Max": "Max (120 fps)",
   "QuickCapture.ClipboardColor.Menu": "Record colors",
   "Onboarding.Task.Step4.StatusHidden": "Widgets are hidden. Select again to show them.",
-  "Settings.QuickCapture.RecordColors.Reset.Title": "Reset to default"
+  "Settings.QuickCapture.RecordColors.Reset.Title": "Reset to default",
+  "Settings.FileWidget.PerWidget.Title": "Per-widget management",
+  "Settings.FileWidget.PerWidget.Description": "Pick a file box and adjust how it displays without affecting other boxes.",
+  "Settings.FileWidget.PerWidget.Placeholder": "Choose a box to manage",
+  "Settings.FileWidget.PerWidget.IconLabelTitle": "Hide icon labels",
+  "Settings.FileWidget.PerWidget.IconLabelDescription": "Applies to this box’s icon view only: file names are hidden and items show as icons alone. Turn it off to follow the global file name setting again.",
+  "Widget.IconLabel.Hidden": "Hide icon labels"
 }

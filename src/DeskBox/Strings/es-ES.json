@@ -3138,5 +3138,11 @@
   "Settings.Animation.FrameRate.Tier.Max": "Máxima (120 fps)",
   "QuickCapture.ClipboardColor.Menu": "Colores de registros",
   "Onboarding.Task.Step4.StatusHidden": "Los widgets están ocultos. Selecciona de nuevo para mostrarlos.",
-  "Settings.QuickCapture.RecordColors.Reset.Title": "Restaurar valores predeterminados"
+  "Settings.QuickCapture.RecordColors.Reset.Title": "Restaurar valores predeterminados",
+  "Settings.FileWidget.PerWidget.Title": "Gestión por caja",
+  "Settings.FileWidget.PerWidget.Description": "Elige una caja de archivos y ajusta su presentación sin afectar a las demás.",
+  "Settings.FileWidget.PerWidget.Placeholder": "Elige una caja para administrar",
+  "Settings.FileWidget.PerWidget.IconLabelTitle": "Ocultar etiquetas de iconos",
+  "Settings.FileWidget.PerWidget.IconLabelDescription": "Se aplica solo a la vista de iconos de esta caja: los nombres de archivo se ocultan y los elementos se muestran solo como iconos. Al desactivarlo, la caja vuelve a seguir la configuración global de nombres de archivo.",
+  "Widget.IconLabel.Hidden": "Ocultar etiquetas de iconos"
 }

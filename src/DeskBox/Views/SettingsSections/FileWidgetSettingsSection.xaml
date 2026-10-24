@@ -97,6 +97,37 @@
                     IsOn="{x:Bind Interaction.FileItemContextMenuEnabled, Mode=TwoWay}" />
             </toolkit:SettingsCard>
 
+            <toolkit:SettingsCard
+                HorizontalContentAlignment="Right"
+                svc:Localized.DescriptionKey="Settings.FileWidget.PerWidget.Description"
+                svc:Localized.HeaderKey="Settings.FileWidget.PerWidget.Title">
+                <toolkit:SettingsCard.HeaderIcon>
+                    <FontIcon Glyph="&#xE774;" />
+                </toolkit:SettingsCard.HeaderIcon>
+                <ComboBox
+                    x:Name="PerWidgetPicker"
+                    svc:Localized.AutomationNameKey="Settings.FileWidget.PerWidget.Placeholder"
+                    MinWidth="{StaticResource SettingsControlMinWidth}"
+                    VerticalAlignment="Center"
+                    SelectionChanged="PerWidgetPicker_SelectionChanged" />
+            </toolkit:SettingsCard>
+
+            <toolkit:SettingsCard
+                HorizontalContentAlignment="Right"
+                svc:Localized.DescriptionKey="Settings.FileWidget.PerWidget.IconLabelDescription"
+                svc:Localized.HeaderKey="Settings.FileWidget.PerWidget.IconLabelTitle">
+                <toolkit:SettingsCard.HeaderIcon>
+                    <FontIcon Glyph="&#xE890;" />
+                </toolkit:SettingsCard.HeaderIcon>
+                <ToggleSwitch svc:Localized.AutomationNameKey="Settings.FileWidget.PerWidget.IconLabelTitle"
+                    x:Name="PerWidgetIconLabelToggle"
+                    MinWidth="0"
+                    VerticalAlignment="Center"
+                    OnContent=""
+                    OffContent=""
+                    Toggled="PerWidgetIconLabelToggle_Toggled" />
+            </toolkit:SettingsCard>
+
         </StackPanel>
     </StackPanel>
 </UserControl>

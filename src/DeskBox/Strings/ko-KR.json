@@ -3138,5 +3138,11 @@
   "Settings.Animation.FrameRate.Tier.Max": "최대 (120 fps)",
   "QuickCapture.ClipboardColor.Menu": "기록 색",
   "Onboarding.Task.Step4.StatusHidden": "위젯이 숨겨졌습니다. 다시 선택하면 표시됩니다.",
-  "Settings.QuickCapture.RecordColors.Reset.Title": "기본값으로 재설정"
+  "Settings.QuickCapture.RecordColors.Reset.Title": "기본값으로 재설정",
+  "Settings.FileWidget.PerWidget.Title": "박스별 관리",
+  "Settings.FileWidget.PerWidget.Description": "파일 박스 하나를 선택해 다른 박스에 영향을 주지 않고 표시 방식을 따로 조정합니다.",
+  "Settings.FileWidget.PerWidget.Placeholder": "관리할 박스 선택",
+  "Settings.FileWidget.PerWidget.IconLabelTitle": "아이콘 레이블 숨기기",
+  "Settings.FileWidget.PerWidget.IconLabelDescription": "이 박스의 아이콘 보기에만 적용됩니다. 켜면 파일 이름이 숨겨지고 항목이 아이콘만으로 표시되며, 끄면 전역 파일 이름 설정을 다시 따릅니다.",
+  "Widget.IconLabel.Hidden": "아이콘 레이블 숨기기"
 }

@@ -3138,5 +3138,11 @@
   "Settings.Animation.FrameRate.Tier.Max": "Maximale (120 i/s)",
   "QuickCapture.ClipboardColor.Menu": "Couleurs des entrées",
   "Onboarding.Task.Step4.StatusHidden": "Les widgets sont masqués. Sélectionnez à nouveau pour les afficher.",
-  "Settings.QuickCapture.RecordColors.Reset.Title": "Rétablir la valeur par défaut"
+  "Settings.QuickCapture.RecordColors.Reset.Title": "Rétablir la valeur par défaut",
+  "Settings.FileWidget.PerWidget.Title": "Gestion par boîte",
+  "Settings.FileWidget.PerWidget.Description": "Choisissez une boîte de fichiers et ajustez son affichage sans affecter les autres.",
+  "Settings.FileWidget.PerWidget.Placeholder": "Choisir une boîte à gérer",
+  "Settings.FileWidget.PerWidget.IconLabelTitle": "Masquer les libellés des icônes",
+  "Settings.FileWidget.PerWidget.IconLabelDescription": "S’applique uniquement à la vue icônes de cette boîte : les noms de fichiers sont masqués et les éléments s’affichent en icônes seules. Désactivez-le pour suivre à nouveau le paramètre global des noms de fichiers.",
+  "Widget.IconLabel.Hidden": "Masquer les libellés des icônes"
 }

@@ -3138,5 +3138,11 @@
   "Settings.Animation.FrameRate.Tier.Max": "সর্বোচ্চ (120 fps)",
   "QuickCapture.ClipboardColor.Menu": "রেকর্ডের রং",
   "Onboarding.Task.Step4.StatusHidden": "উইজেট লুকানো আছে। দেখাতে আবার নির্বাচন করুন।",
-  "Settings.QuickCapture.RecordColors.Reset.Title": "ডিফল্টে ফিরিয়ে আনুন"
+  "Settings.QuickCapture.RecordColors.Reset.Title": "ডিফল্টে ফিরিয়ে আনুন",
+  "Settings.FileWidget.PerWidget.Title": "প্রতি বক্স ব্যবস্থাপনা",
+  "Settings.FileWidget.PerWidget.Description": "একটি ফাইল বক্স বেছে নিন এবং অন্য বক্সগুলোকে প্রভাবিত না করে এর প্রদর্শন আলাদাভাবে সমন্বয় করুন।",
+  "Settings.FileWidget.PerWidget.Placeholder": "পরিচালনা করার জন্য একটি বক্স বেছে নিন",
+  "Settings.FileWidget.PerWidget.IconLabelTitle": "আইকন লেবেল লুকান",
+  "Settings.FileWidget.PerWidget.IconLabelDescription": "শুধুমাত্র এই বক্সের আইকন ভিউতে প্রযোজ্য: ফাইলের নাম লুকিয়ে যায় এবং আইটেমগুলো কেবল আইকন হিসেবে দেখা যায়। বন্ধ করলে বক্সটি আবার গ্লোবাল ফাইলনাম সেটিং অনুসরণ করে।",
+  "Widget.IconLabel.Hidden": "আইকন লেবেল লুকান"
 }

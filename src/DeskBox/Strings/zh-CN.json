@@ -3138,5 +3138,11 @@
   "QuickCapture.ClipboardColor.Menu": "记录配色",
   "Onboarding.Task.Step4.StatusHidden": "格子已收起。再次操作即可重新显示。",
   "Settings.QuickCapture.RecordColors.Reset.Title": "恢复默认配色",
-  "Onboarding.Task.Step4.Title": "随时显示，随时收起"
+  "Onboarding.Task.Step4.Title": "随时显示，随时收起",
+  "Settings.FileWidget.PerWidget.Title": "格子单独管理",
+  "Settings.FileWidget.PerWidget.Description": "选择一个文件格子，单独调整它的显示方式，不影响其他格子。",
+  "Settings.FileWidget.PerWidget.Placeholder": "选择要管理的格子",
+  "Settings.FileWidget.PerWidget.IconLabelTitle": "隐藏图标文字",
+  "Settings.FileWidget.PerWidget.IconLabelDescription": "仅对该格子的图标视图生效：开启后隐藏文件名，只显示图标；关闭后恢复跟随全局的文件名显示设置。",
+  "Widget.IconLabel.Hidden": "隐藏图标文字"
 }

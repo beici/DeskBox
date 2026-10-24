@@ -3138,5 +3138,11 @@
   "Settings.Animation.FrameRate.Tier.Max": "最高（120 fps）",
   "QuickCapture.ClipboardColor.Menu": "レコードの色",
   "Onboarding.Task.Step4.StatusHidden": "ウィジェットを非表示にしました。もう一度押すと再表示します。",
-  "Settings.QuickCapture.RecordColors.Reset.Title": "既定に戻す"
+  "Settings.QuickCapture.RecordColors.Reset.Title": "既定に戻す",
+  "Settings.FileWidget.PerWidget.Title": "ボックス個別管理",
+  "Settings.FileWidget.PerWidget.Description": "ファイルボックスを 1 つ選び、他のボックスに影響させずに表示を個別調整できます。",
+  "Settings.FileWidget.PerWidget.Placeholder": "管理するボックスを選択",
+  "Settings.FileWidget.PerWidget.IconLabelTitle": "アイコンのラベルを隠す",
+  "Settings.FileWidget.PerWidget.IconLabelDescription": "このボックスのアイコン表示にのみ適用されます。オンにするとファイル名を隠してアイコンのみ表示し、オフにするとグローバルのファイル名設定に従います。",
+  "Widget.IconLabel.Hidden": "アイコンのラベルを隠す"
 }

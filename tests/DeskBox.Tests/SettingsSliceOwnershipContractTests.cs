@@ -424,7 +424,10 @@ public sealed class SettingsSliceOwnershipContractTests
         ["src/DeskBox/ViewModels/WeatherWidgetViewModel.RefreshAndLayout.cs"] = 1,
         ["src/DeskBox/ViewModels/WeatherWidgetViewModel.cs"] = 24,
         ["src/DeskBox/ViewModels/WidgetViewModel.ItemHydration.cs"] = 3,
-        ["src/DeskBox/ViewModels/WidgetViewModel.LayoutAndSettings.cs"] = 17,
+        // 17->19: the per-widget icon-label override adds two facade reads
+        // (EffectiveIconLabelHidden + SetEffectiveIconLabelHidden both read
+        // Settings.FileNameLineCount).
+        ["src/DeskBox/ViewModels/WidgetViewModel.LayoutAndSettings.cs"] = 19,
         ["src/DeskBox/ViewModels/WidgetViewModel.Operations.cs"] = 2,
         ["src/DeskBox/ViewModels/WidgetViewModel.Stacks.cs"] = 13,
         ["src/DeskBox/ViewModels/WidgetViewModel.cs"] = 7,
@@ -453,6 +456,11 @@ public sealed class SettingsSliceOwnershipContractTests
         // (ad8febe, DEF-027/016), so their facade budgets are retired too.
         ["src/DeskBox/Views/SearchPopupWindow.xaml.cs"] = 22,
         ["src/DeskBox/Views/SettingsSections/DesktopOrganizationSettingsSection.xaml.cs"] = 22,
+        // Fork-only: the per-widget icon-label editor reads the facade four
+        // times — Widgets twice (picker refresh + selected-config lookup) and
+        // Settings.FileNameLineCount twice (toggle state + minimal-override
+        // computation in the toggled handler).
+        ["src/DeskBox/Views/SettingsSections/FileWidgetSettingsSection.xaml.cs"] = 4,
         ["src/DeskBox/Views/SettingsWindow.HotkeyAndAppearance.cs"] = 4,
         ["src/DeskBox/Views/SettingsWindow.Maintenance.cs"] = 3,
         ["src/DeskBox/Views/SettingsWindow.Navigation.cs"] = 3,

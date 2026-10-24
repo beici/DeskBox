@@ -3138,5 +3138,11 @@
   "Settings.Animation.FrameRate.Tier.Max": "أقصى (120 إطارًا)",
   "QuickCapture.ClipboardColor.Menu": "ألوان السجلات",
   "Onboarding.Task.Step4.StatusHidden": "الأدوات مخفية. اختر مرة أخرى لإظهارها.",
-  "Settings.QuickCapture.RecordColors.Reset.Title": "استعادة الافتراضي"
+  "Settings.QuickCapture.RecordColors.Reset.Title": "استعادة الافتراضي",
+  "Settings.FileWidget.PerWidget.Title": "إدارة لكل صندوق",
+  "Settings.FileWidget.PerWidget.Description": "اختر صندوق ملفات واضبط طريقة عرضه دون التأثير على الصناديق الأخرى.",
+  "Settings.FileWidget.PerWidget.Placeholder": "اختر صندوقًا لإدارته",
+  "Settings.FileWidget.PerWidget.IconLabelTitle": "إخفاء تسميات الأيقونات",
+  "Settings.FileWidget.PerWidget.IconLabelDescription": "ينطبق على عرض الأيقونات لهذا الصندوق فقط: تُخفى أسماء الملفات وتظهر العناصر كأيقونات فقط. عند إيقافه، يعود الصندوق إلى اتباع إعداد أسماء الملفات العام.",
+  "Widget.IconLabel.Hidden": "إخفاء تسميات الأيقونات"
 }

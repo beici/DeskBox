@@ -3138,5 +3138,11 @@
   "Settings.Animation.FrameRate.Tier.Max": "Максимальная (120 к/с)",
   "QuickCapture.ClipboardColor.Menu": "Цвета записей",
   "Onboarding.Task.Step4.StatusHidden": "Виджеты скрыты. Выберите ещё раз, чтобы показать их.",
-  "Settings.QuickCapture.RecordColors.Reset.Title": "Вернуть по умолчанию"
+  "Settings.QuickCapture.RecordColors.Reset.Title": "Вернуть по умолчанию",
+  "Settings.FileWidget.PerWidget.Title": "Управление по блокам",
+  "Settings.FileWidget.PerWidget.Description": "Выберите файловый блок и настройте его отображение, не затрагивая остальные.",
+  "Settings.FileWidget.PerWidget.Placeholder": "Выберите блок для управления",
+  "Settings.FileWidget.PerWidget.IconLabelTitle": "Скрыть подписи значков",
+  "Settings.FileWidget.PerWidget.IconLabelDescription": "Применяется только к представлению значков этого блока: имена файлов скрываются, а элементы отображаются только как значки. После выключения блок снова следует глобальной настройке имён файлов.",
+  "Widget.IconLabel.Hidden": "Скрыть подписи значков"
 }

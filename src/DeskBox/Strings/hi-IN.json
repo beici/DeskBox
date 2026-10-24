@@ -3138,5 +3138,11 @@
   "Settings.Animation.FrameRate.Tier.Max": "अधिकतम (120 fps)",
   "QuickCapture.ClipboardColor.Menu": "रिकॉर्ड रंग",
   "Onboarding.Task.Step4.StatusHidden": "विजेट छिपे हैं। दिखाने के लिए फिर चुनें।",
-  "Settings.QuickCapture.RecordColors.Reset.Title": "डिफ़ॉल्ट पर रीसेट करें"
+  "Settings.QuickCapture.RecordColors.Reset.Title": "डिफ़ॉल्ट पर रीसेट करें",
+  "Settings.FileWidget.PerWidget.Title": "प्रति-बॉक्स प्रबंधन",
+  "Settings.FileWidget.PerWidget.Description": "एक फ़ाइल बॉक्स चुनें और बाकी बॉक्सों को प्रभावित किए बिना उसका प्रदर्शन अलग से समायोजित करें।",
+  "Settings.FileWidget.PerWidget.Placeholder": "प्रबंधित करने के लिए बॉक्स चुनें",
+  "Settings.FileWidget.PerWidget.IconLabelTitle": "आइकन लेबल छिपाएँ",
+  "Settings.FileWidget.PerWidget.IconLabelDescription": "केवल इस बॉक्स के आइकन दृश्य पर लागू: फ़ाइल नाम छिप जाते हैं और आइटम केवल आइकन के रूप में दिखते हैं। बंद करने पर यह बॉक्स फिर से वैश्विक फ़ाइल नाम सेटिंग का पालन करता है।",
+  "Widget.IconLabel.Hidden": "आइकन लेबल छिपाएँ"
 }

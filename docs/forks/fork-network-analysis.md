@@ -18,7 +18,7 @@
 
 ## 〇、行动决策(2026-10-24,与维护者逐项确认)
 
-16 个候选行动项已逐项确认;其后五个留档项又补做核对并逐项决策。最终结果:**4 项立项(已实施 2 项:拖入无响应修复、启动沉底修复;待实施 2 项:番茄钟组件、截图增强)、9 项进入待办池(3 项经代码核对降级,第 9 项由立项转入;分三档:建议排期 #1(O(n²))/#5/#9、看产品需要 #6/#7/#12、转观察 #2/#4/#11)、3 项经代码核对不成立移出、4 项不采用/放弃(每格背景+清爽桌面、AI 整理线、独立日历格、滴答桥接)、大方向不立项、其余维护者侧小项留档**。本轮仅整理决策,未动代码;实施时按对应 fork 分支摘取。上游已出现可合并的 34 个落后提交(1.5.9 train)并带来两条约定变化(语言 12→13、AOT 门禁重钉),合并任务见「上游合并任务」;后续工作由其他 agent 接手时,投喂 [docs/forks/agent-handoff-prompt.md](agent-handoff-prompt.md)。
+16 个候选行动项已逐项确认;其后五个留档项又补做核对并逐项决策。最终结果:**4 项立项(已实施 2 项:拖入无响应修复、启动沉底修复;待实施 2 项:番茄钟组件、截图增强)、9 项进入待办池(3 项经代码核对降级,第 9 项由立项转入,其中第 9 项已于 2026-10-25 实施;分三档:建议排期 #1(O(n²))/#5/#9、看产品需要 #6/#7/#12、转观察 #2/#4/#11)、3 项经代码核对不成立移出、4 项不采用/放弃(每格背景+清爽桌面、AI 整理线、独立日历格、滴答桥接)、大方向不立项、其余维护者侧小项留档**。本轮仅整理决策,未动代码;实施时按对应 fork 分支摘取。上游已出现可合并的 34 个落后提交(1.5.9 train)并带来两条约定变化(语言 12→13、AOT 门禁重钉),合并任务见「上游合并任务」;后续工作由其他 agent 接手时,投喂 [docs/forks/agent-handoff-prompt.md](agent-handoff-prompt.md)。
 
 ### 核对结论(2026-10-24)
 
@@ -51,7 +51,7 @@
 
 | # | 事项 | 必要性结论 |
 |---|---|---|
-| 9 | 文件格单格隐藏图标文字 | 维持必要;按维护者决策**由立项转入待办池排期**。确认真空缺;fork 基线较旧,实施按当前 `FileWidgetIconLayout`/`WidgetConfig` 适配重做而非直搬,工作量小 |
+| 9 | 文件格单格隐藏图标文字 | 维持必要;按维护者决策**由立项转入待办池排期,已于 2026-10-25 实施**。确认真空缺;fork 基线较旧,实施按当前 `FileWidgetIconLayout`/`WidgetConfig` 适配重做而非直搬,工作量小 |
 | 1 | 性能 O(n²) 列表同步 | **有必要,但范围收窄为仅①**。`Items` 是 `ObservableCollection`,`Move` 自身 O(n) 且逐项触发 CollectionChanged,大文件夹全量刷新成本真实;修复局部于两个方法(位置字典),低风险。②盲重载与③钩子期 Trim 经核对均受既有设计门控(兜底路径/空闲门控),**不实施**——改它们反而有回归风险 |
 | 5 | 托盘菜单 show 期 E_NOTIMPL 降级 | **有必要**。真实缺口(菜单静默失效)、修复极小、不碰敏感区,随手级合入 |
 
@@ -131,7 +131,7 @@
 
 | # | 事项 | 来源 | 关键提交 | 核对后定位 |
 |---|---|---|---|---|
-| 9 | 文件格单格隐藏图标文字 | PepinoLatte | [30934a7](https://github.com/PepinoLatte/DeskBox/commit/30934a7b6e760e551a9c0a255c54a7aa6d54bb77) | 自立项转入第一档;可空覆盖 + 备份白名单 + 13 语言 + 7 例测试,按当前 `FileWidgetIconLayout`/`WidgetConfig` 适配 |
+| 9 | 文件格单格隐藏图标文字 | PepinoLatte | [30934a7](https://github.com/PepinoLatte/DeskBox/commit/30934a7b6e760e551a9c0a255c54a7aa6d54bb77) | 自立项转入第一档;**已实施(2026-10-25,见下方完成状态)**;可空覆盖 + 备份白名单 + 13 语言 + 7 例测试,按当前 `FileWidgetIconLayout`/`WidgetConfig` 适配 |
 | 1 | 性能线:O(n²) 列表同步(主);盲重载降级、钩子期 Trim(次,观察) | ForgetiExistence | [c75f7306](https://github.com/ForgetiExistence/DeskBox/commit/c75f73067b7e240371615b02b95ebc9742a4bd2d) | ①确凿;②③部分存在,风险窗口小 |
 | 6 | OfflineNetwork 硬离线网络边界(transport 层) | dandostoja | [b9e8b2f0](https://github.com/dandostoja/DeskBox-LOCAL/commit/b9e8b2f0b0a09a6e30860ba4f72c1bbb84e40a17) | 10 处出口/8 文件无单点(合并 1.5.9 后重核),属实 |
 | 7 | 桌面图标格点吸附/避让互操作(不含 Bucket 组件) | nizarhamza | [0e7604b](https://github.com/nizarhamza/DeskBox_Fork/commit/0e7604bbaf66455c3a584819235e4c203bd74878) | 只读几何确认、零写位置,属实 |
@@ -140,6 +140,8 @@
 | 2 | WinEvent 事件驱动桌面带 re-bed | romin2026 | [927a9231](https://github.com/romin2026/DeskBox/commit/927a9231a451f3b49f9234d6ec25e0b66b2940ec) | 降级:时效优化(现有 5s 轮询约 10 秒自愈) |
 | 5 | 托盘菜单 show 期 E_NOTIMPL 降级补丁 | wrust0608 | [c6dbed3a](https://github.com/wrust0608/DeskBox/commit/c6dbed3ab70b236edd74a72d539fe94e84e12020) | 降级:仅剩 show 期落泛化 catch 不降级的缺口 |
 | 4 | .lnk 图标资源持久化(可选增强) | zerovoxxx | [13ee4de2](https://github.com/zerovoxxx/DeskBox/commit/13ee4de2a7caff114c676f7458681224b0bf7fc1) | 降级:白图标常态已被默认帧兜底,持久化为增强 |
+
+> **完成状态(2026-10-25,待办池 #9 已执行)**:单格隐藏图标文字按 1.5.9 合并后实树适配落地(fork 30934a7 的思路与几何语义,UI 面按本树习语重做):①`WidgetConfig` 增 `IconLabelHiddenOverride`(`bool?`,`JsonIgnoreCondition.WhenWritingNull`,null=跟随全局);`FileWidgetIconLayout.Calculate` 增第 4 参,新 helper `ResolveEffectiveFileNameLineCount`(隐藏覆盖→Hidden 档、强制显示→`Max(Min,lines)`,越界全局值先归一);②`WidgetViewModel` 增 `EffectiveIconLabelHidden`/`SetIconLabelHiddenOverride`/`SetEffectiveIconLabelHidden`,设置存储走"最小覆盖"(期望态等于全局态时清 null,后续继续跟随全局变更);③入口两处——右键"查看"菜单 `Widget.IconLabel.Hidden` 开关(组窗口成员生效)+ 设置页"格子单独管理"两张 toolkit:SettingsCard(本树习语;fork 的 Border+SettingCardIdentityGridStyle 卡已废弃):格子选择 ComboBox + 隐藏开关 ToggleSwitch,事件深度计数抑制刷新重入;④备份白名单 `WidgetStyleBackupProjection.WidgetKeys` 增 `iconLabelHiddenOverride`(跨设备同步样式);桌面整理预览卡 `DesktopOrganizationPreviewCard` 传参同步;⑤13 语言 × 6 新键(3140→3146,ko-KR 自译),占位符奇偶校验通过;⑥测试:fork `FileWidgetIconLabelOverrideTests` 7 例逐字移植;`SettingsSliceOwnershipContractTests` LayoutAndSettings 17→19 + 新 FileWidgetSettingsSection.xaml.cs=4;连带重钉 `AotStage4D1B`(SettingsCard Header 226→228/Description 193→195/合计 493→497,两张新卡)、`ToggleSwitchAccessibleNameContractTests`(1→2)、`SettingsSearchCatalog`(2 条目)。全套测试 **6114/6114** 通过;AOT 门 profile 65 无漂移(exit 0,findings 0,WMC1510 808 不变);冒烟实例(02:04 构建)正常起窗。
 
 ### 明确不采用 / 放弃
 
@@ -600,3 +602,4 @@
 - **v1.8(2026-10-24)**:任务 A 执行完毕——34 提交合并落地(见上方「完成状态」块);〇节核对结论锚点按合并后实树刷新(#2 bedding watchdog → `WidgetManager.ZOrder.cs:579-655`;#3 → `Backdrop.cs:107-111`;#4 → `App.Tray.cs:303-321/:533-611`;#5 托盘策略 1.5.9 后内联至 `App.Tray.cs:1665` 且新栈待重核;#8 → `SearchPopupWindow.xaml.cs:2062-2086/:1649-1661`;#13 → `Features/Appearance/AppearanceSettingsViewModel.cs:166-170`;拖入行 → `NativeDragDrop.cs:480/1128/:1618`、`FileSurfaceContent.xaml.cs:3176`;#6 计数 9→10 处;#9 `FileWidgetIconLayout.cs` 已移至 Services/);本仓库语言约定行(番茄钟立项/待办 #9)改 13 语言;AOT 重钉记录(796→808、profile 64→65)入完成状态块。
 - **v1.9(2026-10-25)**:补充 1(拖入无响应/空包掩盖修复)实施完毕——pending 握手 + 全路径结果上报(宿主按窗口句柄解析)+ 原生回退保留(不再到达即取消)+ 新手势清残留 pending + `DroppedFileBatch.Dispose` 幂等;相对 fork 原版两处有意偏差(冲突解除上报成功、按 HWND 而非 id 找宿主)均记因于立项表完成状态块;新增 `DropResponseMaskContractTests` 8 例;全套测试 6104/6104、AOT 门零漂移、无新增语言键(纯代码路径,13 语言键集不变)。
 - **v1.10(2026-10-25)**:补充 2(启动抬升沉底修复)实施完毕——lease 增 `AbsoluteSettle` 策略位(交互覆盖为 relative),启动两入口(startup-restore 批次抬升 + startup-explorer-desktop-ready 刷新)标 absolute,刷新守卫排除托盘抬升与进行中交互,绝对分支走 `MoveToDesktopBottom` 绕过相对前台策略并记前台窗口日志;fork 的 QuickCapture 宿主映射到本树唯一实现 `ContentWidgetWindow`;两例策略测试逐字移植 + 三例契约测试适配;全套测试 6107/6107、AOT 门零漂移、无新增语言键。
+- **v1.11(2026-10-25)**:待办池 #9(文件格单格隐藏图标文字)实施完毕——`WidgetConfig.IconLabelHiddenOverride` 可空覆盖 + `FileWidgetIconLayout.ResolveEffectiveFileNameLineCount` 几何归一 + 右键"查看"菜单开关 + 设置页"格子单独管理"两张本树习语 SettingsCard(选择器 + 隐藏开关)+ 最小覆盖存储(期望态等于全局态时清 null)+ 备份白名单 `iconLabelHiddenOverride` + 13 语言 6 新键(3140→3146,ko-KR 自译)+ fork 7 例测试逐字移植;连带重钉 4 处契约(SliceOwnership LayoutAndSettings 17→19 + FileWidgetSettingsSection=4、AotStage4D1B 226→228/193→195/493→497、ToggleSwitchAccessibility 1→2、SearchCatalog 2 条目);全套测试 6114/6114、AOT 门零漂移(profile 65、WMC1510 808)、冒烟通过。

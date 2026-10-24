@@ -1225,6 +1225,14 @@ public sealed partial class FileSurfaceContent
         };
         view.Items.Add(listView);
         view.Items.Add(CreateIconSizeMenu());
+        var hideIconLabelItem = new ToggleMenuFlyoutItem
+        {
+            Text = T("Widget.IconLabel.Hidden"),
+            IsChecked = ViewModel.EffectiveIconLabelHidden
+        };
+        hideIconLabelItem.Click += (_, _) =>
+            ViewModel.SetEffectiveIconLabelHidden(!ViewModel.EffectiveIconLabelHidden);
+        view.Items.Add(hideIconLabelItem);
         flyout.Items.Add(view);
 
         var sortBy = new MenuFlyoutSubItem
