@@ -788,12 +788,15 @@ public sealed class WidgetZOrderRestoreContractTests
             "src/DeskBox/Views/WidgetWindowBase.Interaction.cs"));
         string clear = SliceMethod(
             interaction,
-            "protected void ClearTopMostOnly()",
+            "protected void ClearTopMostOnly(bool absoluteDesktopBottom",
             "// ── Drag logic");
 
         // PreservePeerOrder deliberately leaves a raised window at its
         // current level; marking it bedded would blind the Deactivated
         // funnel that owns its descent (the flyout-Esc lingering loop).
+        // The absolute-settle branch (startup sink) bypasses this policy by
+        // design, so scope these pins to the relative branch that follows
+        // ClearTopMostPreservingForeground.
         Assert.Contains(
             "out RelativeLayerRestoreDisposition disposition",
             clear,
@@ -805,10 +808,13 @@ public sealed class WidgetZOrderRestoreContractTests
         // Line-ending-agnostic form pins (the previous multi-line literal
         // never matched a CRLF checkout): the flag write must sit inside the
         // disposition guard and be the only unconditional-form-free write.
-        int guard = clear.IndexOf(
+        string relativeBranch = clear.Substring(clear.IndexOf(
+            "ClearTopMostPreservingForeground(",
+            StringComparison.Ordinal));
+        int guard = relativeBranch.IndexOf(
             "disposition != RelativeLayerRestoreDisposition.PreservePeerOrder",
             StringComparison.Ordinal);
-        int flagWrite = clear.IndexOf("IsAtDesktopLayer = true;", StringComparison.Ordinal);
+        int flagWrite = relativeBranch.IndexOf("IsAtDesktopLayer = true;", StringComparison.Ordinal);
         Assert.True(guard >= 0 && flagWrite > guard,
             "the bedded-flag write must live inside the disposition guard");
     }
@@ -890,14 +896,75 @@ public sealed class WidgetZOrderRestoreContractTests
         // T3 (2026-10-18): force-restoring visible windows mid-animation
         // dismantles the band being raised; this path is also the only
         // immediate re-layerer for visible windows on QR→dynamic switches,
-        // so a deferral during the toggle must re-invoke, not drop.
+        // so a deferral during the toggle must re-invoke, not drop. The
+        // re-invocation carries the absolute-settle flag so a startup
+        // refresh deferred past the toggle window cannot silently downgrade
+        // to the relative policy.
         Assert.Contains("_isTogglingWidgetsDesktopLayer", refresh, StringComparison.Ordinal);
         int deferredCall = refresh.IndexOf(
-            "RefreshVisibleWidgetDesktopLayers(reason);",
+            "RefreshVisibleWidgetDesktopLayers(reason, absoluteDesktopBottom);",
             refresh.IndexOf("_isTogglingWidgetsDesktopLayer", StringComparison.Ordinal),
             StringComparison.Ordinal);
         Assert.True(deferredCall > 0,
             "the deferred branch must re-invoke the refresh after the retry delay");
+    }
+
+    [Fact]
+    public void StartupSettle_UsesAbsoluteDesktopBottomWhileInteractivePathsStayRelative()
+    {
+        string manager = File.ReadAllText(TestPaths.FromRepository(
+            "src/DeskBox/Services/WidgetManager.cs"));
+        string zOrder = File.ReadAllText(TestPaths.FromRepository(
+            "src/DeskBox/Services/WidgetManager.ZOrder.cs"));
+        string interaction = File.ReadAllText(TestPaths.FromRepository(
+            "src/DeskBox/Views/WidgetWindowBase.Interaction.cs"));
+        string app = File.ReadAllText(TestPaths.FromRepository(
+            "src/DeskBox/App.xaml.cs"));
+
+        // The startup presentation batch is the only raise that settles to the
+        // absolute desktop bottom, regardless of the login-time foreground.
+        Assert.Contains(
+            "RaiseVisibleWidgetsTemporarily(\"startup-restore\", absoluteSettle: true)",
+            manager,
+            StringComparison.Ordinal);
+        Assert.Contains(
+            "window.ForceRestoreDesktopLayerFromManager(absoluteSettle);",
+            zOrder,
+            StringComparison.Ordinal);
+        Assert.Contains(
+            "\"startup-explorer-desktop-ready\",",
+            app,
+            StringComparison.Ordinal);
+        Assert.Contains(
+            "absoluteDesktopBottom: true",
+            app,
+            StringComparison.Ordinal);
+
+        // The absolute branch bypasses the relative policy; the default branch
+        // must keep using it so interactive restores are unchanged.
+        string clearTopMost = SliceMethod(
+            interaction,
+            "protected void ClearTopMostOnly(bool absoluteDesktopBottom",
+            "protected void BeginWindowDragCore");
+        Assert.Contains("WidgetLayerService.MoveToDesktopBottom(HWnd)", clearTopMost, StringComparison.Ordinal);
+        Assert.Contains("ClearTopMostPreservingForeground(", clearTopMost, StringComparison.Ordinal);
+
+        // A tray raise or in-flight interaction racing the startup refresh
+        // must not be flattened.
+        string refresh = SliceMethod(
+            manager,
+            "public void RefreshVisibleWidgetDesktopLayers(",
+            "private void ApplyAppearancePreview()");
+        Assert.Contains("absoluteDesktopBottom &&", refresh, StringComparison.Ordinal);
+        Assert.Contains("!_widgetsRaisedFromTray &&", refresh, StringComparison.Ordinal);
+        Assert.Contains("!IsWidgetInteractionActive;", refresh, StringComparison.Ordinal);
+
+        // Tray-session restore keeps the group-relative policy.
+        string trayRestore = SliceMethod(
+            manager,
+            "private void RestoreRaisedWidgetsToDesktopLayer(bool force)",
+            "public bool SetWidgetPositionLocked");
+        Assert.Contains("window.ForceRestoreDesktopLayerFromManager();", trayRestore, StringComparison.Ordinal);
     }
 
     private static string SliceMethod(string source, string startMarker, string endMarker)

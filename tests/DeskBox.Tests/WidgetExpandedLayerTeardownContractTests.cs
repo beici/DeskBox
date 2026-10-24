@@ -17,7 +17,7 @@ public sealed class WidgetExpandedLayerTeardownContractTests
             "src/DeskBox/Views/ContentWidgetWindow.xaml.cs"));
         string method = SliceMethod(
             source,
-            "public void ForceRestoreDesktopLayerFromManager()",
+            "public void ForceRestoreDesktopLayerFromManager(bool absoluteDesktopBottom",
             "public void RestoreDesktopLayerFromManager()");
 
         // The single wiring point of the teardown fix: without this call the
@@ -25,7 +25,7 @@ public sealed class WidgetExpandedLayerTeardownContractTests
         // restore funnel until the window disappears. It must run before the
         // forced restore and unconditionally.
         int end = method.IndexOf("EndExpandedWidgetLayerLease();", StringComparison.Ordinal);
-        int restore = method.IndexOf("RestoreDesktopLayer(force: true);", StringComparison.Ordinal);
+        int restore = method.IndexOf("RestoreDesktopLayer(force: true", StringComparison.Ordinal);
         Assert.True(end >= 0 && restore > end,
             "lease teardown must precede the forced layer restore");
         Assert.DoesNotContain("HasExpandedWidgetLayerLease", method, StringComparison.Ordinal);

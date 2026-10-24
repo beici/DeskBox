@@ -18,7 +18,7 @@
 
 ## 〇、行动决策(2026-10-24,与维护者逐项确认)
 
-16 个候选行动项已逐项确认;其后五个留档项又补做核对并逐项决策。最终结果:**4 项立项(已实施 1 项:拖入无响应修复;待实施 3 项:启动沉底修复、番茄钟组件、截图增强)、9 项进入待办池(3 项经代码核对降级,第 9 项由立项转入;分三档:建议排期 #1(O(n²))/#5/#9、看产品需要 #6/#7/#12、转观察 #2/#4/#11)、3 项经代码核对不成立移出、4 项不采用/放弃(每格背景+清爽桌面、AI 整理线、独立日历格、滴答桥接)、大方向不立项、其余维护者侧小项留档**。本轮仅整理决策,未动代码;实施时按对应 fork 分支摘取。上游已出现可合并的 34 个落后提交(1.5.9 train)并带来两条约定变化(语言 12→13、AOT 门禁重钉),合并任务见「上游合并任务」;后续工作由其他 agent 接手时,投喂 [docs/forks/agent-handoff-prompt.md](agent-handoff-prompt.md)。
+16 个候选行动项已逐项确认;其后五个留档项又补做核对并逐项决策。最终结果:**4 项立项(已实施 2 项:拖入无响应修复、启动沉底修复;待实施 2 项:番茄钟组件、截图增强)、9 项进入待办池(3 项经代码核对降级,第 9 项由立项转入;分三档:建议排期 #1(O(n²))/#5/#9、看产品需要 #6/#7/#12、转观察 #2/#4/#11)、3 项经代码核对不成立移出、4 项不采用/放弃(每格背景+清爽桌面、AI 整理线、独立日历格、滴答桥接)、大方向不立项、其余维护者侧小项留档**。本轮仅整理决策,未动代码;实施时按对应 fork 分支摘取。上游已出现可合并的 34 个落后提交(1.5.9 train)并带来两条约定变化(语言 12→13、AOT 门禁重钉),合并任务见「上游合并任务」;后续工作由其他 agent 接手时,投喂 [docs/forks/agent-handoff-prompt.md](agent-handoff-prompt.md)。
 
 ### 核对结论(2026-10-24)
 
@@ -81,7 +81,7 @@
 |---|---|---|
 | 拖入格子偶发无响应/空包掩盖 | **病灶存在**:拖放路由事件"到达即写"时间戳(`ContentWidgetWindow.NativeDragDrop.cs:480/1128`)+ 500ms 掩盖窗(:1618);`GetStorageItemsAsync` 失败产出空包无回退(`DeskBoxDragData.cs:175-232`),`SkippedCount>0` 无处理(`FileSurfaceContent.xaml.cs:3176`)——Hidden/System .lnk 拖入即触发 | **已实施(2026-10-24,按合并后实树适配)**:pending 握手 + 结果上报 + 原生回退保留 + Dispose 幂等,详见立项表完成状态;新增 8 例契约测试 |
 | 多选拖动排序 | **已被本仓库解决**:9e414687 自行实现等价块移动数学(`WidgetViewModel.SortingAndWatchers.cs:141`)+ 单测(`FileItemMultiDragTests.cs:841-882`) | 无需移植。遗留疑点:单选前向拖放疑似落点偏后一格(`SortingAndWatchers.cs:102` 无前移修正),需运行时验证后另议 |
-| 启动抬升沉底 | **病灶存在**(默认 Dynamic 模式):启动落位走"相对前台"(`WidgetManager.cs:984` → `RelativeLayerRestorePolicy.cs:35`),前台为第三方窗口时组件被插到其正下(高于其余应用);bedding watchdog 仅 pinned 模式生效,无自愈兜底;`MoveToDesktopBottom` 原语已在(`WidgetLayerService.cs:72`) | **立项(做)**:量级小(约 10 处签名 + 策略位),实施须按 z-order 勿删文档评审 |
+| 启动抬升沉底 | **病灶存在**(默认 Dynamic 模式):启动落位走"相对前台"(`WidgetManager.cs:984` → `RelativeLayerRestorePolicy.cs:35`),前台为第三方窗口时组件被插到其正下(高于其余应用);bedding watchdog 仅 pinned 模式生效,无自愈兜底;`MoveToDesktopBottom` 原语已在(`WidgetLayerService.cs:72`) | **已实施(2026-10-25,按合并后实树适配)**:lease 增绝对沉底策略位 + 启动刷新守卫,详见立项表完成状态;fork 两例策略测试逐字移植 + 契约测试适配 |
 
 **特性类(四项)**
 
@@ -119,11 +119,13 @@
 | # | 事项 | 来源 | 关键提交 | 备注 |
 |---|---|---|---|---|
 | 补充 1 | 拖入格子偶发无响应/空包掩盖修复 | agogo233 | [2952c9c1](https://github.com/agogo233/DeskBox/commit/2952c9c1b62f3bc434cc76bb4fd5fe7a0d09e102) | 病灶 firsthand 复核存在;**已实施(2026-10-24,见下方完成状态)** |
-| 补充 2 | 启动抬升沉底修复 | agogo233 | [5c3a767f](https://github.com/agogo233/DeskBox/commit/5c3a767f0af2b8515bd6bc99e68bc581125f55af) | 默认 Dynamic 模式无自愈兜底;按 z-order 勿删文档评审合入 |
+| 补充 2 | 启动抬升沉底修复 | agogo233 | [5c3a767f](https://github.com/agogo233/DeskBox/commit/5c3a767f0af2b8515bd6bc99e68bc581125f55af) | 默认 Dynamic 模式无自愈兜底;按 z-order 勿删文档评审合入;**已实施(2026-10-25,见下方完成状态)** |
 | 补充 3 | 番茄钟组件(Pomodoro kind) | bupocc | [47dfd480](https://github.com/bupocc/DeskBox/commit/47dfd4802362566a967491fb2bf586f66e97733a)、[1df8bff3](https://github.com/bupocc/DeskBox/commit/1df8bff3c558b777155ef4b6511a93e1ecaa5b1d) | 真空缺;纯增量,按本仓库 kind 接线面重做,三层测试 + 13 语言 |
 | 补充 4 | 截图增强(区域/无遮挡窗口捕获 + 图像写剪贴板) | bbkien2312 | [49d306e9](https://github.com/bbkien2312/DeskBox-mrKBB/commit/49d306e965eb525123980a502aeefadff9886e20)、[ad4480c5](https://github.com/bbkien2312/DeskBox-mrKBB/commit/ad4480c5ae2090aca9a3ef6a5235e01d2bb93555) | 真空缺;**前置条件:先出 System.Drawing → WIC/SoftwareBitmap 的 AOT 替换设计评审再动码**;新增 NuGet(Vortice)走双 lock + WMC1510 审计;下游复用 QuickCapture 图像读取线 |
 
 > **完成状态(2026-10-25,补充 1 已执行)**:拖入修复按 1.5.9 合并后实树适配落地(fork 原思路 + 两处本地化偏差,均有因):①`GroupFileDrop_Drop` 改为"到达置 pending + 临时时间戳",不再到达即定局,也不再取消已排程的原生回退(修复原生回调先排程时空包不可恢复的次序缺口);②`FileSurfaceContent.Root_Drop` 所有返回/异常路径经 `NotifyHostXamlDropResult` 上报真实结果,宿主按 **窗口句柄**解析(组窗口成员 id ≠ 窗口 id,fork 原按 id 查找会静默失效),空包(`GetStorageItemsAsync` 整批失败)上报失败 → 清掩码 → 原生 CF_HDROP 回退导入同一释放;③冲突解除路径上报成功(本地偏差:原生导入守卫只复查 busy 不复查传输冲突,照 fork 上报失败会让原生路径重试刚被阻断的传输);④新拖拽手势清残留 pending(fork 未做,组标签页落点会毒化后续导入);⑤`DroppedFileBatch.Dispose` 幂等。新增 `DropResponseMaskContractTests`(8 例);全套 6104/6104 通过(5 例为测试镜像缺 `.github`/`rust-toolchain.toml` 的环境假失败,补齐后 5/5);AOT 门 profile 65 无漂移(纯 C# 变更,WMC1510 808 不变)。
+
+> **完成状态(2026-10-25,补充 2 已执行)**:启动沉底按 1.5.9 合并后实树适配落地:①`WidgetTemporaryRaiseLeasePolicy` lease 增 `AbsoluteSettle` 策略位,`Acquire` 携带、`Release`/`Forget` 保留,交互 `Acquire` 默认 relative 覆盖启动值(fork 两例策略测试逐字移植);②启动两入口标 absolute——`startup-restore` 批次抬升(`RaiseVisibleWidgetsTemporarily(…, absoluteSettle: true)`)与 `startup-explorer-desktop-ready` 刷新(`RefreshVisibleWidgetDesktopLayers(…, absoluteDesktopBottom: true)`),2.3s lease 恢复与 2.4s 启动刷新均落到桌面绝对底层;③刷新守卫 `absoluteDesktopBottom && !_widgetsRaisedFromTray && !IsWidgetInteractionActive`——托盘抬升或交互进行中不作绝对沉底;④绝对分支走 `MoveToDesktopBottom(HWnd)` 绕过"相对前台"策略,Release 前记前台窗口句柄+类名日志(新 helper `GetWindowClassNameSafe`);fork 的 `QuickCaptureWidgetWindow` 宿主在本树已被 DEF-027 移除,改动全部映射到 `ContentWidgetWindow` 唯一实现;⑤契约测试适配:刷新重入两处签名、`ClearTopMostOnly` 双分支(absolute 走 `MoveToDesktopBottom`,relative 保留 out-disposition + PreservePeerOrder)、托盘恢复无参调用钉死。全套测试 **6107/6107** 通过;AOT 门 profile 65 无漂移(纯 C# 变更);冒烟实例(01:06 构建)正常起窗。
 
 ### 待办池(9 项,均已记录;实施分档见「实施必要性复核」——第一档 #1/#5/#9 建议排期,第二档 #6/#7/#12 看产品需要,第三档 #2/#4/#11 转观察)
 
@@ -358,7 +360,7 @@
 - **实现方式**:整条线是跟随 upstream 1.5.6/1.5.8 及 dev-1.6(pluginization、GlancePackage、Abstractions、native plugin_signature 能力位 ed25519)的长期混合树;自身功能集中在 DragDrop / FileSurfaceContent / 设置 facade;动了 12 语言 Strings(净增键,合规);未新开 WidgetContent 路径外的宿主。
 - **对本仓库的价值**:【有启发】shortcut-outside-desktop 默认值、拖放空包掩盖修复与多选重排计算器思路可摘取,但整线基于 dev-1.6 混合树无法整体合并;启动沉底修复与本仓库 z-order 体系(`WidgetShowDesktopSelfHealService` 等)重叠,移植前需按 z-order 生命周期文档合并设计。
 
-> **核对注(2026-10-24,2026-10-25 更新)**:三修已逐一核对——拖入无响应/空包掩盖**病灶存在,已立项,已于 2026-10-25 实施落地**(适配合并后实树,见〇节立项表完成状态);启动抬升沉底**病灶存在(默认 Dynamic 模式),已立项**(按勿删文档评审);多选重排**已被本仓库 9e414687 等价解决**,无需移植,仅遗留"单选前向拖放疑似落点偏后一格"疑点待运行时验证。
+> **核对注(2026-10-24,2026-10-25 更新)**:三修已逐一核对——拖入无响应/空包掩盖**病灶存在,已立项,已于 2026-10-25 实施落地**(适配合并后实树,见〇节立项表完成状态);启动抬升沉底**病灶存在(默认 Dynamic 模式),已立项,已于 2026-10-25 实施落地**(绝对沉底策略位 + 启动刷新守卫,见〇节立项表完成状态);多选重排**已被本仓库 9e414687 等价解决**,无需移植,仅遗留"单选前向拖放疑似落点偏后一格"疑点待运行时验证。
 
 ### wrust0608/DeskBox(★0,pushed 2026-10-03)——有启发
 
@@ -597,3 +599,4 @@
 - **v1.7(2026-10-24)**:登记上游合并任务——核实 upstream/main 零新增但 wip/fix-bug 落后 34 个提交(1.5.9 发布 train),feat/160-kickoff 新增 22 个提交(设置宿主拆分,未进 main,仅观察);写明合并铁则(不影响现有功能/冲突选最优解/语言 12→13/AOT 门禁重钉/合并后验证清单);生成接手提示词 `docs/forks/agent-handoff-prompt.md`。
 - **v1.8(2026-10-24)**:任务 A 执行完毕——34 提交合并落地(见上方「完成状态」块);〇节核对结论锚点按合并后实树刷新(#2 bedding watchdog → `WidgetManager.ZOrder.cs:579-655`;#3 → `Backdrop.cs:107-111`;#4 → `App.Tray.cs:303-321/:533-611`;#5 托盘策略 1.5.9 后内联至 `App.Tray.cs:1665` 且新栈待重核;#8 → `SearchPopupWindow.xaml.cs:2062-2086/:1649-1661`;#13 → `Features/Appearance/AppearanceSettingsViewModel.cs:166-170`;拖入行 → `NativeDragDrop.cs:480/1128/:1618`、`FileSurfaceContent.xaml.cs:3176`;#6 计数 9→10 处;#9 `FileWidgetIconLayout.cs` 已移至 Services/);本仓库语言约定行(番茄钟立项/待办 #9)改 13 语言;AOT 重钉记录(796→808、profile 64→65)入完成状态块。
 - **v1.9(2026-10-25)**:补充 1(拖入无响应/空包掩盖修复)实施完毕——pending 握手 + 全路径结果上报(宿主按窗口句柄解析)+ 原生回退保留(不再到达即取消)+ 新手势清残留 pending + `DroppedFileBatch.Dispose` 幂等;相对 fork 原版两处有意偏差(冲突解除上报成功、按 HWND 而非 id 找宿主)均记因于立项表完成状态块;新增 `DropResponseMaskContractTests` 8 例;全套测试 6104/6104、AOT 门零漂移、无新增语言键(纯代码路径,13 语言键集不变)。
+- **v1.10(2026-10-25)**:补充 2(启动抬升沉底修复)实施完毕——lease 增 `AbsoluteSettle` 策略位(交互覆盖为 relative),启动两入口(startup-restore 批次抬升 + startup-explorer-desktop-ready 刷新)标 absolute,刷新守卫排除托盘抬升与进行中交互,绝对分支走 `MoveToDesktopBottom` 绕过相对前台策略并记前台窗口日志;fork 的 QuickCapture 宿主映射到本树唯一实现 `ContentWidgetWindow`;两例策略测试逐字移植 + 三例契约测试适配;全套测试 6107/6107、AOT 门零漂移、无新增语言键。
