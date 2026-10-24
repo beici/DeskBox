@@ -33,12 +33,12 @@ DeskBox is a free, open-source Windows desktop organizer with native-feeling Win
 ## Architecture boundaries
 
 - New feature widgets must follow the shared content-window path: `WidgetKind -> WidgetRegistry -> WidgetContentDescriptor -> WidgetContentFactory / IWidgetContentProvider -> IWidgetContent -> ContentWidgetWindow -> WidgetManager`. QuickCapture also runs through this unified host; the legacy `WidgetWindow` and dedicated `QuickCaptureWidgetWindow` hosts are removed.
-- Widget kinds are `File`, `QuickCapture`, `Todo`, `Music`, `Weather` (plus planned `Tags`/`SystemMonitor` placeholders). Do not reintroduce the legacy `Productivity` kind into active creation paths. Reuse `WidgetShell` / `WidgetShellContentHost` for shared shell, menu, and lifecycle behavior.
+- Widget kinds are `File`, `QuickCapture`, `Weather`, `Todo`, `Music`, `Search`, `Glance` (plus planned `Tags`/`SystemMonitor` placeholders). Do not reintroduce the legacy `Productivity` kind into active creation paths. Reuse `WidgetShell` / `WidgetShellContentHost` for shared shell, menu, and lifecycle behavior.
 - `docs/architecture/[重要勿删]widget_zorder_lifecycle.md` is explicitly marked do-not-delete; consult it before changing widget z-order or desktop-layer window lifecycle code.
 
 ## Conventions
 
-- Localization lives in twelve JSON files under `src/DeskBox/Strings` (`en-US.json`, `zh-CN.json`, `zh-TW.json`, `ja-JP.json`, `de-DE.json`, `fr-FR.json`, `es-ES.json`, `pt-BR.json`, `ru-RU.json`, `ar-SA.json`, `hi-IN.json`, `bn-BD.json`). All twelve must keep identical resource-key and formatting-placeholder coverage — add every new string to all of them.
+- Localization lives in thirteen JSON files under `src/DeskBox/Strings` (`en-US.json`, `zh-CN.json`, `zh-TW.json`, `ja-JP.json`, `de-DE.json`, `fr-FR.json`, `es-ES.json`, `pt-BR.json`, `ru-RU.json`, `ar-SA.json`, `hi-IN.json`, `bn-BD.json`, `ko-KR.json`). All thirteen must keep identical resource-key and formatting-placeholder coverage — add every new string to all of them.
 - `Nullable` is enabled; TFM is `net10.0-windows10.0.22621.0`; only x64/ARM64 platforms exist. The .NET SDK is pinned by `global.json` and the Rust toolchain by `rust-toolchain.toml`.
 - NuGet lock files are enabled via `Directory.Build.props`; AOT builds use a separate `packages.aot.lock.json`.
 - Windows 10 is the validated compatibility floor: unsupported materials, rounded corners, and some animations fall back there, so keep behavior working against that floor.
