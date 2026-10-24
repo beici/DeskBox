@@ -268,6 +268,7 @@ public partial class SettingsViewModel
         WidgetKind.Weather => _localizationService.T("WidgetTitleIcon.Label.Weather"),
         WidgetKind.Tags => _localizationService.T("WidgetTitleIcon.Label.Tags"),
         WidgetKind.SystemMonitor => _localizationService.T("WidgetTitleIcon.Label.SystemMonitor"),
+        WidgetKind.Pomodoro => _localizationService.T("WidgetTitleIcon.Label.Pomodoro"),
         _ => _localizationService.T("WidgetTitleIcon.Label.Default")
     };
 
@@ -277,6 +278,7 @@ public partial class SettingsViewModel
         WidgetKind.Todo => "\uE73E",
         WidgetKind.Music => "\uE8D6",
         WidgetKind.Weather => "\uE706",
+        WidgetKind.Pomodoro => "\uE916",
         _ => "\uE8A5"
     };
 

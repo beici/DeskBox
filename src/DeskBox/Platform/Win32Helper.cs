@@ -66,6 +66,42 @@ public static partial class Win32Helper
     [DllImport("winmm.dll", EntryPoint = "timeEndPeriod")]
     private static extern uint TimeEndPeriod(uint periodMilliseconds);
 
+    // ── shell: system event sound aliases (winmm) ──
+
+    private const uint SoundAsync = 0x0001;
+    private const uint SoundNoDefault = 0x0002;
+    private const uint SoundAlias = 0x00010000;
+    private const uint SoundSystem = 0x00200000;
+
+    [DllImport("winmm.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool PlaySound(
+        string soundName,
+        nint moduleHandle,
+        uint flags);
+
+    /// <summary>
+    /// Plays a system event sound alias (like SystemNotification)
+    /// asynchronously without loading any media asset. Best-effort: a
+    /// missing winmm entry point falls back to false instead of throwing.
+    /// </summary>
+    public static bool TryPlaySystemSoundAlias(string alias)
+    {
+        const uint flags =
+            SoundAsync | SoundNoDefault | SoundAlias | SoundSystem;
+        try
+        {
+            return PlaySound(alias, nint.Zero, flags);
+        }
+        catch (Exception ex) when (
+            ex is DllNotFoundException or
+                EntryPointNotFoundException or
+                BadImageFormatException)
+        {
+            return false;
+        }
+    }
+
     /// <summary>
     /// Requests the DirectComposition compositor clock to run at its active
     /// cadence while a short interactive animation is in progress. This is a

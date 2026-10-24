@@ -1455,6 +1455,7 @@ IsHideAnimationRunning = true;
                         WidgetKind.Music => "Music.Title",
                         WidgetKind.Glance => "Glance.Title",
                         WidgetKind.Search => "Search.Title",
+                        WidgetKind.Pomodoro => "Pomodoro.Title",
                         WidgetKind.SystemMonitor => "SystemMonitor.Title",
                         _ => ""
                     };

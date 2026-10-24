@@ -62,14 +62,17 @@ public sealed class AotStage4D1BContractTests
         Assert.Equal(7, usages.Count);
         // 226->228 / 193->195: the per-widget icon-label editor added two
         // SettingsCards (box picker + hide-labels toggle).
-        Assert.Equal(228, usages["toolkit:SettingsCard|HeaderKey"]);
-        Assert.Equal(195, usages["toolkit:SettingsCard|DescriptionKey"]);
+        // 228->235 / 195->202: the pomodoro settings section added seven
+        // SettingsCards (schedule summary + four NumberBoxes + two toggles),
+        // each carrying both a header and a description key.
+        Assert.Equal(235, usages["toolkit:SettingsCard|HeaderKey"]);
+        Assert.Equal(202, usages["toolkit:SettingsCard|DescriptionKey"]);
         Assert.Equal(37, usages["toolkit:SettingsExpander|HeaderKey"]);
         Assert.Equal(23, usages["toolkit:SettingsExpander|DescriptionKey"]);
         Assert.Equal(2, usages["TextBox|HeaderKey"]);
         Assert.Equal(6, usages["InfoBar|HeaderKey"]);
         Assert.Equal(6, usages["InfoBar|DescriptionKey"]);
-        Assert.Equal(497, usages.Values.Sum());
+        Assert.Equal(511, usages.Values.Sum());
     }
 
     [Fact]

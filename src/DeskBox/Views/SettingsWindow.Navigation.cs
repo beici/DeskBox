@@ -1,4 +1,4 @@
-﻿using DeskBox.Controls;
+using DeskBox.Controls;
 using DeskBox.Helpers;
 using DeskBox.Models;
 using DeskBox.Services;
@@ -52,6 +52,7 @@ public sealed partial class SettingsWindow
         // FeatureWidgets family
         "QuickCaptureSettings", "TodoSettings", "MusicSettings",
         "WeatherSettings", "GlanceSettings", "SearchSettings",
+        "PomodoroSettings",
         // Appearance family
         "AppearanceMaterialSettings", "AppearanceDensitySettings",
         "AppearanceWindowSettings", "AppearanceAnimationSettings",

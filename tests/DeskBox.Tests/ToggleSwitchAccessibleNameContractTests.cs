@@ -17,6 +17,9 @@ public sealed class ToggleSwitchAccessibleNameContractTests
         { "src/DeskBox/Views/SettingsWindow.xaml", 51 },
         { "src/DeskBox/Views/SettingsSections/SearchSettingsSection.xaml", 4 },
         { "src/DeskBox/Views/SettingsSections/GlanceWidgetSettingsSection.xaml", 4 },
+        // The pomodoro section hosts the two completion-feedback switches
+        // (sound / native notification); both reuse their card header keys.
+        { "src/DeskBox/Views/SettingsSections/PomodoroSettingsSection.xaml", 2 },
         // 1->2: the per-widget icon-label editor added the hide-labels
         // toggle next to the pre-existing native-context-menu switch.
         { "src/DeskBox/Views/SettingsSections/FileWidgetSettingsSection.xaml", 2 },
