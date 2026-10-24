@@ -112,6 +112,8 @@
 
 设置宿主拆分线(独立宿主进程 + IPC,与本 fork 的 settings coordinator 体系/`DeskBox.Abstractions` 契约大面积重叠)。动作:定期 `git fetch upstream` 观察其是否进 main;进 main 后按任务 A 流程专项评估(重点:layout/settings 域权威语义、宿主 IPC 面与本 fork 私有设置的冲突面);用户点名提前采用时,先出专项冲突评估再动。
 
+> **观察记录(2026-10-25)**:`git fetch upstream` 核实——main 仍为 `1fdf0bd9` 零新增;kickoff 前进 4 个提交 `1493e3bd..7f65041c`(审计轮 R6 `ce64599e`/R7 `ae89b501`/R8 `2b137778`/R9 `7f65041c`,修复设置宿主拆分线大量 P0/P1),累计领先 main 39 个提交,仍未进 main;维持只观察不合并。
+
 **接手提示词**:后续工作交给其他 agent 时,投喂 [docs/forks/agent-handoff-prompt.md](agent-handoff-prompt.md)。
 
 ### 立项(待实施,合计 4 项)
@@ -126,6 +128,8 @@
 > **完成状态(2026-10-25,补充 1 已执行)**:拖入修复按 1.5.9 合并后实树适配落地(fork 原思路 + 两处本地化偏差,均有因):①`GroupFileDrop_Drop` 改为"到达置 pending + 临时时间戳",不再到达即定局,也不再取消已排程的原生回退(修复原生回调先排程时空包不可恢复的次序缺口);②`FileSurfaceContent.Root_Drop` 所有返回/异常路径经 `NotifyHostXamlDropResult` 上报真实结果,宿主按 **窗口句柄**解析(组窗口成员 id ≠ 窗口 id,fork 原按 id 查找会静默失效),空包(`GetStorageItemsAsync` 整批失败)上报失败 → 清掩码 → 原生 CF_HDROP 回退导入同一释放;③冲突解除路径上报成功(本地偏差:原生导入守卫只复查 busy 不复查传输冲突,照 fork 上报失败会让原生路径重试刚被阻断的传输);④新拖拽手势清残留 pending(fork 未做,组标签页落点会毒化后续导入);⑤`DroppedFileBatch.Dispose` 幂等。新增 `DropResponseMaskContractTests`(8 例);全套 6104/6104 通过(5 例为测试镜像缺 `.github`/`rust-toolchain.toml` 的环境假失败,补齐后 5/5);AOT 门 profile 65 无漂移(纯 C# 变更,WMC1510 808 不变)。
 
 > **完成状态(2026-10-25,补充 2 已执行)**:启动沉底按 1.5.9 合并后实树适配落地:①`WidgetTemporaryRaiseLeasePolicy` lease 增 `AbsoluteSettle` 策略位,`Acquire` 携带、`Release`/`Forget` 保留,交互 `Acquire` 默认 relative 覆盖启动值(fork 两例策略测试逐字移植);②启动两入口标 absolute——`startup-restore` 批次抬升(`RaiseVisibleWidgetsTemporarily(…, absoluteSettle: true)`)与 `startup-explorer-desktop-ready` 刷新(`RefreshVisibleWidgetDesktopLayers(…, absoluteDesktopBottom: true)`),2.3s lease 恢复与 2.4s 启动刷新均落到桌面绝对底层;③刷新守卫 `absoluteDesktopBottom && !_widgetsRaisedFromTray && !IsWidgetInteractionActive`——托盘抬升或交互进行中不作绝对沉底;④绝对分支走 `MoveToDesktopBottom(HWnd)` 绕过"相对前台"策略,Release 前记前台窗口句柄+类名日志(新 helper `GetWindowClassNameSafe`);fork 的 `QuickCaptureWidgetWindow` 宿主在本树已被 DEF-027 移除,改动全部映射到 `ContentWidgetWindow` 唯一实现;⑤契约测试适配:刷新重入两处签名、`ClearTopMostOnly` 双分支(absolute 走 `MoveToDesktopBottom`,relative 保留 out-disposition + PreservePeerOrder)、托盘恢复无参调用钉死。全套测试 **6107/6107** 通过;AOT 门 profile 65 无漂移(纯 C# 变更);冒烟实例(01:06 构建)正常起窗。
+
+> **接手甄别(2026-10-25,按提示词第 2 节流程执行)**:上表与各完成状态块经实树逐项核验——任务 A 合并(`de394a01`+`ec3ba646`)、补充 1(`d8cb48ae`)、补充 2(`4df21ef4`)、待办 #9(`4bc898a2`)、#1①(`cb6f532f`)、#5(`d03648fb`)全部属实,代码锚点抽验一致,**无降级项、无部分完成虚报**;v1.14 交接流程登记随后补提交为 `7f533583`。环境侧记:本机当前用户为 `p15\scrip`,dotnet SDK 仅存在于 `C:\Users\scrip\.dotnet`(须设 `DOTNET_ROOT` 并显式调用该 dotnet.exe);测试需 TMP/TEMP 重定向到仓库内 `.testtmp`(系统 TEMP 下 testhost 写入被本机行为防御软件拦截,重定向后 6117 例中仅余 10 例环境性失败,处置随补充 3 实施块记录)。
 
 ### 待办池(9 项,均已记录;实施分档见「实施必要性复核」——第一档 #1/#5/#9 建议排期,第二档 #6/#7/#12 看产品需要,第三档 #2/#4/#11 转观察)
 
@@ -627,3 +631,4 @@
 - **v1.13(2026-10-25)**:待办池 #5(托盘 show 期 E_NOTIMPL 降级)实施完毕——`IsSecondWindowHostFailure` 扩展认 E_NOTIMPL(0x80004001,Win11 26200),show 期该异常接入既有重建/降级阶梯(赋值期 catch-all 链本已有,无需改);`TrayContextMenuResilienceTests` 断言同步;全套测试 6117/6117、AOT 门零漂移、冒烟通过。
 - **v1.14(2026-10-25 交接流程登记)**:接手提示词增补并重排编号——新增第 2 节「现状甄别」(部分任务已由其他会话完成,接手 agent 以实树为准逐项甄别已完成/部分完成/未动,同一问题多实现时分析最优解方案,不轻信文档与提交信息)与第 9 节「迭代式深度审查循环」(立项与待办池全部关闭后:深度审查→修复→再审查,退出条件为连续一轮无 P0/P1 重大缺陷);**反过度工程硬要求**入文(每项修复前过"是否有必要实施"论证、只修 P0/P1、P2 记档、不引入新抽象/不顺手重构);提示词补现状快照(截至 v1.13:合并 A 与补充 1/2、#9/#1①/#5 已完成,测试 6117/6117、AOT profile 65/WMC1510 808)并同步 13 语言现状;本报告〇节补「收尾:迭代式深度审查循环与反过度工程」小节与接手注意。
 - **v1.15(2026-10-25)**:提示词第 8 节改写为**鼓励使用 subagent**——唯一硬约束为同时运行不超过 5 个;工作模式不设限(勘察/验证/设计/并行实施/对抗审查等均由接手 agent 自行分析决定,单 agent 串行同样合法),示例仅启发;第 7 节"不同时开多条写树实施线"限制同步解除;验收标准(身份/红线/证据/文档回写)与模式脱钩。
+- **v1.16(2026-10-25)**:接手甄别与上游观察登记——第 2 节流程执行完毕:任务 A 合并与补充 1/补充 2/待办 #9/#1①/#5 六项已实施工作经实树逐项核验属实、无降级项(〇节新增「接手甄别」确认块,提交号 `de394a01`/`d8cb48ae`/`4df21ef4`/`4bc898a2`/`cb6f532f`/`d03648fb`,v1.14 登记 `7f533583`);任务 B 观察记录:main `1fdf0bd9` 零新增,kickoff `1493e3bd..7f65041c` +4 审计轮(R6-R9,设置宿主拆分 P0/P1 修复),领先 main 39,未进 main;环境侧记入甄别块(用户 `p15\scrip` 的 per-user SDK 路径、测试 TMP/TEMP 重定向与残余 10 例环境性失败的处置指引)。
