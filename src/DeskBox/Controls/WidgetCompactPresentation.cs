@@ -60,4 +60,10 @@ public sealed record WidgetCompactPresentation(
     // and compact transition animations remain on independent layers.
     double FullBleedBackgroundOpacity = 1.0,
     // Bundled vector icon shown in place of the default glyph (weather).
-    ImageSource? IconImage = null);
+    ImageSource? IconImage = null,
+    // Accessible label for the compact primary action; empty falls back to
+    // the Todo mark-completed string (Pomodoro feeds Start/Pause here).
+    string PrimaryActionLabel = "",
+    // Marks per-second live text updates (countdowns). The shell then only
+    // swaps text/progress instead of rebuilding the compact surface.
+    bool IsLiveTextUpdate = false);
