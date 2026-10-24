@@ -839,8 +839,17 @@ public partial class App
         // (Activate is synchronously followed by SW_HIDE, so Loaded never
         // fires), leaving the host frame without a XamlRoot; every flyout
         // ShowAt then throws this ArgumentException.
-        return exception is ArgumentException &&
-            exception.Message.Contains("XamlRoot", StringComparison.Ordinal);
+        if (exception is ArgumentException &&
+            exception.Message.Contains("XamlRoot", StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        // Windows 11 build 26200 rejects the second-window flyout host with
+        // E_NOTIMPL (0x80004001) — the same broken host with a different
+        // symptom — so it joins the rebuild-then-degrade ladder instead of
+        // the log-only path that would leave the tray menu dead.
+        return exception.HResult == unchecked((int)0x80004001);
     }
 
     private void ShowTrayContextMenuInNativeMode(DrawingPoint point)

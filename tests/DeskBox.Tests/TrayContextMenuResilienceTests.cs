@@ -87,14 +87,16 @@ public sealed class TrayContextMenuResilienceTests
     {
         string tray = Read("src/DeskBox/App.Tray.cs");
 
-        // Only the XamlRoot ArgumentException participates in the fallback;
-        // other failures keep the historical log-only behavior.
+        // The XamlRoot ArgumentException and Windows 11 26200's E_NOTIMPL
+        // from the second-window host participate in the fallback; other
+        // failures keep the historical log-only behavior.
         string filter = Slice(
             tray,
             "private static bool IsSecondWindowHostFailure",
             "private void ShowTrayContextMenuInNativeMode");
         Assert.Contains("ArgumentException", filter, StringComparison.Ordinal);
         Assert.Contains("\"XamlRoot\"", filter, StringComparison.Ordinal);
+        Assert.Contains("0x80004001", filter, StringComparison.Ordinal);
 
         string show = Slice(
             tray,
