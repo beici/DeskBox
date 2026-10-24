@@ -7,6 +7,7 @@ using DeskBox.Models;
 using DeskBox.Platform;
 using DeskBox.Services;
 using DeskBox.ViewModels;
+using DeskBox.Views;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -3070,6 +3071,12 @@ public sealed partial class FileSurfaceContent :
         ClearStackMemberDropTarget();
         ResetExternalDropPreview();
         ApplyDropVisual(FileDropVisualState.None);
+        // Every return path below reports its outcome to the hosting window so
+        // the native CF_HDROP fallback knows whether the routed WinUI drop
+        // actually consumed the release. The host's pending flag only clears
+        // on a report; an unreported empty payload would otherwise strand the
+        // fallback and silently drop the files (agogo233 2952c9c1).
+        bool xamlDropNotified = false;
         if (_isImportBusy ||
             HasTransferConflict(payload.Paths, ViewModel.CurrentFolderPath))
         {
@@ -3087,6 +3094,11 @@ public sealed partial class FileSurfaceContent :
                             ViewModel.CurrentFolderPath));
             }
             ResetDragPayloadCache();
+            // Resolved with blocking feedback: the native path must not retry
+            // a transfer the surface just refused (its import guard re-checks
+            // busy state but not transfer conflicts).
+            NotifyHostXamlDropResult(success: true);
+            xamlDropNotified = true;
             return;
         }
 
@@ -3117,6 +3129,9 @@ public sealed partial class FileSurfaceContent :
                 CloseStackPopover();
             }
             ResetDragPayloadCache();
+            // Internal arrangement resolved the release; nothing to import.
+            NotifyHostXamlDropResult(success: true);
+            xamlDropNotified = true;
             return;
         }
 
@@ -3133,6 +3148,8 @@ public sealed partial class FileSurfaceContent :
                 PersistSurfaceReorder();
                 ResetExternalDropPreview();
                 ResetDragPayloadCache();
+                NotifyHostXamlDropResult(success: true);
+                xamlDropNotified = true;
                 return;
             }
 
@@ -3149,6 +3166,8 @@ public sealed partial class FileSurfaceContent :
             PersistSurfaceReorder();
             ResetExternalDropPreview();
             ResetDragPayloadCache();
+            NotifyHostXamlDropResult(success: true);
+            xamlDropNotified = true;
             return;
         }
 
@@ -3174,6 +3193,13 @@ public sealed partial class FileSurfaceContent :
                 $"[DropOperation] operation={dropOperationId} widget={WidgetId} " +
                 $"stage=PayloadMaterialized count={droppedFiles.Count} " +
                 $"skipped={batch.SkippedCount}");
+            // Only a payload that actually materialized counts as consumed.
+            // An empty batch (WinRT GetStorageItemsAsync fails wholesale for
+            // Hidden|System .lnk, 0x8007016C) reports failure so the hosting
+            // window clears its dedup stamp and the native CF_HDROP fallback
+            // imports the same release instead of a silent no-op.
+            NotifyHostXamlDropResult(droppedFiles.Count > 0);
+            xamlDropNotified = true;
             string[] paths = droppedFiles
                 .Select(file => file.Path)
                 .Distinct(StringComparer.OrdinalIgnoreCase)
@@ -3302,6 +3328,13 @@ public sealed partial class FileSurfaceContent :
             App.Log(
                 $"[DropOperation] operation={dropOperationId} widget={WidgetId} " +
                 "stage=Canceled");
+            if (!xamlDropNotified)
+            {
+                // The payload never materialized, so the native fallback
+                // should get its turn at the release.
+                NotifyHostXamlDropResult(success: false);
+                xamlDropNotified = true;
+            }
             if (_activeImportCancellation is not null)
             {
                 await CompleteTrackedImportAsync(
@@ -3314,6 +3347,11 @@ public sealed partial class FileSurfaceContent :
             App.Log(
                 $"[DropOperation] operation={dropOperationId} widget={WidgetId} " +
                 $"stage=Failed error={ex}");
+            if (!xamlDropNotified)
+            {
+                NotifyHostXamlDropResult(success: false);
+                xamlDropNotified = true;
+            }
             ShowFeedback(new(
                 DescribeImportFailure(ex, requestedCount: 0),
                 WidgetFeedbackSeverity.Error,
@@ -3345,6 +3383,49 @@ public sealed partial class FileSurfaceContent :
     internal void HandleHostEdgeDrop(DragEventArgs e)
     {
         Root_Drop(Root, e);
+    }
+
+    /// <summary>
+    /// Reports the routed WinUI drop outcome to the hosting
+    /// <see cref="ContentWidgetWindow"/> so its native CF_HDROP fallback can
+    /// decide whether the release still needs importing. The host is resolved
+    /// by window handle: in a group window the member surface's widget id
+    /// differs from the window id, so the manager's id lookup would miss.
+    /// </summary>
+    private void NotifyHostXamlDropResult(bool success)
+    {
+        try
+        {
+            if (App.Current?.WidgetManager is not { } manager ||
+                _hostWindowHandle == IntPtr.Zero)
+            {
+                return;
+            }
+
+            ContentWidgetWindow? host = null;
+            foreach (ContentWidgetWindow window in manager.ContentWidgets.Values)
+            {
+                if (window.WindowHandle == _hostWindowHandle)
+                {
+                    host = window;
+                    break;
+                }
+            }
+
+            if (host is null &&
+                manager.ContentWidgets.TryGetValue(WidgetId, out var byId))
+            {
+                host = byId;
+            }
+
+            host?.NotifyXamlDropResult(success, WidgetId);
+        }
+        catch (Exception ex)
+        {
+            App.Log(
+                "[DropOperation] Failed to report the routed drop result: " +
+                ex.Message);
+        }
     }
 
     private void SetImportBusy(bool isBusy)

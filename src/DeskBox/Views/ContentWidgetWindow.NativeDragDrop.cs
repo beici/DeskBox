@@ -35,6 +35,13 @@ public sealed partial class ContentWidgetWindow
     private DroppedFileBatch? _groupFileDropBatch;
     private CancellationTokenSource? _pendingNativeFileDropCts;
     private DateTimeOffset _lastXamlFileDropUtc = DateTimeOffset.MinValue;
+    // The routed WinUI Drop claims a release before its async payload read
+    // has finished. Pending means "claimed but not yet reported"; the native
+    // fallback defers to the reported outcome instead of the old arrival
+    // timestamp, which masked empty WinRT payloads (Hidden|System .lnk,
+    // 0x8007016C) into silent no-ops.
+    private volatile bool _isXamlDropPending;
+    private readonly object _xamlDropGate = new();
     private bool _isCachingGroupFileDrop;
     private bool _isGroupFileDropTracking;
     private bool _isGroupFileManualImporting;
@@ -476,14 +483,58 @@ public sealed partial class ContentWidgetWindow
     private void GroupFileDrop_Drop(object sender, DragEventArgs e)
     {
         // The nested FileSurfaceContent received a normal Drop event, so the
-        // fallback must not import the cached source a second time.
-        _lastXamlFileDropUtc = DateTimeOffset.UtcNow;
-        CancelPendingNativeFileDropFallback();
+        // fallback must not import the cached source a second time. The stamp
+        // is provisional: the surface reports the real outcome through
+        // NotifyXamlDropResult, and an empty payload clears it again so the
+        // native CF_HDROP fallback can import the release instead. The
+        // fallback is deliberately NOT cancelled here - cancelling at arrival
+        // made an empty WinRT payload unrecoverable whenever the native
+        // callback had already scheduled the fallback, and the deferred
+        // fallback now stands down by itself on a success report.
+        _isXamlDropPending = true;
+        lock (_xamlDropGate)
+        {
+            _lastXamlFileDropUtc = DateTimeOffset.UtcNow;
+        }
         StopGroupFileDropTracking(disposeCachedBatch: true);
+    }
+
+    /// <summary>
+    /// Result report for the routed WinUI drop of one release.
+    /// <paramref name="widgetId"/> is logging-only: a group window hosts
+    /// member surfaces whose widget id differs from the window id, so the
+    /// surface resolves its host by window handle instead.
+    /// </summary>
+    internal void NotifyXamlDropResult(bool success, string widgetId)
+    {
+        _isXamlDropPending = false;
+        lock (_xamlDropGate)
+        {
+            _lastXamlFileDropUtc = success
+                ? DateTimeOffset.UtcNow
+                : DateTimeOffset.MinValue;
+        }
+
+        App.LogVerbose(success
+            ? $"[DropDiagnostic] Routed drop succeeded id={widgetId}"
+            : $"[DropDiagnostic] Routed drop empty id={widgetId}; cleared " +
+              "the mask for the native fallback");
+    }
+
+    private DateTimeOffset GetLastXamlDropUtc()
+    {
+        lock (_xamlDropGate)
+        {
+            return _lastXamlFileDropUtc;
+        }
     }
 
     private void BeginGroupFileDropTracking(DataPackageView dataView)
     {
+        // DragEnter/DragOver open a new gesture. A pending result left by the
+        // previous release (a group-area drop no surface ever reported) must
+        // not keep deferring later native imports.
+        _isXamlDropPending = false;
         if (IsClosing ||
             CurrentContent is not FileWidgetContentAdapter file ||
             file.IsImportBusy ||
@@ -816,6 +867,9 @@ public sealed partial class ContentWidgetWindow
         int screenY,
         bool hasFileData)
     {
+        // OLE DragEnter precedes Drop within a gesture, so a pending routed
+        // result here belongs to the previous release and is stale.
+        _isXamlDropPending = false;
         long pointerGeneration =
             System.Threading.Interlocked.Increment(
                 ref _nativeFileDropPointerGeneration);
@@ -1614,7 +1668,16 @@ public sealed partial class ContentWidgetWindow
         }
 
         string[] ownedPaths = paths.ToArray();
-        if (DateTimeOffset.UtcNow - _lastXamlFileDropUtc <
+        if (_isXamlDropPending)
+        {
+            // The routed WinUI Drop claimed this release and its async
+            // payload read is still running. Do not decide here: the deferred
+            // fallback below imports only if the routed path reports nothing.
+            App.LogVerbose(
+                "[DropTarget] Native import deferred because the routed " +
+                "WinUI drop is pending.");
+        }
+        else if (DateTimeOffset.UtcNow - GetLastXamlDropUtc() <
             TimeSpan.FromMilliseconds(500))
         {
             // The routed WinUI path already committed this drop. Do not leave
@@ -1627,7 +1690,8 @@ public sealed partial class ContentWidgetWindow
             }
 
             App.LogVerbose(
-                "[DropTarget] Native import skipped because WinUI handled the drop.");
+                "[DropTarget] Native import skipped because WinUI handled " +
+                "the drop (success).");
             return;
         }
 
@@ -1660,10 +1724,37 @@ public sealed partial class ContentWidgetWindow
         {
             await Task.Delay(120, cancellation.Token);
             if (cancellation.IsCancellationRequested ||
-                !ReferenceEquals(_pendingNativeFileDropCts, cancellation) ||
-                DateTimeOffset.UtcNow - _lastXamlFileDropUtc <
+                !ReferenceEquals(_pendingNativeFileDropCts, cancellation))
+            {
+                return;
+            }
+
+            if (_isXamlDropPending)
+            {
+                // Give the routed WinUI drop a bounded window to report its
+                // outcome before the native path decides for the release.
+                App.LogVerbose(
+                    "[DropTarget] Native import waiting for the routed " +
+                    "WinUI drop result.");
+                await Task.Delay(300, cancellation.Token);
+                if (cancellation.IsCancellationRequested ||
+                    _isXamlDropPending)
+                {
+                    return;
+                }
+            }
+
+            if (DateTimeOffset.UtcNow - GetLastXamlDropUtc() <
                 TimeSpan.FromMilliseconds(500))
             {
+                // Mirror the schedule-time skip: the routed import owns this
+                // release, so its preview index must not survive for a later
+                // unrelated native import.
+                RunOnNativeFileDropUiThread(file =>
+                    file.ClearPendingNativeDropInsertion());
+                App.LogVerbose(
+                    "[DropTarget] Native import skipped after the delay " +
+                    "because WinUI handled the drop (success).");
                 return;
             }
 

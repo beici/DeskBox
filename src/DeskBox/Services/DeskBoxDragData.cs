@@ -615,6 +615,7 @@ public sealed record DroppedFilePath(string Path, string DisplayName, bool Force
 public sealed class DroppedFileBatch : IDisposable
 {
     private readonly string? _temporaryDirectory;
+    private bool _disposed;
 
     internal DroppedFileBatch(
         IReadOnlyList<DroppedFilePath> files,
@@ -632,6 +633,16 @@ public sealed class DroppedFileBatch : IDisposable
 
     public void Dispose()
     {
+        // Two owners can race to clean the same batch (the routed XAML drop
+        // and the native fallback exchange it after a payload report). The
+        // flag makes the cleanup single-shot so a loser never deletes a
+        // temporary directory the winner just re-created a path in.
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
         if (string.IsNullOrWhiteSpace(_temporaryDirectory) ||
             !Directory.Exists(_temporaryDirectory))
         {
