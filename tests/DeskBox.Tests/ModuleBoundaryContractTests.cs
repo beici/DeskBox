@@ -1,4 +1,4 @@
-﻿using System.Text.RegularExpressions;
+using System.Text.RegularExpressions;
 using System.Reflection;
 using System.Reflection.Emit;
 using DeskBox.Models;
@@ -541,6 +541,10 @@ public sealed class ModuleBoundaryContractTests
         // a primary the same commit created — composite-save rollback inside
         // the store's owned surface.
         ["src/DeskBox/Services/ResilientJsonStore.cs"] = 9,
+        // 3: the screenshot PNG writer's own tmp+move atomic write (temp
+        // cleanup delete, replace-on-existing delete, and the move itself) —
+        // app-state capture files only, never user-file mutation.
+        ["src/DeskBox/Services/ScreenCaptureService.cs"] = 3,
         ["src/DeskBox/Services/TodoWidgetStore.cs"] = 5,
         ["src/DeskBox/Services/VirtualDropFileNameResolver.cs"] = 1,
         ["src/DeskBox/Services/WidgetManager.FeatureWidgets.cs"] = 1,

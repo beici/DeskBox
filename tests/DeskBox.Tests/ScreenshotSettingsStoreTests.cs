@@ -1,0 +1,153 @@
+using DeskBox.Models;
+using DeskBox.Services;
+
+namespace DeskBox.Tests;
+
+/// <summary>
+/// Store-level coverage for the screenshot feature settings, mirroring the
+/// PomodoroSettingsStore tests: the feature keeps its hotkey configuration
+/// in data/screenshot/settings.json (per-feature store pilot pattern)
+/// instead of AppSettings, so the surface under test is persistence, the
+/// write chain, and modifier-bit normalization.
+/// </summary>
+public sealed class ScreenshotSettingsStoreTests
+{
+    private static string CreateStoreDirectory()
+    {
+        string directory = Path.Combine(
+            Path.GetTempPath(),
+            "DeskBox.Tests",
+            $"screenshot-store-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(directory);
+        return directory;
+    }
+
+    [Fact]
+    public void Defaults_AreEnabledWithCtrlAltS()
+    {
+        var settings = new ScreenshotSettings();
+
+        Assert.True(settings.HotkeyEnabled);
+        Assert.Equal(
+            (int)(HotkeyModifierKeys.Control | HotkeyModifierKeys.Alt),
+            settings.HotkeyModifiers);
+        Assert.Equal(0x53, settings.HotkeyKey);
+
+        // Normalize must not move a healthy snapshot.
+        ScreenshotSettings normalized = ScreenshotSettingsStore.Normalize(settings)!;
+        Assert.Equal(settings.HotkeyModifiers, normalized.HotkeyModifiers);
+        Assert.Equal(settings.HotkeyKey, normalized.HotkeyKey);
+    }
+
+    [Fact]
+    public void Normalize_MasksUnknownModifierBits()
+    {
+        var settings = new ScreenshotSettings
+        {
+            HotkeyModifiers = unchecked((int)0xFFFF_FFFF),
+            HotkeyKey = 0x53
+        };
+
+        ScreenshotSettingsStore.Normalize(settings);
+
+        Assert.Equal(
+            (int)(HotkeyModifierKeys.Alt
+                | HotkeyModifierKeys.Control
+                | HotkeyModifierKeys.Shift
+                | HotkeyModifierKeys.Windows),
+            settings.HotkeyModifiers);
+    }
+
+    [Fact]
+    public void Load_OnAMissingFile_ReturnsDefaults()
+    {
+        string directory = CreateStoreDirectory();
+        try
+        {
+            var store = new ScreenshotSettingsStore(directory);
+
+            ScreenshotSettings settings = store.Load();
+
+            Assert.True(settings.HotkeyEnabled);
+            Assert.Equal(0x53, settings.HotkeyKey);
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void Update_PersistsAndRaisesChanged()
+    {
+        string directory = CreateStoreDirectory();
+        try
+        {
+            var store = new ScreenshotSettingsStore(directory);
+            int changedCalls = 0;
+            ScreenshotSettingsStore.Changed += OnChanged;
+            try
+            {
+                store.Update(settings =>
+                {
+                    settings.HotkeyEnabled = false;
+                    settings.HotkeyModifiers = (int)HotkeyModifierKeys.Shift;
+                    settings.HotkeyKey = 0x51;
+                });
+            }
+            finally
+            {
+                ScreenshotSettingsStore.Changed -= OnChanged;
+            }
+            store.WaitForPendingPersist();
+
+            Assert.Equal(1, changedCalls);
+
+            // A second store instance reads the persisted snapshot.
+            var reloaded = new ScreenshotSettingsStore(directory);
+            ScreenshotSettings settings = reloaded.Load();
+            Assert.False(settings.HotkeyEnabled);
+            Assert.Equal((int)HotkeyModifierKeys.Shift, settings.HotkeyModifiers);
+            Assert.Equal(0x51, settings.HotkeyKey);
+
+            void OnChanged() => changedCalls++;
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void Load_OnACorruptedFile_FallsBackToBackupThenDefaults()
+    {
+        string directory = CreateStoreDirectory();
+        try
+        {
+            var store = new ScreenshotSettingsStore(directory);
+            // The first save creates the primary file with a plain move; the
+            // backup only materializes when the second save rolls the prior
+            // primary into settings.json.bak via File.Replace.
+            store.Update(settings => settings.HotkeyKey = 0x51);
+            store.WaitForPendingPersist();
+            store.Update(settings => settings.HotkeyEnabled = false);
+            store.WaitForPendingPersist();
+            string backupPath = ResilientJsonStore.GetBackupPath(
+                Path.Combine(directory, "settings.json"));
+            Assert.True(File.Exists(backupPath));
+
+            File.WriteAllText(Path.Combine(directory, "settings.json"), "{ not json");
+
+            var fresh = new ScreenshotSettingsStore(directory);
+            ScreenshotSettings settings = fresh.Load();
+
+            // The backup holds the first snapshot: key 0x51, still enabled.
+            Assert.Equal(0x51, settings.HotkeyKey);
+            Assert.True(settings.HotkeyEnabled);
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+}

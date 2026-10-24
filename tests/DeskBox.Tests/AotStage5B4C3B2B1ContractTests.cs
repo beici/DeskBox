@@ -162,10 +162,10 @@ public sealed class AotStage5B4C3B2B1ContractTests
             "tests/DeskBox.Tests/JsonSerializationBaselineContractTests.cs");
         string rust = Read("native/deskbox-native/src/lib.rs");
 
-        Assert.Contains("FortyThreeFilesAndHundredTwoCalls", baseline, StringComparison.Ordinal);
-        Assert.Contains("Assert.Equal(43, actual.Count)", baseline, StringComparison.Ordinal);
-        Assert.Contains("Assert.Equal(102, actual.Values.Sum())", baseline, StringComparison.Ordinal);
-        Assert.Contains("Assert.Equal(39, actualContextOwners.Length)", baseline, StringComparison.Ordinal);
+        Assert.Contains("FortyFourFilesAndHundredFiveCalls", baseline, StringComparison.Ordinal);
+        Assert.Contains("Assert.Equal(44, actual.Count)", baseline, StringComparison.Ordinal);
+        Assert.Contains("Assert.Equal(105, actual.Values.Sum())", baseline, StringComparison.Ordinal);
+        Assert.Contains("Assert.Equal(40, actualContextOwners.Length)", baseline, StringComparison.Ordinal);
         Assert.Contains(
             "App.AotTodoNotificationForwardingSmoke.cs\"] = 1",
             baseline,
