@@ -96,6 +96,12 @@ not part of upstream's batch 29-51 settings migration and must not be deleted:
 - `WidgetCompactTransitionProgressPolicy` — frame-rate cap and compact transition skipping
   (`WidgetAnimationFrameRate`, `WidgetCompactFrameSkipPolicy`).
 - `MusicSettingsStore` — per-kind music settings, migrated by `Migration_9_To_10` (schema v10).
+- `PomodoroSettingsStore`, `ScreenshotSettingsStore` — per-feature settings stores on the
+  `MusicSettingsStore` precedent (flat JSON under `data/<feature>/settings.json`, own
+  `JsonSerializerContext`, no AppSettings schema change).
+- `ScreenCaptureService` / `ScreenshotHotkeyService` / `ScreenshotCaptureWindow` — the
+  freeze-screen capture pipeline (GDI capture + WIC PNG encoding, PrintWindow for occluded
+  targets, tray-attached hotkey); design and port notes in `docs/forks/screenshot-capture-design.md`.
 - `DesktopIconGeometryService`, `WidgetMarginReferenceCalculator`, `WidgetPeerOrderMovePlanner`,
   `WidgetTitleAppearanceSettings`, `WidgetMetadataKeys`, `QuickCaptureClipboardColorSettings`.
 - `src/DeskBox.Abstractions` — the fork's pluginization contract assembly (widget contracts,
