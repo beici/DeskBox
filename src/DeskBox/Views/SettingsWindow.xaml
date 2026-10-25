@@ -2530,6 +2530,9 @@ Text="DeskBox" />
                     <DataTemplate x:Key="PomodoroSettingsSectionTemplate" x:DataType="viewModels:SettingsViewModel">
                         <sections:PomodoroSettingsSection x:Name="PomodoroSettingsSection" Visibility="Collapsed" />
                     </DataTemplate>
+                    <DataTemplate x:Key="ScreenshotSettingsSectionTemplate" x:DataType="viewModels:SettingsViewModel">
+                        <sections:ScreenshotSettingsSection x:Name="ScreenshotSettingsSection" Visibility="Collapsed" />
+                    </DataTemplate>
                     <DataTemplate x:Key="PerformanceSettingsSectionTemplate" x:DataType="viewModels:SettingsViewModel">
                         <StackPanel
                     x:Name="PerformanceSettingsSection"
@@ -3650,6 +3653,17 @@ Text="DeskBox" />
                                 MinWidth="176"
                                 ItemsSource="{Binding AvailablePerformanceModeOptions}"
                                 controls:SettingsComboBox.Value="{Binding SelectedPerformanceMode, Mode=TwoWay}" />
+                        </toolkit:SettingsCard>
+
+                        <toolkit:SettingsCard
+                            Click="NestedSettingsButton_Click"
+                            IsClickEnabled="True"
+                            Tag="ScreenshotSettings"
+                            svc:Localized.DescriptionKey="Settings.Screenshot.Description"
+                            svc:Localized.HeaderKey="Settings.Screenshot.Title">
+                            <toolkit:SettingsCard.HeaderIcon>
+                                <FontIcon Glyph="&#xE722;" />
+                            </toolkit:SettingsCard.HeaderIcon>
                         </toolkit:SettingsCard>
 
                         <toolkit:SettingsCard

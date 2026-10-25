@@ -173,7 +173,7 @@ internal static class ScreenCaptureService
 
         try
         {
-            string directory = Path.GetDirectoryName(targetPath);
+            string? directory = Path.GetDirectoryName(targetPath);
             if (!string.IsNullOrEmpty(directory))
             {
                 Directory.CreateDirectory(directory);
@@ -182,31 +182,20 @@ internal static class ScreenCaptureService
             string tempPath = $"{targetPath}.{Guid.NewGuid():N}.tmp";
             try
             {
+                bool encoded;
                 await using (var outputStream = File.Open(tempPath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None))
                 {
-                    using IRandomAccessStream randomAccessStream = outputStream.AsRandomAccessStream();
-                    BitmapEncoder encoder = await BitmapEncoder.CreateAsync(
-                        BitmapEncoder.PngEncoderId,
-                        randomAccessStream);
-                    encoder.SetPixelData(
-                        BitmapPixelFormat.Bgra8,
-                        BitmapAlphaMode.Straight,
-                        (uint)frame.Width,
-                        (uint)frame.Height,
-                        96,
-                        96,
-                        frame.Pixels);
-                    await encoder.FlushAsync();
+                    encoded = await TryEncodePngToStreamAsync(frame, outputStream);
                 }
 
-                if (File.Exists(targetPath))
+                if (!encoded)
                 {
-                    File.Delete(tempPath);
+                    return false;
                 }
-                else
-                {
-                    File.Move(tempPath, targetPath);
-                }
+
+                // Overwriting move: a re-save over an existing file must
+                // replace its content, never silently keep the old bytes.
+                File.Move(tempPath, targetPath, overwrite: true);
             }
             finally
             {
@@ -218,6 +207,42 @@ internal static class ScreenCaptureService
         catch (Exception ex)
         {
             App.Log($"[ScreenCaptureService] PNG encode failed for '{targetPath}': {ex.Message}");
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Encodes a frame as PNG into any writable stream (file stream or an
+    /// in-memory random-access stream for the clipboard path). The caller
+    /// owns the stream lifetime and seek position.
+    /// </summary>
+    internal static async Task<bool> TryEncodePngToStreamAsync(CapturedFrame frame, Stream outputStream)
+    {
+        if (frame.Width <= 0 || frame.Height <= 0 || frame.Pixels.Length == 0)
+        {
+            return false;
+        }
+
+        try
+        {
+            using IRandomAccessStream randomAccessStream = outputStream.AsRandomAccessStream();
+            BitmapEncoder encoder = await BitmapEncoder.CreateAsync(
+                BitmapEncoder.PngEncoderId,
+                randomAccessStream);
+            encoder.SetPixelData(
+                BitmapPixelFormat.Bgra8,
+                BitmapAlphaMode.Straight,
+                (uint)frame.Width,
+                (uint)frame.Height,
+                96,
+                96,
+                frame.Pixels);
+            await encoder.FlushAsync();
+            return true;
+        }
+        catch (Exception ex)
+        {
+            App.Log($"[ScreenCaptureService] PNG stream encode failed: {ex.Message}");
             return false;
         }
     }

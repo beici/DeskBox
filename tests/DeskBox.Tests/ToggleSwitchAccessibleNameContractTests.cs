@@ -20,6 +20,9 @@ public sealed class ToggleSwitchAccessibleNameContractTests
         // The pomodoro section hosts the two completion-feedback switches
         // (sound / native notification); both reuse their card header keys.
         { "src/DeskBox/Views/SettingsSections/PomodoroSettingsSection.xaml", 2 },
+        // The screenshot section hosts the single hotkey-enable switch in the
+        // expander header; it reuses the hotkey title key.
+        { "src/DeskBox/Views/SettingsSections/ScreenshotSettingsSection.xaml", 1 },
         // 1->2: the per-widget icon-label editor added the hide-labels
         // toggle next to the pre-existing native-context-menu switch.
         { "src/DeskBox/Views/SettingsSections/FileWidgetSettingsSection.xaml", 2 },

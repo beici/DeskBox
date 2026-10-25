@@ -23,7 +23,8 @@ public sealed partial class HotkeyRecorderDialog : ContentDialog
     public enum Scope
     {
         Global,
-        Search
+        Search,
+        Screenshot
     }
 
     public sealed record Preset(
@@ -457,11 +458,12 @@ public sealed partial class HotkeyRecorderDialog : ContentDialog
                 {
                     error = _localization.T("Settings.HotkeyRecorder.InvalidGesture");
                 }
-                else if (_scope == Scope.Search &&
+                else if (_scope is Scope.Search or Scope.Screenshot &&
                          gesture.Modifiers.HasFlag(HotkeyModifierKeys.Windows))
                 {
-                    // SearchHotkeyService registers through RegisterHotKey
-                    // without MOD_WIN; the Win chords stay unavailable there.
+                    // SearchHotkeyService and ScreenshotHotkeyService record
+                    // scoped chords; Win combinations stay reserved for the
+                    // OS so the recorded chords stay conflict-free.
                     error = _localization.T("Settings.HotkeyRecorder.WindowsUnsupported");
                 }
                 else if (_conflictChecker(gesture) is { } conflict)

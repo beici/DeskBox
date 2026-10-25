@@ -6605,6 +6605,7 @@ public partial class App : Application
                 }
                 _trayWindow?.Close();
                 _trayWindow = null;
+                ShutdownScreenshotServices();
             }
             catch (Exception ex) { Log($"[Shutdown] Tray window close failed: {ex}"); }
             finally

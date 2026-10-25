@@ -158,6 +158,9 @@ public sealed class ModuleBoundaryContractTests
         ["src/DeskBox/Services/ThemeService.cs"] = 4,
         ["src/DeskBox/Services/StoreAppUpdateService.cs"] = 1,
         ["src/DeskBox/Services/SearchHotkeyService.cs"] = 3,
+        // Screenshot hotkey mirrors SearchHotkeyService's tray-hwnd dispatch:
+        // one App.UiDispatcherQueue marshal inside the subclass proc.
+        ["src/DeskBox/Services/ScreenshotHotkeyService.cs"] = 1,
         ["src/DeskBox/Services/WeatherService.cs"] = 1,
         ["src/DeskBox/Services/JumpListService.cs"] = 1,
         ["src/DeskBox/Services/WidgetChromeMenuBuilder.cs"] = 1,
@@ -541,10 +544,10 @@ public sealed class ModuleBoundaryContractTests
         // a primary the same commit created — composite-save rollback inside
         // the store's owned surface.
         ["src/DeskBox/Services/ResilientJsonStore.cs"] = 9,
-        // 3: the screenshot PNG writer's own tmp+move atomic write (temp
-        // cleanup delete, replace-on-existing delete, and the move itself) —
-        // app-state capture files only, never user-file mutation.
-        ["src/DeskBox/Services/ScreenCaptureService.cs"] = 3,
+        // 2: the screenshot PNG writer's own tmp+move atomic write (the
+        // overwriting move plus temp cleanup) — app-state capture files
+        // only, never user-file mutation.
+        ["src/DeskBox/Services/ScreenCaptureService.cs"] = 2,
         ["src/DeskBox/Services/TodoWidgetStore.cs"] = 5,
         ["src/DeskBox/Services/VirtualDropFileNameResolver.cs"] = 1,
         ["src/DeskBox/Services/WidgetManager.FeatureWidgets.cs"] = 1,

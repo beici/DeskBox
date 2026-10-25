@@ -146,6 +146,8 @@ public sealed partial class SettingsWindow
         FindCreatedSectionElement<global::DeskBox.Views.SettingsSections.PomodoroSettingsSection>("PomodoroSettings", "PomodoroSettingsSection")!;
     private global::Microsoft.UI.Xaml.Controls.StackPanel PerformanceSettingsSection =>
         FindCreatedSectionElement<global::Microsoft.UI.Xaml.Controls.StackPanel>("PerformanceSettings", "PerformanceSettingsSection")!;
+    private global::DeskBox.Views.SettingsSections.ScreenshotSettingsSection ScreenshotSettingsSection =>
+        FindCreatedSectionElement<global::DeskBox.Views.SettingsSections.ScreenshotSettingsSection>("ScreenshotSettings", "ScreenshotSettingsSection")!;
     private global::Microsoft.UI.Xaml.Controls.StackPanel MaintenanceSection =>
         FindCreatedSectionElement<global::Microsoft.UI.Xaml.Controls.StackPanel>("Maintenance", "MaintenanceSection")!;
     private global::Microsoft.UI.Xaml.Controls.StackPanel BackupRestoreSettingsSection =>

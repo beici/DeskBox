@@ -158,6 +158,8 @@ public partial class App
             Log($"[Tray] Tray window resize not applied: {ex.Message}");
         }
 
+        EnsureScreenshotHotkeyService(WindowNative.GetWindowHandle(_trayWindow));
+
         _trayIcon = new TaskbarIcon
         {
             Icon = AppBranding.CreateTrayIcon(SettingsService.Settings.TrayIconStyle ?? "System", IsDarkThemeActive()),

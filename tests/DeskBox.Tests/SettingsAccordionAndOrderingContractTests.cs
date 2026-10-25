@@ -43,7 +43,7 @@ public sealed class SettingsAccordionAndOrderingContractTests
     }
 
     // Spec A2: pinned GeneralSection order
-    // Language < AutoStart < SilentStartup < Performance < Displays < AttachmentStorageMode < Onboarding.
+    // Language < AutoStart < SilentStartup < Performance < Screenshot < Displays < AttachmentStorageMode < Onboarding.
     [Fact]
     public void General_Cards_FollowThePinnedOrder()
     {
@@ -54,6 +54,7 @@ public sealed class SettingsAccordionAndOrderingContractTests
             "HeaderKey=\"Settings.AutoStart.Title\"",
             "HeaderKey=\"Settings.SilentStartup.Title\"",
             "HeaderKey=\"Settings.Performance.Title\"",
+            "HeaderKey=\"Settings.Screenshot.Title\"",
             "HeaderKey=\"Settings.Displays.Title\"",
             "HeaderKey=\"Settings.AttachmentStorageMode.Title\"",
             "HeaderKey=\"Settings.Onboarding.Title\"");

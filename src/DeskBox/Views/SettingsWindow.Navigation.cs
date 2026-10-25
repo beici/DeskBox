@@ -65,7 +65,7 @@ public sealed partial class SettingsWindow
         // CapsuleMode family
         "CapsuleOverridesSettings",
         // General family
-        "PerformanceSettings", "Displays"
+        "PerformanceSettings", "ScreenshotSettings", "Displays"
     ];
 
     private void InitializeSettingsSectionElements()

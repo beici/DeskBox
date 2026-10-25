@@ -65,14 +65,18 @@ public sealed class AotStage4D1BContractTests
         // 228->235 / 195->202: the pomodoro settings section added seven
         // SettingsCards (schedule summary + four NumberBoxes + two toggles),
         // each carrying both a header and a description key.
-        Assert.Equal(235, usages["toolkit:SettingsCard|HeaderKey"]);
-        Assert.Equal(202, usages["toolkit:SettingsCard|DescriptionKey"]);
-        Assert.Equal(37, usages["toolkit:SettingsExpander|HeaderKey"]);
-        Assert.Equal(23, usages["toolkit:SettingsExpander|DescriptionKey"]);
+        // 235->237 / 202->203 / 37->38 / 23->24: the screenshot settings
+        // section added one expander (header + description) with an inner
+        // SettingsCard (header only), plus the General entry card in
+        // SettingsWindow.xaml (header + description).
+        Assert.Equal(237, usages["toolkit:SettingsCard|HeaderKey"]);
+        Assert.Equal(203, usages["toolkit:SettingsCard|DescriptionKey"]);
+        Assert.Equal(38, usages["toolkit:SettingsExpander|HeaderKey"]);
+        Assert.Equal(24, usages["toolkit:SettingsExpander|DescriptionKey"]);
         Assert.Equal(2, usages["TextBox|HeaderKey"]);
         Assert.Equal(6, usages["InfoBar|HeaderKey"]);
         Assert.Equal(6, usages["InfoBar|DescriptionKey"]);
-        Assert.Equal(511, usages.Values.Sum());
+        Assert.Equal(516, usages.Values.Sum());
     }
 
     [Fact]
