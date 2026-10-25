@@ -128,12 +128,16 @@ public sealed class PomodoroSettingsStoreTests
                     settings.FocusMinutes = 30;
                     settings.CompletionSoundEnabled = false;
                 });
+
+                // Changed is raised on the write chain once the snapshot is
+                // persisted, so reloading instances see the new file; keep the
+                // subscription alive across the chain drain.
+                store.WaitForPendingPersist();
             }
             finally
             {
                 PomodoroSettingsStore.Changed -= OnChanged;
             }
-            store.WaitForPendingPersist();
 
             Assert.Equal(1, changedCalls);
 
@@ -146,6 +150,31 @@ public sealed class PomodoroSettingsStoreTests
             Assert.True(settings.CompletionNotificationEnabled);
 
             void OnChanged() => changedCalls++;
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void Load_OnAPreWarmedInstance_PicksUpChangesCommittedByAnotherInstance()
+    {
+        string directory = CreateStoreDirectory();
+        try
+        {
+            var writer = new PomodoroSettingsStore(directory);
+            var reader = new PomodoroSettingsStore(directory);
+            Assert.Equal(25, reader.Load().FocusMinutes); // warm the reader's cache
+
+            writer.Update(settings => settings.FocusMinutes = 30);
+            writer.WaitForPendingPersist();
+
+            // Production keeps separate store instances (settings section,
+            // widget view models, capture window) that only hear about writes
+            // through the static Changed event; a per-instance cache that
+            // ignores it would keep serving the warmed 25-minute snapshot.
+            Assert.Equal(30, reader.Load().FocusMinutes);
         }
         finally
         {

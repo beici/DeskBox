@@ -66,7 +66,10 @@ public sealed class ScreenshotHotkeyService : IDisposable
     {
         Unregister();
         ScreenshotSettings settings = _settingsStore.Load();
-        if (_windowHandle == IntPtr.Zero || !settings.HotkeyEnabled)
+        // Without a subclass on the host window WM_HOTKEY arrives unhandled;
+        // registering the chord anyway would show "Active" in settings while
+        // the keypress does nothing (GlobalHotkeyService refuses the same way).
+        if (_windowHandle == IntPtr.Zero || !_isSubclassInstalled || !settings.HotkeyEnabled)
         {
             return;
         }

@@ -24,9 +24,23 @@ public sealed partial class App
             return;
         }
 
-        var window = new ScreenshotCaptureWindow();
-        window.Closed += (_, _) => Volatile.Write(ref _screenshotWindowOpen, 0);
-        window.Activate();
+        // The ctor performs a full-screen BitBlt and Win32 plumbing before
+        // Closed can ever fire, so a throw anywhere in it must release the
+        // gate or the hotkey stays dead until app restart.
+        ScreenshotCaptureWindow? window = null;
+        try
+        {
+            window = new ScreenshotCaptureWindow();
+            window.Closed += (_, _) => Volatile.Write(ref _screenshotWindowOpen, 0);
+            window.Activate();
+        }
+        catch (Exception ex)
+        {
+            // The window is discarded, so any Closed subscription on it is
+            // moot; the important part is releasing the singleton gate.
+            Volatile.Write(ref _screenshotWindowOpen, 0);
+            Log($"[Screenshot] Capture window failed to open: {ex}");
+        }
     }
 
     /// <summary>

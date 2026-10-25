@@ -436,6 +436,13 @@ public sealed partial class ScreenshotCaptureWindow : Window
             if (window == _hwnd || !Win32Helper.IsWindowVisible(window) ||
                 Win32Helper.GetWindowThreadProcessId(window, out uint processId) == 0 ||
                 processId == currentProcessId ||
+                // Cloaked windows (suspended UWP, minimized-to-shell, virtual
+                // desktops) pass IsWindowVisible but render nothing; picking
+                // one feeds PrintWindow a blank target. -1 = unknown, keep.
+                Win32Helper.TryGetDwmCloakState(window) > 0 ||
+                // Click-through helpers and tool windows are not capture targets.
+                (Win32Helper.GetWindowLong(window, Win32Helper.GWL_EXSTYLE) &
+                    (Win32Helper.WS_EX_TRANSPARENT | Win32Helper.WS_EX_TOOLWINDOW)) != 0 ||
                 !TryGetCaptureBounds(window, out Win32Helper.RECT candidate) ||
                 candidate.Right <= candidate.Left || candidate.Bottom <= candidate.Top ||
                 point.X < candidate.Left || point.X >= candidate.Right ||

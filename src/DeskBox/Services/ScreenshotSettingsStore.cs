@@ -45,7 +45,15 @@ public sealed class ScreenshotSettingsStore
     private readonly object _lock = new();
     private readonly string _storePath;
     private ScreenshotSettings? _cached;
+    private int _cachedVersion = -1;
     private Task _writeChain = Task.CompletedTask;
+
+    // Bumped by every committed mutation in ANY store instance; an instance
+    // whose cached snapshot predates the current version reloads from disk.
+    // Without this the settings section's instance and the hotkey service's
+    // instance would each serve their first-read snapshot forever, and the
+    // Changed-driven registration refresh would re-register a stale gesture.
+    private static int s_dataVersion;
 
     public static event Action? Changed;
 
@@ -68,7 +76,13 @@ public sealed class ScreenshotSettingsStore
     {
         lock (_lock)
         {
-            _cached ??= LoadFromDisk();
+            int version = Volatile.Read(ref s_dataVersion);
+            if (_cached is null || _cachedVersion != version)
+            {
+                _cached = LoadFromDisk();
+                _cachedVersion = version;
+            }
+
             return Clone(_cached);
         }
     }
@@ -82,6 +96,7 @@ public sealed class ScreenshotSettingsStore
             update(_cached);
             Normalize(_cached);
             ScreenshotSettings snapshot = Clone(_cached);
+            _cachedVersion = Interlocked.Increment(ref s_dataVersion);
 
             Task predecessor = _writeChain;
             _writeChain = Task.Run(async () =>
@@ -90,6 +105,9 @@ public sealed class ScreenshotSettingsStore
                 {
                     await predecessor;
                     await PersistAsync(snapshot);
+                    // Raised on the write chain so a reloading instance sees
+                    // the persisted file, not the pre-write bytes.
+                    OnChanged();
                 }
                 catch (Exception ex)
                 {
@@ -97,8 +115,6 @@ public sealed class ScreenshotSettingsStore
                 }
             });
         }
-
-        OnChanged();
     }
 
     internal void WaitForPendingPersist()
@@ -120,6 +136,7 @@ public sealed class ScreenshotSettingsStore
         {
             _cached = Normalize(Clone(settings));
             snapshot = Clone(_cached);
+            _cachedVersion = Interlocked.Increment(ref s_dataVersion);
         }
 
         await PersistAsync(snapshot);

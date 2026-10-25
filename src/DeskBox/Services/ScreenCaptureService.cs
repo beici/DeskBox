@@ -103,13 +103,20 @@ internal static class ScreenCaptureService
                 try
                 {
                     // PW_RENDERFULLCONTENT lets hardware-accelerated content
-                    // (Chromium/Electron/WinUI) render into the DC; a false
-                    // return or a blank frame falls back to the frozen crop.
-                    Win32Helper.PrintWindow(
+                    // (Chromium/Electron/WinUI) render into the DC. Secure/
+                    // cloaked/UWP windows make PrintWindow fail or leave the
+                    // DIB untouched; both mean "no frame from this path", so
+                    // the caller falls back to the frozen-screen crop instead
+                    // of exporting a black rectangle as if it succeeded.
+                    bool printed = Win32Helper.PrintWindow(
                         windowHandle,
                         memoryDc,
                         Win32Helper.PrintWindowRenderFullContent);
                     Win32Helper.GdiFlush();
+                    if (!printed)
+                    {
+                        return null;
+                    }
 
                     byte[] pixels = new byte[width * height * 4];
                     Marshal.Copy(bits, pixels, 0, pixels.Length);

@@ -94,12 +94,16 @@ public sealed class ScreenshotSettingsStoreTests
                     settings.HotkeyModifiers = (int)HotkeyModifierKeys.Shift;
                     settings.HotkeyKey = 0x51;
                 });
+
+                // Changed is raised on the write chain once the snapshot is
+                // persisted, so reloading instances see the new file; keep the
+                // subscription alive across the chain drain.
+                store.WaitForPendingPersist();
             }
             finally
             {
                 ScreenshotSettingsStore.Changed -= OnChanged;
             }
-            store.WaitForPendingPersist();
 
             Assert.Equal(1, changedCalls);
 
@@ -111,6 +115,30 @@ public sealed class ScreenshotSettingsStoreTests
             Assert.Equal(0x51, settings.HotkeyKey);
 
             void OnChanged() => changedCalls++;
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void Load_OnAPreWarmedInstance_PicksUpChangesCommittedByAnotherInstance()
+    {
+        string directory = CreateStoreDirectory();
+        try
+        {
+            var writer = new ScreenshotSettingsStore(directory);
+            var reader = new ScreenshotSettingsStore(directory);
+            Assert.Equal(0x53, reader.Load().HotkeyKey); // warm the reader's cache
+
+            writer.Update(settings => settings.HotkeyKey = 0x51);
+            writer.WaitForPendingPersist();
+
+            // The settings section and the hotkey service hold separate store
+            // instances; the refresh they do on Changed must actually reload,
+            // not keep serving the warmed first-read snapshot.
+            Assert.Equal(0x51, reader.Load().HotkeyKey);
         }
         finally
         {
