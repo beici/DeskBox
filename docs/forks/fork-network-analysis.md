@@ -35,7 +35,7 @@
 
 - **#2 re-bed**:无对话框 SHOW/HIDE/REORDER 事件钩子属实(SelfHeal 仅挂 MINIMIZE/FOREGROUND),**但** `WidgetManager.ZOrder.cs:579-655` 已有 5s×2 轮询 bedding watchdog("组件下方存在外来应用窗口"即泄漏见证并 re-bed),对话框抬 band 稳态约 10 秒内自愈——fork 补的是**时效与确定性**,非功能缺失。
 - **#5 Win11 26200**:本仓库用 SecondWindow 模式且赋值期已有 15×2s 重试 + 两级降级(策略类原 `TrayContextMenuModePolicy`;合并 1.5.9 后托盘菜单整体重做为 Win11 原生单列主菜单,策略已内联至 `App.Tray.cs:1665`);缺口仅剩 **show 期 E_NOTIMPL 落泛化 catch**(菜单静默失效、不崩溃、不降级)——**该评估基于旧托盘栈,1.5.9 新栈需重新核对**;26200 上的崩溃形态本身需真机复现。
-- **#4 托盘/.lnk**:4a **不成立**(`App.Tray.cs:303-321` 图标创建 15×2s 重试 + `:533-611` flyout 重试+原生菜单降级均已存在);4b 部分存在——不持久化属实(图标缓存仅内存),但提取失败已回退 Shell 默认帧(`IconHelper.cs:1233-1253`),白图标常态已消除 → 从"缺陷修复"降级为"可选增强(图标资源持久化)"。
+- **#4 托盘/.lnk**:4a **不成立**(`App.Tray.cs:303-321` 图标创建 15×2s 重试 + `:533-611` flyout 重试+原生菜单降级均已存在);4b 部分存在——不持久化属实(图标缓存仅内存),但提取失败已回退 Shell 默认帧(`IconHelper.cs:1251-1271`),白图标常态已消除 → 从"缺陷修复"降级为"可选增强(图标资源持久化)"。
 
 **核对不成立,移出待办池(3 项)**
 
@@ -317,7 +317,7 @@
 - **实现方式**:小步提交、每个缺陷带测试(ShortcutIconResourceReaderTests 184 行、TrayMenuWindowStyleTests 50 行);未动 schema/Strings。
 - **对本仓库的价值**:【可直接借鉴】两个修复都是真实用户可见缺陷且质量高:登录期托盘韧性可对齐本仓库 App.Tray 路径;.lnk 图标资源持久化可直接补强快捷方式图标路径。
 
-> **核对注(2026-10-24)**:托盘登录韧性经核对**不成立**(本仓库已有 15×2s 图标重试 `App.Tray.cs:303-321` 与 flyout 重试+原生菜单降级 `:533-611`);.lnk 图标持久化降级为**可选增强**(提取失败已回退 Shell 默认帧 `IconHelper.cs:1233-1253`,白图标常态已消除)。
+> **核对注(2026-10-24)**:托盘登录韧性经核对**不成立**(本仓库已有 15×2s 图标重试 `App.Tray.cs:303-321` 与 flyout 重试+原生菜单降级 `:533-611`);.lnk 图标持久化降级为**可选增强**(提取失败已回退 Shell 默认帧 `IconHelper.cs:1251-1271`,白图标常态已消除)。
 
 ### nizarhamza/DeskBox_Fork(★0,pushed 2026-09-14)——可直接借鉴
 
@@ -644,3 +644,4 @@
 - **v1.20(2026-10-25)**:二档待办用户决策登记——**#12 ThumbnailDiskCache 立项实施**(缩略图落盘,重启即显,容量上限+逐出);**#6 OfflineNetwork 与 #7 图标格点避让暂不实施**(#6:离线保证非当前需求、防火墙可达等价效果;#7:待"组件压图标"确认为日常痛点再立项,届时先设计评审)。待办池待 #12 完成后关闭,随后进入 §9 迭代审查循环。
 - **v1.21(2026-10-25)**:待办池 #12 ThumbnailDiskCache 实施登记(完成状态块见上;`IconHelper` 媒体路径磁盘层,仅非视频,SHA-256 身份键,2000 文件/128MB LRU 逐出;新增 6 例测试,ModuleBoundary 清单 +2;全量 6179/6180,唯一失败=已知环境项)。**至此 4 项立项与 9 项待办池全部完成或按用户决策正式关闭,§9 迭代审查循环触发条件达成,下一阶段进入循环第 1 轮**(优先审查本轮新增:番茄钟/截图/缩略图缓存交叉面)。
 - **v1.22(2026-10-25)**:§9 迭代审查循环**第 1 轮登记**——三路只读评审(缩略图+横切/番茄钟/截图)并行加主会话自审:大面积 CLEAN(信号量/逐出/原子写/事件配对/冻结线/契约钉值/13 语言全等);判 P0=0,P1=5 全部修复(`PomodoroSettingsStore`/`ScreenshotSettingsStore` 跨实例缓存失效——版本计数 + `Changed` 移至写链持久化后触发,并新增 2 例跨实例回归测试;截图窗 CAS 门 ctor 异常不复位;热键 `RefreshRegistration` 未查 `_isSubclassInstalled` 致"UI 显 Active 但和弦死";`PrintWindow` bool 被忽略致安全/UWP 窗导出纯黑 PNG(现 false 即回退冻结帧裁剪);`FindWindowAtPoint` 选中 cloaked/点击穿透窗(DWMWA_CLOAKED + WS_EX_TRANSPARENT/TOOLWINDOW 过滤));P2=20 项记档不修(声音/通知 bool 弃置、子类 TryEnqueue 无计数、Ensure catch 弃字段、关机次序、picker 错误与取消不可分、UI 线程同步 BitBlt、缩略图 GetOrAdd 竞态、O(N) 诊断、空 catch 等,全文见本块)。
+- **v1.23(2026-10-25)**:§9 第 2 轮登记(只审第 1 轮修复面)+ 三档观察巡检 + P2 分级——第 2 轮判 **P1×1 已修**:版本戳投毒(版本在持久化前同步递增,窗口期读者把旧盘数据打上新版本号,Changed 刷新变 no-op;截图热键"UI 显新手势、实际注册旧和弦"每次录制必现)→ 改为 `AdvanceVersionAndNotify`(版本递增移到写链 `PersistAsync` 成功后,版本号恒等于盘上状态),`Update` 改走 `EnsureCacheLoadedLocked` 版本化装载(顺带修掉 P2 的 stale-base last-writer-wins),新增 2 例投毒回归测试(写窗期内 Load 后排水必见新值);P2×2 记档(PrintWindow TRUE-but-blank DIB 仍可导黑、SaveAsync 同窗竞态理论面)。三档巡检:#2/#4/#11 **全部维持观察**,无恶化、无本轮四笔工作意外影响(#4 文档锚点 IconHelper.cs:1233-1253→1251-1271 已刷新)。P2 影响分级(子代理 20 项全重建):**高 3**(关机不冲刷 per-kind 写链丢最后一次设置写盘 App.xaml.cs:6784;缩略图命中路径全目录枚举诊断 ThumbnailDiskCache.cs:82;截图覆盖层 UI 线程同步全屏 BitBlt ScreenshotCaptureWindow.xaml.cs:70-74)/中 6/低 11——高 3 项列为第 3 轮修复候选(改动小、每次使用受益,多屏支持另立功能提案不占名额)。

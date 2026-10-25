@@ -76,14 +76,8 @@ public sealed class ScreenshotSettingsStore
     {
         lock (_lock)
         {
-            int version = Volatile.Read(ref s_dataVersion);
-            if (_cached is null || _cachedVersion != version)
-            {
-                _cached = LoadFromDisk();
-                _cachedVersion = version;
-            }
-
-            return Clone(_cached);
+            EnsureCacheLoadedLocked();
+            return Clone(_cached!);
         }
     }
 
@@ -92,11 +86,10 @@ public sealed class ScreenshotSettingsStore
         ArgumentNullException.ThrowIfNull(update);
         lock (_lock)
         {
-            _cached ??= LoadFromDisk();
-            update(_cached);
-            Normalize(_cached);
-            ScreenshotSettings snapshot = Clone(_cached);
-            _cachedVersion = Interlocked.Increment(ref s_dataVersion);
+            EnsureCacheLoadedLocked();
+            update(_cached!);
+            Normalize(_cached!);
+            ScreenshotSettings snapshot = Clone(_cached!);
 
             Task predecessor = _writeChain;
             _writeChain = Task.Run(async () =>
@@ -105,15 +98,32 @@ public sealed class ScreenshotSettingsStore
                 {
                     await predecessor;
                     await PersistAsync(snapshot);
-                    // Raised on the write chain so a reloading instance sees
-                    // the persisted file, not the pre-write bytes.
-                    OnChanged();
+                    // Advanced only after the snapshot is on disk, then
+                    // raised, so reloading instances see the new file.
+                    AdvanceVersionAndNotify();
                 }
                 catch (Exception ex)
                 {
                     App.Log($"[ScreenshotSettingsStore] Persist chain failed: {ex.Message}");
                 }
             });
+        }
+    }
+
+    /// <summary>
+    /// Reloads the cached snapshot when it predates the current shared
+    /// version. The version is advanced (see <see cref="SaveAsync"/> and the
+    /// Update write chain) only AFTER a snapshot reaches the disk, so a
+    /// version always describes the file's state and a load inside a write
+    /// window can never stamp a version newer than the bytes it read.
+    /// </summary>
+    private void EnsureCacheLoadedLocked()
+    {
+        int version = Volatile.Read(ref s_dataVersion);
+        if (_cached is null || _cachedVersion != version)
+        {
+            _cached = LoadFromDisk();
+            _cachedVersion = version;
         }
     }
 
@@ -136,10 +146,27 @@ public sealed class ScreenshotSettingsStore
         {
             _cached = Normalize(Clone(settings));
             snapshot = Clone(_cached);
-            _cachedVersion = Interlocked.Increment(ref s_dataVersion);
         }
 
         await PersistAsync(snapshot);
+        AdvanceVersionAndNotify();
+    }
+
+    /// <summary>
+    /// Called after a snapshot has been persisted: advances the shared
+    /// version so other instances reload, re-stamps this instance's cache,
+    /// and notifies subscribers. Keeping the bump behind the persist is what
+    /// prevents version-stamp poisoning (a reader caching old bytes under a
+    /// new version during the write window).
+    /// </summary>
+    private void AdvanceVersionAndNotify()
+    {
+        int version = Interlocked.Increment(ref s_dataVersion);
+        lock (_lock)
+        {
+            _cachedVersion = version;
+        }
+
         OnChanged();
     }
 

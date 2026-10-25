@@ -178,4 +178,30 @@ public sealed class ScreenshotSettingsStoreTests
             Directory.Delete(directory, recursive: true);
         }
     }
+
+    [Fact]
+    public void Load_DuringWriteWindow_DoesNotPoisonLaterReloads()
+    {
+        string directory = CreateStoreDirectory();
+        try
+        {
+            var writer = new ScreenshotSettingsStore(directory);
+            var reader = new ScreenshotSettingsStore(directory);
+            Assert.Equal(0x53, reader.Load().HotkeyKey);
+
+            writer.Update(settings => settings.HotkeyKey = 0x51);
+
+            // A load racing the in-flight persist may legitimately observe
+            // the OLD file, but it must never stamp those bytes as current:
+            // once the chain drains, the next load has to see the new value.
+            _ = reader.Load();
+            writer.WaitForPendingPersist();
+
+            Assert.Equal(0x51, reader.Load().HotkeyKey);
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
 }
