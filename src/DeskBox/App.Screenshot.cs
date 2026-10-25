@@ -17,21 +17,23 @@ public sealed partial class App
 
     internal ScreenshotHotkeyService? ScreenshotHotkeyService => _screenshotHotkeyService;
 
-    internal void ShowScreenshotCapture()
+    internal async Task ShowScreenshotCaptureAsync()
     {
         if (Interlocked.CompareExchange(ref _screenshotWindowOpen, 1, 0) != 0)
         {
             return;
         }
 
-        // The ctor performs a full-screen BitBlt and Win32 plumbing before
-        // Closed can ever fire, so a throw anywhere in it must release the
-        // gate or the hotkey stays dead until app restart.
+        // The ctor performs Win32 plumbing and InitializeAsync captures the
+        // frozen frame before anything can fire Closed, so a throw anywhere
+        // in this path must release the gate or the hotkey stays dead until
+        // app restart.
         ScreenshotCaptureWindow? window = null;
         try
         {
             window = new ScreenshotCaptureWindow();
             window.Closed += (_, _) => Volatile.Write(ref _screenshotWindowOpen, 0);
+            await window.InitializeAsync();
             window.Activate();
         }
         catch (Exception ex)
@@ -64,8 +66,7 @@ public sealed partial class App
                 () =>
                 {
                     // The subclass proc already marshals to the UI thread.
-                    ShowScreenshotCapture();
-                    return Task.CompletedTask;
+                    return ShowScreenshotCaptureAsync();
                 });
             ScreenshotSettingsStore.Changed += RefreshScreenshotHotkeyRegistration;
             service.Attach(trayHwnd);

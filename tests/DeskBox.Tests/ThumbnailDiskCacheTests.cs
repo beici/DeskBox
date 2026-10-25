@@ -21,6 +21,7 @@ public sealed class ThumbnailDiskCacheTests : IDisposable
     public void Dispose()
     {
         ThumbnailDiskCache.DirectoryPathOverrideForTests = null;
+        ThumbnailDiskCache.DiagnosticsIntervalOverrideForTests = null;
         try
         {
             Directory.Delete(_tempRoot, recursive: true);
@@ -122,6 +123,40 @@ public sealed class ThumbnailDiskCacheTests : IDisposable
 
         await WaitForAsync(() => !File.Exists(orphanPath));
         Assert.False(File.Exists(orphanPath));
+    }
+
+    [Fact]
+    public void UpdateDiagnostics_IsThrottledWithinConfiguredInterval()
+    {
+        try
+        {
+            string fileA = Path.Combine(ThumbnailDiskCache.DirectoryPath, "diag-a.png");
+            File.WriteAllBytes(fileA, new byte[10]);
+
+            // A zero interval always refreshes, which also makes this test
+            // independent of the last-refresh timestamp earlier tests left on
+            // the static cache.
+            ThumbnailDiskCache.DiagnosticsIntervalOverrideForTests = TimeSpan.Zero;
+            ThumbnailDiskCache.UpdateDiagnostics();
+            Assert.Equal(1, PerformanceLogger.DiskThumbnailCacheCount);
+            Assert.Equal(10, PerformanceLogger.DiskThumbnailCacheBytes);
+
+            string fileB = Path.Combine(ThumbnailDiskCache.DirectoryPath, "diag-b.png");
+            File.WriteAllBytes(fileB, new byte[20]);
+            ThumbnailDiskCache.DiagnosticsIntervalOverrideForTests = TimeSpan.FromMinutes(30);
+            ThumbnailDiskCache.UpdateDiagnostics();
+            Assert.Equal(1, PerformanceLogger.DiskThumbnailCacheCount);
+            Assert.Equal(10, PerformanceLogger.DiskThumbnailCacheBytes);
+
+            ThumbnailDiskCache.DiagnosticsIntervalOverrideForTests = TimeSpan.Zero;
+            ThumbnailDiskCache.UpdateDiagnostics();
+            Assert.Equal(2, PerformanceLogger.DiskThumbnailCacheCount);
+            Assert.Equal(30, PerformanceLogger.DiskThumbnailCacheBytes);
+        }
+        finally
+        {
+            ThumbnailDiskCache.DiagnosticsIntervalOverrideForTests = null;
+        }
     }
 
     private static async Task WaitForAsync(Func<bool> condition)

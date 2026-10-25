@@ -20,8 +20,11 @@ internal static class ThumbnailDiskCache
     private const int MaxCacheFiles = 2_000;
     private static readonly ConcurrentDictionary<string, Task<byte[]?>> s_pending = new(StringComparer.OrdinalIgnoreCase);
     private static int s_cleanupRunning;
+    private static long s_lastDiagnosticsTicks;
+    private static readonly TimeSpan DiagnosticsRefreshInterval = TimeSpan.FromSeconds(30);
 
     internal static string? DirectoryPathOverrideForTests;
+    internal static TimeSpan? DiagnosticsIntervalOverrideForTests;
 
     internal static string DirectoryPath => DirectoryPathOverrideForTests ?? Path.Combine(
         DeskBoxDataPathService.Current.RootPath,
@@ -207,8 +210,9 @@ internal static class ThumbnailDiskCache
 
                 UpdateDiagnostics();
             }
-            catch
+            catch (Exception ex)
             {
+                App.LogVerbose($"[ThumbnailDiskCache] Cleanup skipped: {ex.Message}");
             }
             finally
             {
@@ -217,8 +221,23 @@ internal static class ThumbnailDiskCache
         });
     }
 
+    /// <summary>
+    /// Refreshes the cache diagnostics counters. The refresh is time-gated:
+    /// every cache hit calls this, and enumerating the full cache directory
+    /// costs tens of milliseconds at the LRU file cap, so calls within the
+    /// interval return without touching the disk.
+    /// </summary>
     internal static void UpdateDiagnostics()
     {
+        long intervalTicks = (DiagnosticsIntervalOverrideForTests ?? DiagnosticsRefreshInterval).Ticks;
+        long now = DateTime.UtcNow.Ticks;
+        long last = Volatile.Read(ref s_lastDiagnosticsTicks);
+        if (last != 0 && now - last < intervalTicks)
+        {
+            return;
+        }
+
+        Interlocked.CompareExchange(ref s_lastDiagnosticsTicks, now, last);
         try
         {
             if (!Directory.Exists(DirectoryPath))
@@ -234,8 +253,9 @@ internal static class ThumbnailDiskCache
             PerformanceLogger.DiskThumbnailCacheCount = files.Length;
             PerformanceLogger.DiskThumbnailCacheBytes = files.Sum(file => file.Length);
         }
-        catch
+        catch (Exception ex)
         {
+            App.LogVerbose($"[ThumbnailDiskCache] Diagnostics refresh skipped: {ex.Message}");
         }
     }
 

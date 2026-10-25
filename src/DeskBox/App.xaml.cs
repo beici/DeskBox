@@ -6785,6 +6785,12 @@ public partial class App : Application
             {
                 if (!await SettingsService.FlushPendingSaveAsync(notifySubscribers: false))
                     throw new IOException("Final settings flush failed.");
+                // Per-kind store write-chain flush: their production writers
+                // are settings-section instances this sequence cannot reach,
+                // so draining the static chains is the only way the last
+                // per-kind settings write reaches the disk before exit.
+                PomodoroSettingsStore.WaitForAllPendingPersists();
+                ScreenshotSettingsStore.WaitForAllPendingPersists();
             }),
             ShutdownStep.Sync("app-subscriptions", () =>
             {

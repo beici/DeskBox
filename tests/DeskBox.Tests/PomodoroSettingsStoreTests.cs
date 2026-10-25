@@ -240,4 +240,28 @@ public sealed class PomodoroSettingsStoreTests
             Directory.Delete(directory, recursive: true);
         }
     }
+
+    [Fact]
+    public void StaticDrain_DrainsAnInstanceWriteWithoutAnInstanceWait()
+    {
+        string directory = CreateStoreDirectory();
+        try
+        {
+            var writer = new PomodoroSettingsStore(directory);
+            writer.Update(settings => settings.FocusMinutes = 45);
+
+            // The shutdown settings-flush step holds no writer instance, so
+            // it can only drain the static chain; once that returns, the
+            // write must already be durable for a fresh reader — the exit
+            // path where the last settings write used to be lost.
+            PomodoroSettingsStore.WaitForAllPendingPersists();
+
+            var reader = new PomodoroSettingsStore(directory);
+            Assert.Equal(45, reader.Load().FocusMinutes);
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
 }

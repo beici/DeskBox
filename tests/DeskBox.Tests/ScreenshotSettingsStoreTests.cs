@@ -204,4 +204,28 @@ public sealed class ScreenshotSettingsStoreTests
             Directory.Delete(directory, recursive: true);
         }
     }
+
+    [Fact]
+    public void StaticDrain_DrainsAnInstanceWriteWithoutAnInstanceWait()
+    {
+        string directory = CreateStoreDirectory();
+        try
+        {
+            var writer = new ScreenshotSettingsStore(directory);
+            writer.Update(settings => settings.HotkeyKey = 0x47);
+
+            // The shutdown settings-flush step holds no writer instance, so
+            // it can only drain the static chain; once that returns, the
+            // write must already be durable for a fresh reader — the exit
+            // path where the last settings write used to be lost.
+            ScreenshotSettingsStore.WaitForAllPendingPersists();
+
+            var reader = new ScreenshotSettingsStore(directory);
+            Assert.Equal(0x47, reader.Load().HotkeyKey);
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
 }

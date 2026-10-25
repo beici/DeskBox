@@ -32,7 +32,7 @@ public sealed partial class ScreenshotCaptureWindow : Window
     private readonly AppWindow _appWindow;
     private readonly IntPtr _hwnd;
     private readonly Win32Helper.RECT _monitorRect;
-    private readonly CapturedFrame? _frozenFrame;
+    private CapturedFrame? _frozenFrame;
     private readonly LocalizationService _localization = App.Current.LocalizationService;
 
     private IntPtr _selectedWindow;
@@ -65,13 +65,24 @@ public sealed partial class ScreenshotCaptureWindow : Window
             Math.Max(1, monitor.Right - monitor.Left),
             Math.Max(1, monitor.Bottom - monitor.Top)));
 
-        // The window is only activated after the constructor returns, so the
-        // frozen frame never contains this overlay.
-        CapturedFrame? frozenFrame = ScreenCaptureService.TryCaptureScreenRegion(
+        ApplyLocalizedText();
+    }
+
+    /// <summary>
+    /// Captures the frozen monitor snapshot on a background thread (a
+    /// full-screen BitBlt + copy is tens of MB on HiDPI screens) and only
+    /// then shows the overlay. Showing after the capture is what keeps the
+    /// frozen frame free of this window; the constructor leaves the window
+    /// hidden for exactly that reason.
+    /// </summary>
+    internal async Task InitializeAsync()
+    {
+        Win32Helper.RECT monitor = _monitorRect;
+        CapturedFrame? frozenFrame = await Task.Run(() => ScreenCaptureService.TryCaptureScreenRegion(
             monitor.Left,
             monitor.Top,
             Math.Max(1, monitor.Right - monitor.Left),
-            Math.Max(1, monitor.Bottom - monitor.Top));
+            Math.Max(1, monitor.Bottom - monitor.Top)));
         if (frozenFrame is not { } frame)
         {
             App.Log("[Screenshot] Frozen monitor snapshot failed; selection is disabled.");
@@ -90,8 +101,6 @@ public sealed partial class ScreenshotCaptureWindow : Window
             monitor.Right - monitor.Left,
             monitor.Bottom - monitor.Top,
             Win32Helper.SWP_SHOWWINDOW);
-
-        ApplyLocalizedText();
     }
 
     private async Task LoadFrozenImageAsync(CapturedFrame frame)

@@ -26,6 +26,10 @@ internal sealed partial class ScreenshotSettingsJsonContext : JsonSerializerCont
 /// Write-path design (mirrors the pilots): the monitor lock is held only
 /// for in-memory work; persistence runs on pool threads chained behind the
 /// previous write so concurrent Updates reach the disk in mutation order.
+/// Unlike the music pilot the chain tail is static: the production writers
+/// are private per-surface instances the shutdown sequence cannot reach, so
+/// a static tail is the only handle the settings-flush step has on their
+/// pending disk writes.
 /// The static <see cref="Changed"/> event lets the hotkey service refresh
 /// its registration when the gesture or enable toggle changes.
 /// </summary>
@@ -46,7 +50,13 @@ public sealed class ScreenshotSettingsStore
     private readonly string _storePath;
     private ScreenshotSettings? _cached;
     private int _cachedVersion = -1;
-    private Task _writeChain = Task.CompletedTask;
+
+    // Tail of the persistence chain; see the class doc for why it is static.
+    // Reads and appends happen under s_chainLock (nested inside _lock, see
+    // Update). The chain runs on pool threads and never faults — PersistAsync
+    // logs its own failures and every link re-observes its predecessor.
+    private static readonly object s_chainLock = new();
+    private static Task s_writeChain = Task.CompletedTask;
 
     // Bumped by every committed mutation in ANY store instance; an instance
     // whose cached snapshot predates the current version reloads from disk.
@@ -91,22 +101,32 @@ public sealed class ScreenshotSettingsStore
             Normalize(_cached!);
             ScreenshotSettings snapshot = Clone(_cached!);
 
-            Task predecessor = _writeChain;
-            _writeChain = Task.Run(async () =>
+            // Enqueue inside _lock so cache-mutation order equals enqueue
+            // order (FCFG-05). The only lock nesting in the store is _lock
+            // -> s_chainLock and it cannot deadlock: chain links never take
+            // s_chainLock, nobody blocks while holding it, and a link that
+            // re-enters _lock (AdvanceVersionAndNotify) only stalls its own
+            // pool thread — the enqueueing thread leaves both locks without
+            // ever waiting on a link.
+            lock (s_chainLock)
             {
-                try
+                Task predecessor = s_writeChain;
+                s_writeChain = Task.Run(async () =>
                 {
-                    await predecessor;
-                    await PersistAsync(snapshot);
-                    // Advanced only after the snapshot is on disk, then
-                    // raised, so reloading instances see the new file.
-                    AdvanceVersionAndNotify();
-                }
-                catch (Exception ex)
-                {
-                    App.Log($"[ScreenshotSettingsStore] Persist chain failed: {ex.Message}");
-                }
-            });
+                    try
+                    {
+                        await predecessor;
+                        await PersistAsync(snapshot);
+                        // Advanced only after the snapshot is on disk, then
+                        // raised, so reloading instances see the new file.
+                        AdvanceVersionAndNotify();
+                    }
+                    catch (Exception ex)
+                    {
+                        App.Log($"[ScreenshotSettingsStore] Persist chain failed: {ex.Message}");
+                    }
+                });
+            }
         }
     }
 
@@ -127,12 +147,37 @@ public sealed class ScreenshotSettingsStore
         }
     }
 
+    /// <summary>
+    /// Blocks until every write enqueued so far — by any store instance —
+    /// has finished; test-only convenience with the same non-deadlock
+    /// guarantees as the music store: the chain runs on pool threads
+    /// (Task.Run), so a caller on any thread waits without deadlock, and it
+    /// never faults, so this rethrows nothing.
+    /// </summary>
     internal void WaitForPendingPersist()
     {
         Task chain;
-        lock (_lock)
+        lock (s_chainLock)
         {
-            chain = _writeChain;
+            chain = s_writeChain;
+        }
+
+        chain.GetAwaiter().GetResult();
+    }
+
+    /// <summary>
+    /// Shutdown settings-flush entry point: drains the shared chain without
+    /// any store instance in hand. The production writers are per-surface
+    /// instances the shutdown sequence has no reference to, so this static
+    /// drain is what makes the last settings write survive exit. Same
+    /// non-deadlock guarantee as <see cref="WaitForPendingPersist"/>.
+    /// </summary>
+    internal static void WaitForAllPendingPersists()
+    {
+        Task chain;
+        lock (s_chainLock)
+        {
+            chain = s_writeChain;
         }
 
         chain.GetAwaiter().GetResult();
