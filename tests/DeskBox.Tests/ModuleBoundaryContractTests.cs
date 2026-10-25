@@ -548,6 +548,10 @@ public sealed class ModuleBoundaryContractTests
         // overwriting move plus temp cleanup) — app-state capture files
         // only, never user-file mutation.
         ["src/DeskBox/Services/ScreenCaptureService.cs"] = 2,
+        // 2: the thumbnail disk cache manages its own app-data surface only
+        // (data-sibling cache/thumbnails): the tmp+move atomic write plus the
+        // crash-orphan/temp sweep delete. No user-file mutation.
+        ["src/DeskBox/Services/ThumbnailDiskCache.cs"] = 2,
         ["src/DeskBox/Services/TodoWidgetStore.cs"] = 5,
         ["src/DeskBox/Services/VirtualDropFileNameResolver.cs"] = 1,
         ["src/DeskBox/Services/WidgetManager.FeatureWidgets.cs"] = 1,

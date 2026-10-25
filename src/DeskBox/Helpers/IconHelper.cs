@@ -410,9 +410,27 @@ public static class IconHelper
         await s_thumbLoadSemaphore.WaitAsync();
         try
         {
-            // Try Windows native thumbnail first — leverages the system
-            // thumbnail cache and avoids reading the full image into memory.
             bool isVideo = IsVideoFile(path);
+
+            // Persist reduced image thumbnails on disk. The cache is consulted
+            // only for a file that is being shown; no startup scan or
+            // continuous refresh is introduced. Video previews stay with the
+            // Windows thumbnail provider, which is their only reliable decoder.
+            if (!isVideo)
+            {
+                byte[]? diskThumbnail = await ThumbnailDiskCache.GetOrCreateAsync(path, decodePixelWidth);
+                if (diskThumbnail is { Length: > 0 })
+                {
+                    BitmapImage? cachedImage = await CreateBitmapImageAsync(dispatcher, diskThumbnail, decodePixelWidth);
+                    if (cachedImage is not null)
+                    {
+                        return cachedImage;
+                    }
+                }
+            }
+
+            // Try the Windows native thumbnail next — leverages the system
+            // thumbnail cache and avoids reading the full image into memory.
             var image = await TryLoadNativeThumbnailAsync(
                 dispatcher,
                 path,

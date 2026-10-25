@@ -1160,6 +1160,10 @@ public partial class App : Application
                 WidgetSegmentedLayoutHelper.Initialize(UiDispatcherQueue);
             });
 
+            // Demand-driven disk thumbnail cache: creates the directory and
+            // queues the background cleanup only; nothing is pre-generated.
+            ThumbnailDiskCache.EnsureInitialized();
+
             // The diagnostic report walks a snapshot of every process on the
             // machine plus several registry hives; none of it gates startup,
             // so keep it off the UI thread's first-render path. The queued

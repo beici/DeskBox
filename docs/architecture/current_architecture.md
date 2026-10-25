@@ -102,6 +102,10 @@ not part of upstream's batch 29-51 settings migration and must not be deleted:
 - `ScreenCaptureService` / `ScreenshotHotkeyService` / `ScreenshotCaptureWindow` — the
   freeze-screen capture pipeline (GDI capture + WIC PNG encoding, PrintWindow for occluded
   targets, tray-attached hotkey); design and port notes in `docs/forks/screenshot-capture-design.md`.
+- `ThumbnailDiskCache` — persistent PNG cache for non-video image thumbnails
+  (`cache/thumbnails` beside `data/`, SHA-256 keyed on path+size+mtime+decode width,
+  tmp+move atomic writes, LRU eviction at 2000 files/128 MB), consulted by
+  `IconHelper.CreateMediaThumbnailAsync` before the native thumbnail path. (2026-10-25)
 - `DesktopIconGeometryService`, `WidgetMarginReferenceCalculator`, `WidgetPeerOrderMovePlanner`,
   `WidgetTitleAppearanceSettings`, `WidgetMetadataKeys`, `QuickCaptureClipboardColorSettings`.
 - `src/DeskBox.Abstractions` — the fork's pluginization contract assembly (widget contracts,
