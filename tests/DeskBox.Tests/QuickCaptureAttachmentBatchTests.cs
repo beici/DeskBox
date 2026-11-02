@@ -8,9 +8,11 @@ namespace DeskBox.Tests;
 /// <summary>
 /// Regression coverage for the attachment path of a new quick-capture record:
 /// the created record must be resolved by the identity the service returned,
-/// not by the search/view filtered visible list, and a retried save of the
-/// same pending attachment set must reuse that record instead of writing a
-/// second one (with a second managed copy).
+/// not by the search/view filtered visible list, and the record is keyed by
+/// the creation intent plus the normalized attachment-set fingerprint. A
+/// retried save (same or edited set) must reuse that record, top up whatever
+/// a partial attempt did not attach, and never write a second record or a
+/// second managed copy.
 /// </summary>
 public sealed class QuickCaptureAttachmentBatchTests
 {
@@ -69,7 +71,7 @@ public sealed class QuickCaptureAttachmentBatchTests
             };
 
             QuickCaptureItemViewModel? created =
-                await viewModel.AddItemWithAttachmentsAsync(droppedFiles, "draft-batch-1");
+                await viewModel.AddItemWithAttachmentsAsync(droppedFiles, "draft-intent-1");
 
             Assert.NotNull(created);
             Assert.Empty(viewModel.Items);
@@ -79,12 +81,94 @@ public sealed class QuickCaptureAttachmentBatchTests
             Assert.Single(Directory.EnumerateFiles(attachmentDirectory));
 
             QuickCaptureItemViewModel? retried =
-                await viewModel.AddItemWithAttachmentsAsync(droppedFiles, "draft-batch-1");
+                await viewModel.AddItemWithAttachmentsAsync(droppedFiles, "draft-intent-1");
 
             Assert.NotNull(retried);
             Assert.Equal(created.Id, retried!.Id);
             Assert.Single((await service.GetDataAsync()).Items.Where(item => !item.IsDeleted));
             Assert.Single(Directory.EnumerateFiles(attachmentDirectory));
+        }
+        finally
+        {
+            _ = controller.ShutdownQueueAsync();
+        }
+    }
+
+    [Fact]
+    public async Task PartialAttachmentSaveThenEditedSet_TopsUpSameRecordWithoutDuplicates()
+    {
+        if (!s_dispatcherQueueAvailable)
+        {
+            return;
+        }
+
+        string tempRoot = Path.Combine(
+            AppContext.BaseDirectory,
+            "quick-capture-attachment-tests",
+            Guid.NewGuid().ToString("N"));
+        string storeRoot = Directory.CreateDirectory(Path.Combine(tempRoot, "quick-capture")).FullName;
+        string keptPath = Path.Combine(tempRoot, "kept.txt");
+        string vanishedPath = Path.Combine(tempRoot, "vanished.txt");
+        string addedPath = Path.Combine(tempRoot, "added-later.txt");
+        await File.WriteAllTextAsync(keptPath, "kept");
+
+        DispatcherQueueController controller = DispatcherQueueController.CreateOnDedicatedThread();
+        try
+        {
+            var store = new QuickCaptureStore(storeRoot);
+            var service = new QuickCaptureService(store);
+            var settings = new SettingsService(
+                Directory.CreateDirectory(Path.Combine(tempRoot, "settings")).FullName);
+            var localization = new LocalizationService(settings);
+            var config = new WidgetConfig
+            {
+                Name = "Quick Capture",
+                WidgetKind = WidgetKind.QuickCapture
+            };
+            using var viewModel = new QuickCaptureWidgetViewModel(
+                config,
+                service,
+                settings,
+                localization,
+                controller.DispatcherQueue);
+            await viewModel.InitializeAsync();
+
+            var firstSet = new[]
+            {
+                new DroppedFilePath(keptPath, Path.GetFileName(keptPath), ForceManagedCopy: false),
+                new DroppedFilePath(vanishedPath, Path.GetFileName(vanishedPath), ForceManagedCopy: false)
+            };
+
+            // The second source does not exist yet, so the record is written
+            // with only the first attachment: a partial success.
+            QuickCaptureItemViewModel? created =
+                await viewModel.AddItemWithAttachmentsAsync(firstSet, "draft-intent-1");
+            Assert.NotNull(created);
+            QuickCaptureItem single = Assert.Single(
+                (await service.GetDataAsync()).Items.Where(item => !item.IsDeleted));
+            Assert.Single(single.Attachments);
+
+            // The draft edits the set (drop the vanished file, add a new one)
+            // and retries. It must reuse the written record and attach only
+            // what is missing, without re-adding the already attached file.
+            await File.WriteAllTextAsync(addedPath, "added");
+            var editedSet = new[]
+            {
+                new DroppedFilePath(keptPath, Path.GetFileName(keptPath), ForceManagedCopy: false),
+                new DroppedFilePath(addedPath, Path.GetFileName(addedPath), ForceManagedCopy: false)
+            };
+            QuickCaptureItemViewModel? retried =
+                await viewModel.AddItemWithAttachmentsAsync(editedSet, "draft-intent-1");
+
+            Assert.NotNull(retried);
+            Assert.Equal(created!.Id, retried!.Id);
+            QuickCaptureItem updated = Assert.Single(
+                (await service.GetDataAsync()).Items.Where(item => !item.IsDeleted));
+            Assert.Equal(2, updated.Attachments.Count);
+            Assert.Single(updated.Attachments.Where(attachment =>
+                string.Equals(attachment.FilePath, keptPath, StringComparison.OrdinalIgnoreCase)));
+            Assert.Single(updated.Attachments.Where(attachment =>
+                string.Equals(attachment.FilePath, addedPath, StringComparison.OrdinalIgnoreCase)));
         }
         finally
         {

@@ -202,29 +202,49 @@ public sealed partial class QuickCaptureWidgetViewModel
 
     public async Task<QuickCaptureItemViewModel?> AddItemWithAttachmentsAsync(
         IReadOnlyList<DroppedFilePath> droppedFiles,
-        string? batchId = null)
+        string? creationIntentId = null)
     {
         if (droppedFiles.Count == 0)
         {
             return null;
         }
 
-        // A save retried with the same pending attachment set is the same
-        // batch: returning the record the previous attempt already wrote
-        // keeps a retry from creating a second record and a second managed
-        // copy.
-        if (ResolveAttachmentBatchItem(batchId) is { } existing)
+        DroppedFilePath[] uniqueFiles = DistinctAttachmentFiles(droppedFiles);
+        string fingerprint = CreateAttachmentSetFingerprint(uniqueFiles);
+
+        // Idempotency is keyed by the normalized attachment set inside the
+        // current creation intent, not by a batch id that reset whenever the
+        // set changed. A retry of the same set reuses the record already
+        // written; adding or removing an attachment only changes the
+        // fingerprint, so it still reuses that record and fills in whatever
+        // a partial previous attempt did not attach. Only a new creation
+        // intent (new note/clear) starts a second record.
+        if (creationIntentId is not null &&
+            _attachmentCreationItem is { } existing &&
+            string.Equals(creationIntentId, _attachmentCreationIntentId, StringComparison.Ordinal))
         {
-            return existing;
+            if (string.Equals(fingerprint, _attachmentCreationFingerprint, StringComparison.Ordinal))
+            {
+                // The same set was already applied in full to this record.
+                return ResolveCreatedItem(existing);
+            }
+
+            QuickCaptureItem reconciled = await AttachMissingFilesAsync(existing, uniqueFiles);
+            _attachmentCreationItem = reconciled;
+            if (FindMissingAttachments(reconciled, uniqueFiles).Length == 0)
+            {
+                _attachmentCreationFingerprint = fingerprint;
+            }
+            return ResolveCreatedItem(reconciled);
         }
 
         bool copyLinkedFiles = SettingsService.NormalizeAttachmentStorageMode(
             _settingsService.Settings.AttachmentStorageMode) == SettingsService.AttachmentStorageModeCopy;
-        string[] regularPaths = droppedFiles
+        string[] regularPaths = uniqueFiles
             .Where(file => !file.ForceManagedCopy)
             .Select(file => file.Path)
             .ToArray();
-        string[] managedPaths = droppedFiles
+        string[] managedPaths = uniqueFiles
             .Where(file => file.ForceManagedCopy)
             .Select(file => file.Path)
             .ToArray();
@@ -244,15 +264,28 @@ public sealed partial class QuickCaptureWidgetViewModel
             return null;
         }
 
+        // Remember the record before the mixed managed-copy pass below: a
+        // failure there must make the retry attach the rest to this record,
+        // not write a second one.
+        RememberAttachmentCreation(creationIntentId, created);
+
         if (regularPaths.Length > 0 && managedPaths.Length > 0)
         {
             created = await _quickCaptureService.AddAttachmentsAsync(
                 created.Id,
                 managedPaths,
                 copyToManagedStorage: true) ?? created;
+            RememberAttachmentCreation(creationIntentId, created);
         }
 
-        RememberAttachmentBatch(batchId, created);
+        // The fingerprint only means "this set was applied in full". A file
+        // that vanished before import leaves the record short, so a retry of
+        // the same set must still reconcile instead of short-circuiting.
+        if (creationIntentId is not null &&
+            FindMissingAttachments(created, uniqueFiles).Length == 0)
+        {
+            _attachmentCreationFingerprint = fingerprint;
+        }
 
         if (SelectedView == QuickCaptureViewMode.Recent)
         {
@@ -260,34 +293,148 @@ public sealed partial class QuickCaptureWidgetViewModel
         }
 
         await RefreshVisibleItemsAsync();
-        // Identity, not the visible list: search and view filtering can hide
-        // the record that was just written, and reporting that as a failed
-        // creation made the surface keep the pending attachments and write a
-        // duplicate on retry.
         return ResolveCreatedItem(created);
     }
 
-    private QuickCaptureItemViewModel? ResolveAttachmentBatchItem(string? batchId)
+    private async Task<QuickCaptureItem> AttachMissingFilesAsync(
+        QuickCaptureItem item,
+        IReadOnlyList<DroppedFilePath> droppedFiles)
     {
-        if (batchId is null ||
-            _attachmentBatchItem is null ||
-            !string.Equals(batchId, _attachmentBatchId, StringComparison.Ordinal))
+        DroppedFilePath[] missing = FindMissingAttachments(item, droppedFiles);
+        if (missing.Length == 0)
         {
-            return null;
+            return item;
         }
 
-        return ResolveCreatedItem(_attachmentBatchItem);
+        bool copyLinkedFiles = SettingsService.NormalizeAttachmentStorageMode(
+            _settingsService.Settings.AttachmentStorageMode) == SettingsService.AttachmentStorageModeCopy;
+        string[] regularPaths = missing
+            .Where(file => !file.ForceManagedCopy)
+            .Select(file => file.Path)
+            .ToArray();
+        string[] managedPaths = missing
+            .Where(file => file.ForceManagedCopy)
+            .Select(file => file.Path)
+            .ToArray();
+        QuickCaptureItem? updated = null;
+        if (regularPaths.Length > 0)
+        {
+            updated = await _quickCaptureService.AddAttachmentsAsync(
+                item.Id,
+                regularPaths,
+                copyLinkedFiles);
+        }
+        if (managedPaths.Length > 0)
+        {
+            updated = await _quickCaptureService.AddAttachmentsAsync(
+                item.Id,
+                managedPaths,
+                copyToManagedStorage: true) ?? updated;
+        }
+
+        if (updated is null)
+        {
+            return item;
+        }
+
+        await RefreshVisibleItemsAsync();
+        return updated;
     }
 
-    private void RememberAttachmentBatch(string? batchId, QuickCaptureItem item)
+    /// <summary>
+    /// Desired files that the already-written record does not carry yet.
+    /// Linked attachments match on their source path; managed copies match on
+    /// the display name they were imported from. Each attachment is claimed
+    /// once, so a retry never re-imports a file the record already carries.
+    /// </summary>
+    private static DroppedFilePath[] FindMissingAttachments(
+        QuickCaptureItem item,
+        IReadOnlyList<DroppedFilePath> droppedFiles)
     {
-        if (batchId is null)
+        var unmatched = new List<TodoAttachment>(item.Attachments);
+        var missing = new List<DroppedFilePath>();
+        foreach (DroppedFilePath file in droppedFiles)
+        {
+            string normalizedPath = NormalizeAttachmentPath(file.Path);
+            int index = unmatched.FindIndex(attachment =>
+                attachment.IsManagedCopy
+                    ? string.Equals(
+                        attachment.DisplayName,
+                        Path.GetFileName(normalizedPath),
+                        StringComparison.OrdinalIgnoreCase)
+                    : string.Equals(
+                        attachment.FilePath,
+                        normalizedPath,
+                        StringComparison.OrdinalIgnoreCase));
+            if (index < 0)
+            {
+                missing.Add(file);
+                continue;
+            }
+
+            unmatched.RemoveAt(index);
+        }
+
+        return missing.ToArray();
+    }
+
+    private static DroppedFilePath[] DistinctAttachmentFiles(
+        IReadOnlyList<DroppedFilePath> droppedFiles)
+    {
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var unique = new List<DroppedFilePath>(droppedFiles.Count);
+        foreach (DroppedFilePath file in droppedFiles)
+        {
+            if (seen.Add(CreateAttachmentKey(file)))
+            {
+                unique.Add(file);
+            }
+        }
+
+        return unique.ToArray();
+    }
+
+    private static string CreateAttachmentSetFingerprint(
+        IReadOnlyList<DroppedFilePath> droppedFiles)
+    {
+        // Ordered, normalized and exact: order drives the generated body and
+        // primary image, so it is part of the set identity.
+        return string.Join(
+            "\n",
+            droppedFiles.Select(CreateAttachmentKey));
+    }
+
+    private static string CreateAttachmentKey(DroppedFilePath file)
+    {
+        return (file.ForceManagedCopy ? "m:" : "l:") +
+            NormalizeAttachmentPath(file.Path).ToUpperInvariant();
+    }
+
+    private static string NormalizeAttachmentPath(string path)
+    {
+        try
+        {
+            return Path.GetFullPath(path);
+        }
+        catch (Exception)
+        {
+            return path;
+        }
+    }
+
+    private void RememberAttachmentCreation(
+        string? creationIntentId,
+        QuickCaptureItem item)
+    {
+        if (creationIntentId is null)
         {
             return;
         }
 
-        _attachmentBatchId = batchId;
-        _attachmentBatchItem = item;
+        _attachmentCreationIntentId = creationIntentId;
+        // Cleared until the whole set is verified as attached.
+        _attachmentCreationFingerprint = null;
+        _attachmentCreationItem = item;
     }
 
     private QuickCaptureItemViewModel ResolveCreatedItem(QuickCaptureItem created)
@@ -583,14 +730,16 @@ public sealed partial class QuickCaptureWidgetViewModel
         }
 
         int changedCount = 0;
-        foreach (QuickCaptureItemViewModel recentItem in actionableItems.Where(item => item.IsRecent))
+        string[] recentIds = actionableItems
+            .Where(item => item.IsRecent)
+            .Select(item => item.Id)
+            .ToArray();
+        if (recentIds.Length > 0)
         {
-            if (await _quickCaptureService.SaveRecentItemToRecordsAsync(
-                    recentItem.Id,
-                    pin: target == QuickCaptureViewMode.Pinned) is not null)
-            {
-                changedCount++;
-            }
+            // One gate acquisition and one save for the whole drop (R17-P3-04).
+            changedCount += await _quickCaptureService.SaveRecentItemsToRecordsAsync(
+                recentIds,
+                pin: target == QuickCaptureViewMode.Pinned);
         }
 
         string[] recordIds = actionableItems

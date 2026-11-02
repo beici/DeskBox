@@ -34,17 +34,20 @@ public sealed partial class QuickCaptureSurfaceContent :
 {
     private const int DetailAutoSaveDelayMs = 600;
     private const int DetailImageDecodePixelWidth = 1200;
+    // R21-S6-01: bound every wait on the detail save gate. The editor keeps the
+    // text and the autosave timer re-arms, so a skipped save is recoverable.
+    private static readonly TimeSpan DetailSaveGateTimeout = TimeSpan.FromSeconds(10);
     private readonly LocalizationService _localizationService;
     private readonly SettingsService _settingsService;
     private readonly MasterDetailLayoutPolicy _masterDetailLayoutPolicy = new();
     private readonly MarkdownDocumentService _markdownDocumentService = new();
     private readonly List<DroppedFilePath> _pendingDetailAttachments = [];
 
-    // Identity of the pending attachment set for the record being created.
-    // A retried save passes the same identity so the view model returns the
-    // record already written instead of creating a second one; every mutation
-    // of the set starts a new batch.
-    private string? _pendingDetailAttachmentBatchId;
+    // Identity of the new-note draft. It stays fixed while the draft is open
+    // (adding or removing an attachment only changes the attachment-set
+    // fingerprint the view model keys on) and is renewed only when a new
+    // creation intent starts, so a partial save retries into the same record.
+    private string? _pendingDetailCreationIntentId;
     private readonly SemaphoreSlim _detailSaveGate = new(1, 1);
     private DispatcherQueueTimer? _detailAutoSaveTimer;
     private string _lastFocusTarget = "Root";
@@ -1258,7 +1261,7 @@ public sealed partial class QuickCaptureSurfaceContent :
         _detailAppearance = QuickCaptureAppearancePreset.Default;
         _detailContentFormat = ViewModel.EditorContentFormat;
         _pendingDetailAttachments.Clear();
-        RenewPendingDetailAttachmentBatch();
+        RenewPendingDetailCreationIntent();
         _isDetailEditing = true;
         _detailEditRevision = 0;
         _detailSavedRevision = 0;
@@ -1285,7 +1288,7 @@ public sealed partial class QuickCaptureSurfaceContent :
         _detailItem = item;
         _detailAppearance = item.AppearancePreset;
         _pendingDetailAttachments.Clear();
-        RenewPendingDetailAttachmentBatch();
+        RenewPendingDetailCreationIntent();
         _isDetailEditing = !item.IsRecent &&
             (!_isDualPane || SettingsService.NormalizeQuickCaptureWideOpenMode(
                 _settingsService.Settings.QuickCaptureWideOpenMode) ==
@@ -1538,15 +1541,41 @@ public sealed partial class QuickCaptureSurfaceContent :
         !string.IsNullOrWhiteSpace(DetailMarkdownEditor.Text) ||
         _pendingDetailAttachments.Count > 0;
 
-    private void RenewPendingDetailAttachmentBatch()
+    /// <summary>
+    /// Resolves the detail subject by id, falling back to the cached item view
+    /// model. The visible <see cref="QuickCaptureWidgetViewModel.Items"/>
+    /// collection is filtered by the active view and search text, so a save that
+    /// changes the item's filter match would otherwise clear the subject and
+    /// re-arm the auto-save forever. Returns null when the item no longer exists,
+    /// which lets the editor collapse instead of writing to a deleted row.
+    /// </summary>
+    private QuickCaptureItemViewModel? ResolveDetailItem(string id)
     {
-        _pendingDetailAttachmentBatchId = Guid.NewGuid().ToString("N");
+        return ViewModel.Items.FirstOrDefault(entry => entry.Id == id)
+            ?? ViewModel.FindItemViewModelById(id);
+    }
+
+    private void RenewPendingDetailCreationIntent()
+    {
+        _pendingDetailCreationIntentId = Guid.NewGuid().ToString("N");
     }
 
     private async Task<bool> SaveDetailAsync(bool completeEditing)
     {
         _detailAutoSaveTimer?.Stop();
-        await _detailSaveGate.WaitAsync();
+        // R21-S6-01: never wait without a bound. A wedged save would otherwise
+        // hang every later save and the deactivate/close flush forever.
+        if (!await _detailSaveGate.WaitAsync(DetailSaveGateTimeout))
+        {
+            App.Log(
+                $"[QuickCaptureSurface] Skipped the detail save id={WidgetId}: a previous save is still running after the wait budget.");
+            RaiseFeedback(
+                T("Common.OperationFailedRetry"),
+                WidgetFeedbackSeverity.Error,
+                "quick-detail-save-timeout");
+            return false;
+        }
+
         try
         {
             _isSavingDetail = true;
@@ -1582,8 +1611,8 @@ public sealed partial class QuickCaptureSurfaceContent :
         {
             _isSavingDetail = false;
             _detailSaveGate.Release();
-            if (_detailHasUnsavedChanges && _isDetailEditing && !_isCreatingDetail &&
-                !string.IsNullOrWhiteSpace(DetailMarkdownEditor.Text))
+            if (_detailItem is not null && _detailHasUnsavedChanges && _isDetailEditing &&
+                !_isCreatingDetail && !string.IsNullOrWhiteSpace(DetailMarkdownEditor.Text))
             {
                 // An emptied body fails validation on every attempt; re-arming
                 // the auto-save here would toast "content cannot be empty"
@@ -1618,11 +1647,11 @@ public sealed partial class QuickCaptureSurfaceContent :
             QuickCaptureItem? created = null;
             if (_pendingDetailAttachments.Count > 0)
             {
-                _pendingDetailAttachmentBatchId ??= Guid.NewGuid().ToString("N");
+                _pendingDetailCreationIntentId ??= Guid.NewGuid().ToString("N");
                 QuickCaptureItemViewModel? attached =
                     await ViewModel.AddItemWithAttachmentsAsync(
                         _pendingDetailAttachments,
-                        _pendingDetailAttachmentBatchId);
+                        _pendingDetailCreationIntentId);
                 if (attached is null)
                 {
                     return false;
@@ -1672,10 +1701,10 @@ public sealed partial class QuickCaptureSurfaceContent :
             if (created is not null)
             {
                 await ViewModel.RefreshItemsAsync();
-                _detailItem = ViewModel.Items.FirstOrDefault(item => item.Id == created.Id);
+                _detailItem = ResolveDetailItem(created.Id);
                 _isCreatingDetail = false;
                 _pendingDetailAttachments.Clear();
-                RenewPendingDetailAttachmentBatch();
+                RenewPendingDetailCreationIntent();
             }
 
             _detailSavedRevision = Math.Max(_detailSavedRevision, revisionAtStart);
@@ -1712,12 +1741,22 @@ public sealed partial class QuickCaptureSurfaceContent :
                     _detailContentFormat);
             if (!updateResult.Saved)
             {
+                if (ViewModel.FindItemViewModelById(item.Id) is null)
+                {
+                    // The row was deleted elsewhere (another surface or widget)
+                    // while this editor still held it. Drop the subject so the
+                    // auto-save stops re-arming against something that is gone.
+                    _detailItem = null;
+                    _detailHasUnsavedChanges = false;
+                    return false;
+                }
+
                 return false;
             }
 
             ReportBodyTruncation(updateResult);
             await ViewModel.RefreshItemsAsync();
-            _detailItem = ViewModel.Items.FirstOrDefault(entry => entry.Id == item.Id);
+            _detailItem = ResolveDetailItem(item.Id);
         }
 
         _detailSavedRevision = Math.Max(_detailSavedRevision, revisionAtStart);
@@ -1804,8 +1843,7 @@ public sealed partial class QuickCaptureSurfaceContent :
             }
 
             await ViewModel.RefreshItemsAsync();
-            QuickCaptureItemViewModel? refreshed =
-                ViewModel.Items.FirstOrDefault(entry => entry.Id == item.Id);
+            QuickCaptureItemViewModel? refreshed = ResolveDetailItem(item.Id);
             if (refreshed is not null)
             {
                 _detailItem = refreshed;
@@ -1938,8 +1976,10 @@ public sealed partial class QuickCaptureSurfaceContent :
                     if (!_pendingDetailAttachments.Any(existing =>
                             string.Equals(existing.Path, path.Path, StringComparison.OrdinalIgnoreCase)))
                     {
+                        // Same creation intent: the view model keys idempotency
+                        // on the attachment-set fingerprint, so editing the set
+                        // must not start a new record.
                         _pendingDetailAttachments.Add(path);
-                        RenewPendingDetailAttachmentBatch();
                     }
                 }
                 MarkDetailDirty();
@@ -2009,7 +2049,7 @@ public sealed partial class QuickCaptureSurfaceContent :
             RefreshDetailAttachments();
             if (removed > 0)
             {
-                RenewPendingDetailAttachmentBatch();
+                // Same creation intent: removal only changes the fingerprint.
                 MarkDetailDirty();
             }
             return;
@@ -2206,11 +2246,26 @@ public sealed partial class QuickCaptureSurfaceContent :
         object? sender,
         MarkdownAttachmentRequestedEventArgs e)
     {
-        string? path = ResolveDetailAttachmentPath(e.AttachmentId);
-        if (!string.IsNullOrWhiteSpace(path) && File.Exists(path))
+        // FEXC-02: async void entry — same TOCTOU guard as
+        // DetailAttachmentStrip_OpenRequested above: the file can vanish
+        // between File.Exists and GetFileFromPathAsync, and the launch itself
+        // can throw. Catch, log, and feed back instead of crashing the app.
+        try
         {
-            StorageFile file = await StorageFile.GetFileFromPathAsync(path);
-            await Windows.System.Launcher.LaunchFileAsync(file);
+            string? path = ResolveDetailAttachmentPath(e.AttachmentId);
+            if (!string.IsNullOrWhiteSpace(path) && File.Exists(path))
+            {
+                StorageFile file = await StorageFile.GetFileFromPathAsync(path);
+                await Windows.System.Launcher.LaunchFileAsync(file);
+            }
+        }
+        catch (Exception ex)
+        {
+            App.Log($"[QuickCaptureSurface] Open markdown attachment failed: {ex}");
+            RaiseFeedback(
+                T("Common.OperationFailedRetry"),
+                WidgetFeedbackSeverity.Error,
+                "quick-attachment-open-error");
         }
     }
 
@@ -2628,6 +2683,17 @@ public sealed partial class QuickCaptureSurfaceContent :
                 UpdateSelectedViewVisual();
             }
         }
+        catch (Exception ex)
+        {
+            // Mirrors Root_Drop: async void must not let a failed tab move
+            // escape to the XAML dispatcher.
+            App.Log($"[QuickCaptureSurface] Tab drop failed: {ex}");
+            RaiseFeedback(
+                T("Common.OperationFailedRetry"),
+                WidgetFeedbackSeverity.Error,
+                "quick-tab-drop-error");
+            e.AcceptedOperation = DataPackageOperation.None;
+        }
         finally
         {
             deferral.Complete();
@@ -2716,7 +2782,20 @@ public sealed partial class QuickCaptureSurfaceContent :
             if (selectedItems.Count > 0)
             {
                 e.Handled = true;
-                await DeleteSelectedQuickCaptureItemsAsync(selectedItems);
+                try
+                {
+                    await DeleteSelectedQuickCaptureItemsAsync(selectedItems);
+                }
+                catch (Exception ex)
+                {
+                    // async void handler: a failed batch delete must not
+                    // escape to the XAML dispatcher.
+                    App.Log($"[QuickCaptureSurface] Delete selected items failed: {ex}");
+                    RaiseFeedback(
+                        T("Common.OperationFailedRetry"),
+                        WidgetFeedbackSeverity.Error,
+                        "quick-delete-selected-error");
+                }
             }
             return;
         }
@@ -3514,7 +3593,7 @@ public sealed partial class QuickCaptureSurfaceContent :
         _detailSavedRevision = 0;
         _showDetailInSinglePane = false;
         _pendingDetailAttachments.Clear();
-        RenewPendingDetailAttachmentBatch();
+        RenewPendingDetailCreationIntent();
         SetDetailEditorText(string.Empty);
         DetailMarkdownView.Markdown = string.Empty;
         RefreshDetailAttachments();
