@@ -201,11 +201,21 @@ public sealed partial class QuickCaptureWidgetViewModel
     }
 
     public async Task<QuickCaptureItemViewModel?> AddItemWithAttachmentsAsync(
-        IReadOnlyList<DroppedFilePath> droppedFiles)
+        IReadOnlyList<DroppedFilePath> droppedFiles,
+        string? batchId = null)
     {
         if (droppedFiles.Count == 0)
         {
             return null;
+        }
+
+        // A save retried with the same pending attachment set is the same
+        // batch: returning the record the previous attempt already wrote
+        // keeps a retry from creating a second record and a second managed
+        // copy.
+        if (ResolveAttachmentBatchItem(batchId) is { } existing)
+        {
+            return existing;
         }
 
         bool copyLinkedFiles = SettingsService.NormalizeAttachmentStorageMode(
@@ -242,13 +252,66 @@ public sealed partial class QuickCaptureWidgetViewModel
                 copyToManagedStorage: true) ?? created;
         }
 
+        RememberAttachmentBatch(batchId, created);
+
         if (SelectedView == QuickCaptureViewMode.Recent)
         {
             SelectedView = QuickCaptureViewMode.Records;
         }
 
         await RefreshVisibleItemsAsync();
-        return Items.FirstOrDefault(entry => string.Equals(entry.Id, created.Id, StringComparison.Ordinal));
+        // Identity, not the visible list: search and view filtering can hide
+        // the record that was just written, and reporting that as a failed
+        // creation made the surface keep the pending attachments and write a
+        // duplicate on retry.
+        return ResolveCreatedItem(created);
+    }
+
+    private QuickCaptureItemViewModel? ResolveAttachmentBatchItem(string? batchId)
+    {
+        if (batchId is null ||
+            _attachmentBatchItem is null ||
+            !string.Equals(batchId, _attachmentBatchId, StringComparison.Ordinal))
+        {
+            return null;
+        }
+
+        return ResolveCreatedItem(_attachmentBatchItem);
+    }
+
+    private void RememberAttachmentBatch(string? batchId, QuickCaptureItem item)
+    {
+        if (batchId is null)
+        {
+            return;
+        }
+
+        _attachmentBatchId = batchId;
+        _attachmentBatchItem = item;
+    }
+
+    private QuickCaptureItemViewModel ResolveCreatedItem(QuickCaptureItem created)
+    {
+        // The cache covers every live record the view model has projected,
+        // visible or not; the service-returned identity is what the record is.
+        if (_itemViewModelCache.TryGetValue(created.Id, out QuickCaptureItemViewModel? resolved))
+        {
+            resolved.Update(created);
+            return resolved;
+        }
+
+        var viewModel = new QuickCaptureItemViewModel(
+            created,
+            _localizationService,
+            TextSize,
+            IconSize,
+            SearchText,
+            contentTextSize: ContentTextSize,
+            showPinnedSortControls: false,
+            canMovePinnedUp: false,
+            canMovePinnedDown: false);
+        _itemViewModelCache[created.Id] = viewModel;
+        return viewModel;
     }
 
     public async Task<QuickCaptureItemViewModel?> AddAttachmentsAsync(

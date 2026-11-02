@@ -53,6 +53,8 @@ public sealed partial class QuickCaptureWidgetViewModel : ObservableObject, IDis
     private int _visibleItemsRefreshGeneration;
     private QuickCaptureStoreData? _cachedData;
     private readonly Dictionary<string, QuickCaptureItemViewModel> _itemViewModelCache = new(StringComparer.Ordinal);
+    private string? _attachmentBatchId;
+    private QuickCaptureItem? _attachmentBatchItem;
 
     public ObservableCollection<QuickCaptureItemViewModel> Items { get; } = [];
 

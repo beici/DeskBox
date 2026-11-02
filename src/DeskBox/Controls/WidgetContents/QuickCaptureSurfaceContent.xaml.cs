@@ -39,6 +39,12 @@ public sealed partial class QuickCaptureSurfaceContent :
     private readonly MasterDetailLayoutPolicy _masterDetailLayoutPolicy = new();
     private readonly MarkdownDocumentService _markdownDocumentService = new();
     private readonly List<DroppedFilePath> _pendingDetailAttachments = [];
+
+    // Identity of the pending attachment set for the record being created.
+    // A retried save passes the same identity so the view model returns the
+    // record already written instead of creating a second one; every mutation
+    // of the set starts a new batch.
+    private string? _pendingDetailAttachmentBatchId;
     private readonly SemaphoreSlim _detailSaveGate = new(1, 1);
     private DispatcherQueueTimer? _detailAutoSaveTimer;
     private string _lastFocusTarget = "Root";
@@ -1252,6 +1258,7 @@ public sealed partial class QuickCaptureSurfaceContent :
         _detailAppearance = QuickCaptureAppearancePreset.Default;
         _detailContentFormat = ViewModel.EditorContentFormat;
         _pendingDetailAttachments.Clear();
+        RenewPendingDetailAttachmentBatch();
         _isDetailEditing = true;
         _detailEditRevision = 0;
         _detailSavedRevision = 0;
@@ -1278,6 +1285,7 @@ public sealed partial class QuickCaptureSurfaceContent :
         _detailItem = item;
         _detailAppearance = item.AppearancePreset;
         _pendingDetailAttachments.Clear();
+        RenewPendingDetailAttachmentBatch();
         _isDetailEditing = !item.IsRecent &&
             (!_isDualPane || SettingsService.NormalizeQuickCaptureWideOpenMode(
                 _settingsService.Settings.QuickCaptureWideOpenMode) ==
@@ -1530,6 +1538,11 @@ public sealed partial class QuickCaptureSurfaceContent :
         !string.IsNullOrWhiteSpace(DetailMarkdownEditor.Text) ||
         _pendingDetailAttachments.Count > 0;
 
+    private void RenewPendingDetailAttachmentBatch()
+    {
+        _pendingDetailAttachmentBatchId = Guid.NewGuid().ToString("N");
+    }
+
     private async Task<bool> SaveDetailAsync(bool completeEditing)
     {
         _detailAutoSaveTimer?.Stop();
@@ -1605,8 +1618,11 @@ public sealed partial class QuickCaptureSurfaceContent :
             QuickCaptureItem? created = null;
             if (_pendingDetailAttachments.Count > 0)
             {
+                _pendingDetailAttachmentBatchId ??= Guid.NewGuid().ToString("N");
                 QuickCaptureItemViewModel? attached =
-                    await ViewModel.AddItemWithAttachmentsAsync(_pendingDetailAttachments);
+                    await ViewModel.AddItemWithAttachmentsAsync(
+                        _pendingDetailAttachments,
+                        _pendingDetailAttachmentBatchId);
                 if (attached is null)
                 {
                     return false;
@@ -1659,6 +1675,7 @@ public sealed partial class QuickCaptureSurfaceContent :
                 _detailItem = ViewModel.Items.FirstOrDefault(item => item.Id == created.Id);
                 _isCreatingDetail = false;
                 _pendingDetailAttachments.Clear();
+                RenewPendingDetailAttachmentBatch();
             }
 
             _detailSavedRevision = Math.Max(_detailSavedRevision, revisionAtStart);
@@ -1922,6 +1939,7 @@ public sealed partial class QuickCaptureSurfaceContent :
                             string.Equals(existing.Path, path.Path, StringComparison.OrdinalIgnoreCase)))
                     {
                         _pendingDetailAttachments.Add(path);
+                        RenewPendingDetailAttachmentBatch();
                     }
                 }
                 MarkDetailDirty();
@@ -1991,6 +2009,7 @@ public sealed partial class QuickCaptureSurfaceContent :
             RefreshDetailAttachments();
             if (removed > 0)
             {
+                RenewPendingDetailAttachmentBatch();
                 MarkDetailDirty();
             }
             return;
@@ -3495,6 +3514,7 @@ public sealed partial class QuickCaptureSurfaceContent :
         _detailSavedRevision = 0;
         _showDetailInSinglePane = false;
         _pendingDetailAttachments.Clear();
+        RenewPendingDetailAttachmentBatch();
         SetDetailEditorText(string.Empty);
         DetailMarkdownView.Markdown = string.Empty;
         RefreshDetailAttachments();
