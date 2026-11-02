@@ -113,7 +113,7 @@ public sealed class GlanceImageService
         cancellationToken.ThrowIfCancellationRequested();
         List<GlanceImageInfo> catalog = await LoadCatalogAsync(cancellationToken);
         return catalog
-            .Where(image => MatchesOnlineSource(image, provider, category) && IsUsableFile(image.LocalPath))
+            .Where(image => MatchesOnlineSource(image, provider, category) && IsUsableCachedImage(image))
             .OrderByDescending(image => image.CachedAtUtc)
             .Take(MaximumCacheItemsPerCategory)
             .ToArray();
@@ -181,7 +181,7 @@ public sealed class GlanceImageService
 
             int newDownloads = 0;
             int usableCategoryCount = cached.Count(image =>
-                MatchesOnlineSource(image, provider, category) && IsUsableFile(image.LocalPath));
+                MatchesOnlineSource(image, provider, category) && IsUsableCachedImage(image));
             int downloadLimit = Math.Min(
                 IncrementalDownloadCount,
                 Math.Max(0, TargetCatalogSizePerCategory - usableCategoryCount));
@@ -189,7 +189,7 @@ public sealed class GlanceImageService
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 if (bySource.TryGetValue(candidate.SourcePageUrl ?? string.Empty, out GlanceImageInfo? existing) &&
-                    IsUsableFile(existing.LocalPath))
+                    IsUsableCachedImage(existing))
                 {
                     continue;
                 }
@@ -225,7 +225,7 @@ public sealed class GlanceImageService
             }
 
             cached = cached
-                .Where(image => IsUsableFile(image.LocalPath))
+                .Where(IsUsableCachedImage)
                 .OrderByDescending(image => image.CachedAtUtc)
                 .ToList();
             await TrimAndSaveCatalogAsync(cached, cancellationToken);
@@ -575,7 +575,7 @@ public sealed class GlanceImageService
         CancellationToken cancellationToken)
     {
         List<GlanceImageInfo> kept = catalog
-            .Where(image => IsUsableFile(image.LocalPath))
+            .Where(IsUsableCachedImage)
             .GroupBy(image => new { image.OnlineProvider, image.OnlineCategory })
             .SelectMany(group => group
                 .OrderByDescending(image => image.CachedAtUtc)
@@ -590,7 +590,19 @@ public sealed class GlanceImageService
         {
             if (!keptPaths.Contains(stale.LocalPath))
             {
-                TryDelete(stale.LocalPath);
+                if (IsInsideImageDirectory(stale.LocalPath))
+                {
+                    TryDelete(stale.LocalPath);
+                }
+                else
+                {
+                    // A restored catalog may carry paths from another machine or
+                    // a tampered backup; never let a prune touch a file outside
+                    // the image cache root.
+                    App.Log(
+                        $"[GlanceImageService] Skipped deleting catalog entry outside " +
+                        $"the image cache: {stale.LocalPath}");
+                }
             }
         }
         catalog.Clear();
@@ -739,6 +751,57 @@ public sealed class GlanceImageService
     private static bool IsUsableFile(string? path)
     {
         return !string.IsNullOrWhiteSpace(path) && IsSupportedImagePath(path) && File.Exists(path);
+    }
+
+    private bool IsUsableCachedImage(GlanceImageInfo image)
+    {
+        return IsUsableFile(image.LocalPath) && IsInsideImageDirectory(image.LocalPath);
+    }
+
+    private bool IsInsideImageDirectory(string? path)
+    {
+        return IsPathInsideDirectory(_imageDirectory, path);
+    }
+
+    /// <summary>
+    /// Validates that <paramref name="path"/> resolves inside
+    /// <paramref name="rootDirectory"/> after normalization. Catalog data is
+    /// untrusted (it can come from a restored backup), so a prune must never
+    /// act on a path that escapes the cache root or names a UNC/device path.
+    /// </summary>
+    internal static bool IsPathInsideDirectory(string rootDirectory, string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return false;
+        }
+
+        string fullPath;
+        string rootPath;
+        try
+        {
+            if (!Path.IsPathFullyQualified(path))
+            {
+                return false;
+            }
+
+            fullPath = Path.GetFullPath(path);
+            rootPath = Path.GetFullPath(rootDirectory);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return false;
+        }
+
+        if (fullPath.StartsWith(@"\\", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        string rootPrefix = Path.EndsInDirectorySeparator(rootPath)
+            ? rootPath
+            : rootPath + Path.DirectorySeparatorChar;
+        return fullPath.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase);
     }
 
     private static string CreateStableId(string value)

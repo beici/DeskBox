@@ -1105,6 +1105,123 @@ public sealed class GlanceCalendarAndImageServiceTests : IDisposable
                      Directory.EnumerateFiles(cacheDirectory, "*.tmp", SearchOption.AllDirectories).Any());
     }
 
+    [Fact]
+    public void ImageCachePathContainment_RequiresSeparatorBoundaryAndRejectsEscapes()
+    {
+        string root = Path.Combine(_tempRoot, "cache", "images");
+
+        Assert.True(GlanceImageService.IsPathInsideDirectory(root, Path.Combine(root, "photo.jpg")));
+        Assert.True(GlanceImageService.IsPathInsideDirectory(
+            root,
+            Path.Combine(root, "nested", "photo.jpg")));
+        Assert.False(GlanceImageService.IsPathInsideDirectory(
+            root,
+            Path.Combine(_tempRoot, "cache", "images-evil", "photo.jpg")));
+        Assert.False(GlanceImageService.IsPathInsideDirectory(
+            root,
+            Path.Combine(root, "..", "..", "victim.jpg")));
+        Assert.False(GlanceImageService.IsPathInsideDirectory(root, @"\\server\share\photo.jpg"));
+        Assert.False(GlanceImageService.IsPathInsideDirectory(root, @"\\?\C:\cache\images\photo.jpg"));
+        Assert.False(GlanceImageService.IsPathInsideDirectory(root, @"cache\images\photo.jpg"));
+        Assert.False(GlanceImageService.IsPathInsideDirectory(root, null));
+        Assert.False(GlanceImageService.IsPathInsideDirectory(root, "   "));
+        Assert.False(GlanceImageService.IsPathInsideDirectory(root, "C:\\bad\0name.jpg"));
+    }
+
+    [Fact]
+    public async Task OnlineRefresh_RejectsCatalogEntriesOutsideImageCacheWithoutDeletingThem()
+    {
+        string cacheDirectory = Path.Combine(_tempRoot, "cache");
+        string imageDirectory = Path.Combine(cacheDirectory, "images");
+        Directory.CreateDirectory(imageDirectory);
+        string outsideDirectory = Path.Combine(_tempRoot, "outside");
+        Directory.CreateDirectory(outsideDirectory);
+        string staleOutsidePath = Path.Combine(outsideDirectory, "stale-victim.jpg");
+        string freshOutsidePath = Path.Combine(outsideDirectory, "fresh-victim.jpg");
+        await File.WriteAllBytesAsync(staleOutsidePath, [0xFF, 0xD8, 0xFF]);
+        await File.WriteAllBytesAsync(freshOutsidePath, [0xFF, 0xD8, 0xFF]);
+
+        var entries = new List<object>();
+        for (int index = 0; index < 19; index++)
+        {
+            string path = Path.Combine(imageDirectory, $"cached-{index:D2}.jpg");
+            await File.WriteAllBytesAsync(path, [0xFF, 0xD8, 0xFF, (byte)index]);
+            entries.Add(new
+            {
+                id = $"cached-{index:D2}",
+                localPath = path,
+                sourcePageUrl = $"https://commons.wikimedia.org/wiki/File:cached-{index}.jpg",
+                remoteImageUrl = $"https://images.test/cached-{index}.jpg",
+                pixelWidth = 1600,
+                pixelHeight = 900,
+                cachedAtUtc = DateTimeOffset.UtcNow.AddSeconds(index),
+                onlineCategory = (int)GlanceOnlineImageCategory.Featured,
+                onlineProvider = (int)GlanceOnlineImageProvider.Wikimedia
+            });
+        }
+
+        entries.Add(new
+        {
+            id = "stale-outside",
+            localPath = staleOutsidePath,
+            sourcePageUrl = "https://commons.wikimedia.org/wiki/File:stale-outside.jpg",
+            remoteImageUrl = "https://images.test/stale-outside.jpg",
+            pixelWidth = 1600,
+            pixelHeight = 900,
+            cachedAtUtc = DateTimeOffset.UtcNow.AddSeconds(-30),
+            onlineCategory = (int)GlanceOnlineImageCategory.Featured,
+            onlineProvider = (int)GlanceOnlineImageProvider.Wikimedia
+        });
+        entries.Add(new
+        {
+            id = "fresh-outside",
+            localPath = freshOutsidePath,
+            sourcePageUrl = "https://commons.wikimedia.org/wiki/File:fresh-outside.jpg",
+            remoteImageUrl = "https://images.test/fresh-outside.jpg",
+            pixelWidth = 1600,
+            pixelHeight = 900,
+            cachedAtUtc = DateTimeOffset.UtcNow.AddSeconds(120),
+            onlineCategory = (int)GlanceOnlineImageCategory.Featured,
+            onlineProvider = (int)GlanceOnlineImageProvider.Wikimedia
+        });
+        await File.WriteAllTextAsync(
+            Path.Combine(cacheDirectory, "catalog.json"),
+            JsonSerializer.Serialize(entries));
+
+        using var httpClient = new HttpClient(new StubHttpMessageHandler((_, _) =>
+            Task.FromResult(CreateJsonResponse(new
+            {
+                query = new { categorymembers = Array.Empty<object>() }
+            }))));
+        var service = new GlanceImageService(cacheDirectory, httpClient, () => true);
+
+        IReadOnlyList<GlanceImageInfo> images = await service.RefreshOnlineImagesAsync();
+
+        // The older out-of-root entry would have been pruned and the newer one
+        // kept; both must be rejected without ever touching their files.
+        Assert.True(File.Exists(staleOutsidePath), "an out-of-cache image must never be deleted");
+        Assert.True(File.Exists(freshOutsidePath));
+        Assert.Equal(18, images.Count);
+        string imageRootPrefix = Path.GetFullPath(imageDirectory) + Path.DirectorySeparatorChar;
+        Assert.All(images, image => Assert.StartsWith(
+            imageRootPrefix,
+            Path.GetFullPath(image.LocalPath),
+            StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain(images, image => image.LocalPath == staleOutsidePath);
+        Assert.DoesNotContain(images, image => image.LocalPath == freshOutsidePath);
+
+        using JsonDocument catalog = JsonDocument.Parse(
+            await File.ReadAllTextAsync(Path.Combine(cacheDirectory, "catalog.json")));
+        string[] catalogPaths = catalog.RootElement
+            .EnumerateArray()
+            .Select(entry => entry.GetProperty("localPath").GetString() ?? string.Empty)
+            .ToArray();
+        Assert.Equal(18, catalogPaths.Length);
+        Assert.DoesNotContain(staleOutsidePath, catalogPaths);
+        Assert.DoesNotContain(freshOutsidePath, catalogPaths);
+        Assert.DoesNotContain(Path.Combine(imageDirectory, "cached-00.jpg"), catalogPaths);
+    }
+
     private static HttpClient CreateOnlineClient(
         IReadOnlyList<RemoteImageFixture> fixtures,
         Func<HttpRequestMessage, HttpResponseMessage> imageResponder)
