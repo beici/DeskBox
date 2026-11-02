@@ -793,14 +793,99 @@ begin
   FailedPaths := FailedPaths + Path;
 end;
 
+// Builds a case-folded absolute drive path with no trailing separator and no
+// '.'/'..' segments, so containment checks survive mixed separators, case,
+// trailing slashes, and non-normalized configuration values. Anything that is
+// not an absolute drive path yields '' and never matches another path.
+function CanonicalizeDrivePath(Value: string): string;
+var
+  Text, Prefix, Segment: string;
+  Segments: TArrayOfString;
+  SegmentCount, Index, Start: Integer;
+begin
+  Result := '';
+  Text := Trim(ExpandConstant(Value));
+  StringChangeEx(Text, '/', '\', True);
+  if (Length(Text) < 3) or (Text[2] <> ':') or (Text[3] <> '\') then
+    Exit;
+
+  Prefix := Uppercase(Copy(Text, 1, 2));
+  Delete(Text, 1, 3);
+  SegmentCount := 0;
+  SetArrayLength(Segments, 0);
+  Start := 1;
+  for Index := 1 to Length(Text) + 1 do
+  begin
+    if (Index > Length(Text)) or (Text[Index] = '\') then
+    begin
+      Segment := Copy(Text, Start, Index - Start);
+      Start := Index + 1;
+      if Segment = '..' then
+      begin
+        // Clamp at the drive root, matching what Windows does for 'C:\..'.
+        if SegmentCount > 0 then
+        begin
+          SegmentCount := SegmentCount - 1;
+          SetArrayLength(Segments, SegmentCount);
+        end;
+      end
+      else if (Segment <> '') and (Segment <> '.') then
+      begin
+        SetArrayLength(Segments, SegmentCount + 1);
+        Segments[SegmentCount] := Segment;
+        SegmentCount := SegmentCount + 1;
+      end;
+    end;
+  end;
+
+  Result := Prefix;
+  for Index := 0 to SegmentCount - 1 do
+    Result := Result + '\' + Segments[Index];
+end;
+
+function CanonicalPathContains(ContainerPath: string; CandidatePath: string): Boolean;
+begin
+  Result := False;
+  if (ContainerPath = '') or (CandidatePath = '') then
+    Exit;
+
+  if CompareText(ContainerPath, CandidatePath) = 0 then
+  begin
+    Result := True;
+    Exit;
+  end;
+
+  if Length(CandidatePath) <= Length(ContainerPath) then
+    Exit;
+
+  if CompareText(Copy(CandidatePath, 1, Length(ContainerPath)), ContainerPath) <> 0 then
+    Exit;
+
+  Result := CandidatePath[Length(ContainerPath) + 1] = '\';
+end;
+
+function PathsOverlap(LeftPath: string; RightPath: string): Boolean;
+var
+  LeftCanonical: string;
+  RightCanonical: string;
+begin
+  LeftCanonical := CanonicalizeDrivePath(LeftPath);
+  RightCanonical := CanonicalizeDrivePath(RightPath);
+  Result :=
+    CanonicalPathContains(LeftCanonical, RightCanonical) or
+    CanonicalPathContains(RightCanonical, LeftCanonical);
+end;
+
 procedure RemoveDeskBoxDataDirectories;
 var
   AppDataPath: string;
   RecoveryPath: string;
   TemporaryPath: string;
+  ManagedStoragePath: string;
   FailedPaths: string;
 begin
   FailedPaths := '';
+  ManagedStoragePath := GetManagedStorageRootPath;
   TemporaryPath := ExpandConstant(DeskBoxTemporaryRootPath);
   if not DeleteExpectedDirectory(
       TemporaryPath,
@@ -812,12 +897,19 @@ begin
   begin
     AppDataPath := ExpandConstant(DeskBoxAppDataRootPath);
     RecoveryPath := ExpandConstant(DeskBoxRecoveryRootPath);
-    if not DeleteExpectedDirectory(
+    // The managed storage root is user content and may be configured inside
+    // either purge target. Deleting its parent would take the user's files
+    // with the application data, so those roots are kept as a whole instead.
+    if PathsOverlap(AppDataPath, ManagedStoragePath) then
+      Log('DeskBox uninstall kept the application data root because it overlaps the managed storage root: ' + AppDataPath)
+    else if not DeleteExpectedDirectory(
         AppDataPath,
         ExpandConstant(DeskBoxAppDataRootPath),
         'DeskBox') then
       AppendFailedCleanupPath(FailedPaths, AppDataPath);
-    if not DeleteExpectedDirectory(
+    if PathsOverlap(RecoveryPath, ManagedStoragePath) then
+      Log('DeskBox uninstall kept the recovery root because it overlaps the managed storage root: ' + RecoveryPath)
+    else if not DeleteExpectedDirectory(
         RecoveryPath,
         ExpandConstant(DeskBoxRecoveryRootPath),
         'DeskBox-Recovery') then
