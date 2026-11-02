@@ -876,18 +876,54 @@ begin
     CanonicalPathContains(RightCanonical, LeftCanonical);
 end;
 
+// Reports whether the managed storage root is known well enough to compare
+// against the purge targets. A missing or unreadable settings file leaves the
+// real root unknown, and a configured value that does not reduce to an
+// absolute drive path cannot be matched by the containment checks either;
+// both cases must fail closed so no user content is deleted.
+function TryGetManagedStorageRootPath(var ManagedStoragePath: string): Boolean;
+var
+  SettingsPath: string;
+  Json: AnsiString;
+begin
+  Result := False;
+  ManagedStoragePath := '';
+
+  SettingsPath := ExpandConstant(DeskBoxDataSettingsPath);
+  if not FileExists(SettingsPath) then
+    Exit;
+
+  if not LoadStringFromFile(SettingsPath, Json) then
+    Exit;
+
+  ManagedStoragePath := GetManagedStorageRootPath;
+  if CanonicalizeDrivePath(ManagedStoragePath) = '' then
+  begin
+    ManagedStoragePath := '';
+    Exit;
+  end;
+
+  Result := True;
+end;
+
 procedure RemoveDeskBoxDataDirectories;
 var
   AppDataPath: string;
   RecoveryPath: string;
   TemporaryPath: string;
   ManagedStoragePath: string;
+  ManagedStorageRootKnown: Boolean;
   FailedPaths: string;
 begin
   FailedPaths := '';
-  ManagedStoragePath := GetManagedStorageRootPath;
+  ManagedStorageRootKnown := TryGetManagedStorageRootPath(ManagedStoragePath);
+
   TemporaryPath := ExpandConstant(DeskBoxTemporaryRootPath);
-  if not DeleteExpectedDirectory(
+  if not ManagedStorageRootKnown then
+    Log('DeskBox uninstall kept the temporary root because the managed storage root could not be determined: ' + TemporaryPath)
+  else if PathsOverlap(TemporaryPath, ManagedStoragePath) then
+    Log('DeskBox uninstall kept the temporary root because it overlaps the managed storage root: ' + TemporaryPath)
+  else if not DeleteExpectedDirectory(
       TemporaryPath,
       ExpandConstant(DeskBoxTemporaryRootPath),
       'DeskBox') then
@@ -898,24 +934,41 @@ begin
     AppDataPath := ExpandConstant(DeskBoxAppDataRootPath);
     RecoveryPath := ExpandConstant(DeskBoxRecoveryRootPath);
     // The managed storage root is user content and may be configured inside
-    // either purge target. Deleting its parent would take the user's files
-    // with the application data, so those roots are kept as a whole instead.
-    if PathsOverlap(AppDataPath, ManagedStoragePath) then
-      Log('DeskBox uninstall kept the application data root because it overlaps the managed storage root: ' + AppDataPath)
-    else if not DeleteExpectedDirectory(
-        AppDataPath,
-        ExpandConstant(DeskBoxAppDataRootPath),
-        'DeskBox') then
-      AppendFailedCleanupPath(FailedPaths, AppDataPath);
-    if PathsOverlap(RecoveryPath, ManagedStoragePath) then
-      Log('DeskBox uninstall kept the recovery root because it overlaps the managed storage root: ' + RecoveryPath)
-    else if not DeleteExpectedDirectory(
-        RecoveryPath,
-        ExpandConstant(DeskBoxRecoveryRootPath),
-        'DeskBox-Recovery') then
-      AppendFailedCleanupPath(FailedPaths, RecoveryPath);
+    // any purge target. Deleting its parent would take the user's files with
+    // the application data, so those roots are kept as a whole instead. When
+    // the root cannot be determined at all, every purge target is kept.
+    if not ManagedStorageRootKnown then
+    begin
+      Log('DeskBox uninstall kept the application data root because the managed storage root could not be determined: ' + AppDataPath)
+      Log('DeskBox uninstall kept the recovery root because the managed storage root could not be determined: ' + RecoveryPath);
+    end
+    else
+    begin
+      if PathsOverlap(AppDataPath, ManagedStoragePath) then
+        Log('DeskBox uninstall kept the application data root because it overlaps the managed storage root: ' + AppDataPath)
+      else if not DeleteExpectedDirectory(
+          AppDataPath,
+          ExpandConstant(DeskBoxAppDataRootPath),
+          'DeskBox') then
+        AppendFailedCleanupPath(FailedPaths, AppDataPath);
+      if PathsOverlap(RecoveryPath, ManagedStoragePath) then
+        Log('DeskBox uninstall kept the recovery root because it overlaps the managed storage root: ' + RecoveryPath)
+      else if not DeleteExpectedDirectory(
+          RecoveryPath,
+          ExpandConstant(DeskBoxRecoveryRootPath),
+          'DeskBox-Recovery') then
+        AppendFailedCleanupPath(FailedPaths, RecoveryPath);
+    end;
 
-  end;
+    // Report the actual end state instead of assuming every purge target was
+    // removed; an overlap or a failed deletion keeps the directory.
+    if DirExists(AppDataPath) or DirExists(RecoveryPath) then
+      Log('DeskBox uninstall kept at least one local app data or recovery directory; see the entries above.')
+    else
+      Log('DeskBox uninstall removed local app data and recovery snapshots.');
+  end
+  else
+    Log('DeskBox uninstall kept local app data and recovery snapshots.');
 
   if RegKeyExists(HKEY_CURRENT_USER, DeskBoxProductRegistryKey) and
      not RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, DeskBoxProductRegistryKey) then
@@ -1057,10 +1110,6 @@ begin
       RemoveAppCompatFlag;
       RemoveNotificationRegistration;
       RemoveDeskBoxDataDirectories;
-      if PurgeDeskBoxAppData then
-        Log('DeskBox uninstall removed local app data and recovery snapshots.')
-      else
-        Log('DeskBox uninstall kept local app data and recovery snapshots.');
     end;
   end;
 end;
