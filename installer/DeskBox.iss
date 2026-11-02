@@ -252,11 +252,14 @@ Type: files; Name: "{autostartup}\{#MyAppName}.lnk"
 #if DeskBoxBundledRuntime
 Source: "..\scripts\cleanup-deskbox-install.ps1"; Flags: dontcopy
 Source: "DeskBox.LegacyBundledRuntimeFiles.txt"; Flags: dontcopy
-Source: "{#MyAppReleaseDir}\DeskBox.InstallManifest.txt"; DestDir: "{tmp}"; DestName: "DeskBox.InstallManifest.current.txt"; Flags: ignoreversion deleteafterinstall
+; CleanupDeskBoxInstall runs from CurStepChanged(ssInstall), before any payload
+; file is written, so the new manifest it compares against must already be
+; available as a temporary file instead of waiting for the install pass.
+Source: "{#MyAppReleaseDir}\DeskBox.InstallManifest.txt"; Flags: dontcopy
 Source: "{#MyAppReleaseDir}\*"; DestDir: "{app}"; Excludes: "DeskBox.Updater.*,deskbox_native.dll,deskbox_native.pdb,DeskBox.InstallManifest.txt"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#MyAppReleaseDir}\deskbox_native.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#MyAppReleaseDir}\DeskBox.Updater.*"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#MyAppReleaseDir}\DeskBox.InstallManifest.txt"; DestDir: "{app}"; Flags: ignoreversion; BeforeInstall: CleanupDeskBoxInstall
+Source: "{#MyAppReleaseDir}\DeskBox.InstallManifest.txt"; DestDir: "{app}"; Flags: ignoreversion
 #else
 Source: "{#MyAppReleaseDir}\*"; DestDir: "{app}"; Excludes: "DeskBox.Updater.*,deskbox_native.dll,deskbox_native.pdb"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#MyAppReleaseDir}\deskbox_native.dll"; DestDir: "{app}"; Flags: ignoreversion
@@ -302,6 +305,15 @@ end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
+#if DeskBoxBundledRuntime
+  // Stale install files must be gone before Setup writes the first new payload
+  // file. A [Files] BeforeInstall event runs only after the entries above it
+  // are already on disk, so aborting there left a half-updated install; this
+  // step aborts on the intact old install instead.
+  if CurStep = ssInstall then
+    CleanupDeskBoxInstall;
+#endif
+
   // Install language is a per-user preference. Never write it while running in
   // administrative install mode because HKCU may belong to an elevation
   // account rather than the person who launched Setup.

@@ -76,12 +76,16 @@ begin
     Exit;
   end;
 
+  // Called from CurStepChanged(ssInstall), so the new manifest is extracted
+  // here instead of arriving with the install pass: the stale-file comparison
+  // must complete before Setup writes any new payload file.
   ExtractTemporaryFile('cleanup-deskbox-install.ps1');
   ExtractTemporaryFile('DeskBox.LegacyBundledRuntimeFiles.txt');
+  ExtractTemporaryFile('DeskBox.InstallManifest.txt');
 
   PowerShellPath := ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe');
   CleanupScriptPath := ExpandConstant('{tmp}\cleanup-deskbox-install.ps1');
-  CurrentManifestPath := ExpandConstant('{tmp}\DeskBox.InstallManifest.current.txt');
+  CurrentManifestPath := ExpandConstant('{tmp}\DeskBox.InstallManifest.txt');
   LegacyManifestPath := ExpandConstant('{tmp}\DeskBox.LegacyBundledRuntimeFiles.txt');
   PreviousManifestPath := AddBackslash(WizardDirValue) + 'DeskBox.InstallManifest.txt';
 
