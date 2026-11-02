@@ -199,7 +199,6 @@ public sealed class InstallerUninstallContractTests
             Assert.Contains("#define MyAppPackageSuffix \"\"", content, StringComparison.Ordinal);
             Assert.Contains("{#MyAppPackageSuffix}", content, StringComparison.Ordinal);
             Assert.Contains("DeskBox.InstallManifest.txt", content, StringComparison.Ordinal);
-            Assert.Contains("BeforeInstall: CleanupDeskBoxInstall", content, StringComparison.Ordinal);
             Assert.Contains(
                 $"OutputBaseFilename={{#MyAppOutputBaseName}}_{{#MyAppVersion}}_{(script.EndsWith("arm64.iss", StringComparison.Ordinal) ? "arm64" : "x64")}",
                 content,
@@ -229,6 +228,58 @@ public sealed class InstallerUninstallContractTests
             Assert.Contains("#if DeskBoxBundledRuntime", content, StringComparison.Ordinal);
             Assert.Contains("external runtime dependency setup skipped", content, StringComparison.Ordinal);
         }
+    }
+
+    [Theory]
+    [InlineData("installer/DeskBox.iss")]
+    [InlineData("installer/DeskBox.arm64.iss")]
+    public void DirectInstaller_RunsUpgradeCleanupBeforePayloadWrite(string scriptPath)
+    {
+        string installer = ReadRepositoryFile(scriptPath);
+        string migration = ReadRepositoryFile("installer/DeskBox.Migration.iss");
+
+        // Stage judgement instead of source order: [Files] declarations lexically
+        // precede [Code], and Inno runs every [Files] entry of the install pass after
+        // ssInstall. Only the setup step owning the call proves the timing, so a
+        // renamed helper cannot turn a BeforeInstall-based regression green.
+        Assert.DoesNotContain(
+            "BeforeInstall",
+            StripScriptComments(installer),
+            StringComparison.Ordinal);
+
+        string stepBody = ExtractProcedureBody(installer, "procedure CurStepChanged(CurStep: TSetupStep);");
+        int ssInstallIndex = stepBody.IndexOf("CurStep = ssInstall", StringComparison.Ordinal);
+        int cleanupIndex = stepBody.IndexOf("CleanupDeskBoxInstall;", StringComparison.Ordinal);
+        int ssPostInstallIndex = stepBody.IndexOf("CurStep = ssPostInstall", StringComparison.Ordinal);
+        Assert.True(
+            ssInstallIndex >= 0 &&
+            cleanupIndex > ssInstallIndex &&
+            (ssPostInstallIndex < 0 || cleanupIndex < ssPostInstallIndex),
+            $"{scriptPath} must run CleanupDeskBoxInstall from the ssInstall branch of CurStepChanged, before any post-install step.");
+
+        string[] manifestEntries = ExtractFilesSectionEntries(installer)
+            .Where(entry => entry.Contains("DeskBox.InstallManifest.txt", StringComparison.Ordinal))
+            .ToArray();
+        Assert.True(
+            manifestEntries.Any(entry =>
+                entry.Contains("Flags: dontcopy", StringComparison.Ordinal) &&
+                !entry.Contains("DestDir:", StringComparison.Ordinal)),
+            $"{scriptPath} must stage the new install manifest with dontcopy so the ssInstall cleanup can extract it as a temporary file.");
+        Assert.True(
+            manifestEntries.Any(entry =>
+                entry.Contains("DestDir: \"{app}\"", StringComparison.Ordinal)),
+            $"{scriptPath} must still ship the install manifest to the application directory as payload.");
+
+        string cleanupBody = ExtractProcedureBody(migration, "procedure CleanupDeskBoxInstall;");
+        int extractIndex = cleanupBody.IndexOf(
+            "ExtractTemporaryFile('DeskBox.InstallManifest.txt');",
+            StringComparison.Ordinal);
+        int previousManifestIndex = cleanupBody.IndexOf(
+            "PreviousManifestPath := AddBackslash(WizardDirValue)",
+            StringComparison.Ordinal);
+        Assert.True(
+            extractIndex >= 0 && previousManifestIndex > extractIndex,
+            "CleanupDeskBoxInstall must extract the new manifest before it compares against the previous install manifest.");
     }
 
     [Fact]
@@ -512,6 +563,45 @@ public sealed class InstallerUninstallContractTests
         }
 
         return count;
+    }
+
+    private static string StripScriptComments(string text)
+    {
+        return string.Join(
+            Environment.NewLine,
+            text.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
+                .Where(line =>
+                {
+                    string trimmed = line.TrimStart();
+                    return !trimmed.StartsWith(';') && !trimmed.StartsWith("//", StringComparison.Ordinal);
+                }));
+    }
+
+    private static string ExtractProcedureBody(string text, string signature)
+    {
+        int start = text.IndexOf(signature, StringComparison.Ordinal);
+        Assert.True(start >= 0, $"Procedure '{signature}' was not found.");
+        int end = text.IndexOf("\nend;", start, StringComparison.Ordinal);
+        Assert.True(end > start, $"Procedure '{signature}' has no terminating 'end;'.");
+        return text[start..end];
+    }
+
+    private static string[] ExtractFilesSectionEntries(string text)
+    {
+        int start = text.IndexOf("\n[Files]", StringComparison.Ordinal);
+        Assert.True(start >= 0, "The [Files] section was not found.");
+        int bodyStart = text.IndexOf('\n', start + 1);
+        int end = text.IndexOf("\n[", bodyStart, StringComparison.Ordinal);
+        if (end < 0)
+        {
+            end = text.Length;
+        }
+
+        return text[bodyStart..end]
+            .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
+            .Select(line => line.Trim())
+            .Where(line => line.StartsWith("Source:", StringComparison.Ordinal))
+            .ToArray();
     }
 
     private static string FindRepositoryRoot()
