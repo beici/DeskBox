@@ -109,3 +109,6 @@ store-listing/
 
 # Agent scratch workspace (review/fix iteration artifacts)
 .scratch/
+
+# Local cyclic audit artifacts (may contain vulnerability details; never commit/push)
+docs/audit*/
