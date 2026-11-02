@@ -102,6 +102,39 @@ function Resolve-InstallEntryPath {
     }
 }
 
+function Get-FileRemovalBlocker {
+    param([Parameter(Mandatory)][string]$Path)
+
+    # Deleting a file needs a free handle and write access. Opening it
+    # exclusively without modifying it probes both; a read-only attribute is
+    # not a blocker because Remove-Item -Force clears it, so that case only
+    # probes for open handles.
+    try {
+        $attributes = [System.IO.File]::GetAttributes($Path)
+        $access = if (($attributes -band [System.IO.FileAttributes]::ReadOnly) -ne 0) {
+            [System.IO.FileAccess]::Read
+        }
+        else {
+            [System.IO.FileAccess]::ReadWrite
+        }
+
+        $stream = [System.IO.File]::Open(
+            $Path,
+            [System.IO.FileMode]::Open,
+            $access,
+            [System.IO.FileShare]::None)
+        try {
+            return $null
+        }
+        finally {
+            $stream.Dispose()
+        }
+    }
+    catch {
+        return $_.Exception.Message
+    }
+}
+
 function Remove-StaleInstallEntries {
     param(
         [Parameter(Mandatory)][string]$Root,
@@ -109,7 +142,9 @@ function Remove-StaleInstallEntries {
         [Parameter(Mandatory)][System.Collections.Generic.HashSet[string]]$CurrentEntries
     )
 
-    $failures = [System.Collections.Generic.List[string]]::new()
+    # Resolve every candidate exactly once so the pre-check and the deletion
+    # below operate on the same relative/full path pairs.
+    $targets = [System.Collections.Generic.List[object]]::new()
     foreach ($candidate in $Candidates) {
         $resolved = Resolve-InstallEntryPath -Root $Root -RelativePath $candidate
         if ($null -eq $resolved) {
@@ -125,12 +160,34 @@ function Remove-StaleInstallEntries {
             continue
         }
 
+        $targets.Add($resolved)
+    }
+
+    # Pre-check every target before removing anything: when one file is locked
+    # or not writable, abort with the old installation intact instead of
+    # leaving it half-deleted while the new payload has not been written yet.
+    $blocked = [System.Collections.Generic.List[string]]::new()
+    foreach ($target in $targets) {
+        $blocker = Get-FileRemovalBlocker -Path $target.FullPath
+        if (-not [string]::IsNullOrEmpty($blocker)) {
+            $blocked.Add("$($target.RelativePath): $blocker")
+        }
+    }
+
+    if ($blocked.Count -gt 0) {
+        throw "DeskBox install cleanup pre-check could not verify $($blocked.Count) stale file(s) for removal; nothing was deleted and the existing installation is unchanged: $($blocked -join '; ')"
+    }
+
+    # The pre-check cannot cover races, so a deletion that fails here is still
+    # recorded and still aborts the installation.
+    $failures = [System.Collections.Generic.List[string]]::new()
+    foreach ($target in $targets) {
         try {
-            Remove-Item -LiteralPath $resolved.FullPath -Force -ErrorAction Stop
-            Write-Output "Removed stale DeskBox install file: $($resolved.RelativePath)"
+            Remove-Item -LiteralPath $target.FullPath -Force -ErrorAction Stop
+            Write-Output "Removed stale DeskBox install file: $($target.RelativePath)"
         }
         catch {
-            $failures.Add("$($resolved.RelativePath): $($_.Exception.Message)")
+            $failures.Add("$($target.RelativePath): $($_.Exception.Message)")
         }
     }
 
