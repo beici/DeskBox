@@ -6,6 +6,7 @@
 
 use std::mem::size_of;
 
+mod com_scaffold;
 mod explorer_shell_launch;
 mod music_volume;
 mod quick_access;

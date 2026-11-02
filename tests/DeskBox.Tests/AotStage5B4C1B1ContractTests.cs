@@ -105,10 +105,20 @@ public sealed class AotStage5B4C1B1ContractTests
         Assert.Contains("const RECYCLE_BIN_CSIDL: i32 = 10", rust, StringComparison.Ordinal);
         Assert.Contains("System.Recycle.DeletedFrom", rust, StringComparison.Ordinal);
         Assert.Contains("item.Name()", rust, StringComparison.Ordinal);
-        Assert.Contains("GetFullPathNameW", rust, StringComparison.Ordinal);
+        // R1-054: path normalization moved into com_scaffold; the module keeps
+        // calling it, so pin the call site here and the implementation there.
+        Assert.Contains("normalize_full_path", rust, StringComparison.Ordinal);
+        Assert.Contains(
+            "GetFullPathNameW",
+            ReadRepositoryFile("native/deskbox-native/src/com_scaffold.rs"),
+            StringComparison.Ordinal);
         Assert.Contains("CompareStringOrdinal", rust, StringComparison.Ordinal);
         Assert.Contains("let mut restore_item: Option<FolderItem> = None", rust, StringComparison.Ordinal);
         Assert.Contains("if result.matched_count != 1", rust, StringComparison.Ordinal);
+        // ABI contract §2: an item whose identity cannot be fully read must fail
+        // the whole operation; skipping it would degrade the gate into a
+        // zero-match or single-match result.
+        Assert.DoesNotContain("Err(_) => continue", rust, StringComparison.Ordinal);
         Assert.Contains("const RESTORE_VERB: &str = \"undelete\"", rust, StringComparison.Ordinal);
         Assert.True(
             rust.IndexOf("result.enumerate_hresult = DESKBOX_NATIVE_S_OK", StringComparison.Ordinal) <
