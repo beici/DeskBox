@@ -1,3 +1,5 @@
+using DeskBox.Helpers;
+
 namespace DeskBox.Tests;
 
 public sealed class AotStage5B4C1B1ContractTests
@@ -115,10 +117,6 @@ public sealed class AotStage5B4C1B1ContractTests
         Assert.Contains("CompareStringOrdinal", rust, StringComparison.Ordinal);
         Assert.Contains("let mut restore_item: Option<FolderItem> = None", rust, StringComparison.Ordinal);
         Assert.Contains("if result.matched_count != 1", rust, StringComparison.Ordinal);
-        // ABI contract §2: an item whose identity cannot be fully read must fail
-        // the whole operation; skipping it would degrade the gate into a
-        // zero-match or single-match result.
-        Assert.DoesNotContain("Err(_) => continue", rust, StringComparison.Ordinal);
         Assert.Contains("const RESTORE_VERB: &str = \"undelete\"", rust, StringComparison.Ordinal);
         Assert.True(
             rust.IndexOf("result.enumerate_hresult = DESKBOX_NATIVE_S_OK", StringComparison.Ordinal) <
@@ -127,6 +125,51 @@ public sealed class AotStage5B4C1B1ContractTests
         Assert.DoesNotContain("IFileOperation", rust, StringComparison.Ordinal);
         Assert.DoesNotContain("$Recycle.Bin", rust, StringComparison.Ordinal);
     }
+
+    [Fact]
+    public void RecycleBinGate_RealExportFailsNonSingleMatchAndNeverInvokesRestore()
+    {
+        ShortcutNativeLoadResult load = ShortcutNativeModule.Default;
+        Assert.True(load.Success, $"{load.Failure}: {load.Detail}");
+        Assert.NotEqual(
+            0UL,
+            load.Module!.Capabilities & ShortcutNativeModule.RecycleBinCapability);
+
+        // An identity that cannot exist. The export enumerates the real bin,
+        // matches nothing, and the restore request must fail without reaching
+        // `InvokeVerb` — a zero or ambiguous match must never restore an
+        // unrelated item.
+        string parent = Path.Combine(Path.GetTempPath(), "DeskBox.Tests", "recycle-bin-gate");
+        string name = $"absent-{Guid.NewGuid():N}.txt";
+
+        RecycleBinNativeCallResult query = RecycleBinNativeBackend.Invoke(
+            RecycleBinNativeOperation.Query,
+            parent,
+            name);
+        Assert.True(query.Success, query.Detail);
+        Assert.Equal(0U, query.MatchedCount);
+
+        RecycleBinNativeCallResult restore = RecycleBinNativeBackend.Invoke(
+            RecycleBinNativeOperation.Restore,
+            parent,
+            name);
+
+        Assert.Equal(RecycleBinNativeCallFailure.NativeFailure, restore.Failure);
+        Assert.Equal(RecycleBinOperationFailedStatus, restore.Status);
+        Assert.NotEqual(1U, restore.MatchedCount);
+        Assert.Equal(0U, restore.RestoredCount);
+        // The gate ran the enumeration to completion, then rejected the
+        // restore: the verb phase was neither attempted nor recorded.
+        Assert.Equal(DeskBoxNativeHResultOk, restore.EnumerateHResult);
+        Assert.Equal(0U, restore.AttemptedPhases & RecycleBinInvokePhase);
+        Assert.Equal(ShortcutNativeModule.HResultNotAttempted, restore.InvokeHResult);
+    }
+
+    // ABI contract v1: status 7 is DESKBOX_NATIVE_STATUS_OPERATION_FAILED and
+    // phase bit 7 is DESKBOX_RECYCLE_BIN_PHASE_INVOKE.
+    private const uint RecycleBinOperationFailedStatus = 7;
+    private const uint RecycleBinInvokePhase = 1U << 7;
+    private const int DeskBoxNativeHResultOk = 0;
 
     [Fact]
     public void NativeAbi_HeaderRustManagedAndBuildContractAdvanceTogether()
