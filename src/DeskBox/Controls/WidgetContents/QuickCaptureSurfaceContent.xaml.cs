@@ -1542,17 +1542,28 @@ public sealed partial class QuickCaptureSurfaceContent :
         _pendingDetailAttachments.Count > 0;
 
     /// <summary>
-    /// Resolves the detail subject by id, falling back to the cached item view
-    /// model. The visible <see cref="QuickCaptureWidgetViewModel.Items"/>
-    /// collection is filtered by the active view and search text, so a save that
-    /// changes the item's filter match would otherwise clear the subject and
-    /// re-arm the auto-save forever. Returns null when the item no longer exists,
-    /// which lets the editor collapse instead of writing to a deleted row.
+    /// Resolves the detail subject by identity from the view model cache,
+    /// never from the visible (view/search filtered)
+    /// <see cref="QuickCaptureWidgetViewModel.Items"/> collection. A filtered
+    /// row must keep its detail subject, otherwise the editor clears its
+    /// subject and re-arms the auto-save forever. When the cache misses,
+    /// refreshes from the service and retries by id; null means the row no
+    /// longer exists, which lets the editor collapse instead of writing to a
+    /// deleted row.
     /// </summary>
-    private QuickCaptureItemViewModel? ResolveDetailItem(string id)
+    private async Task<QuickCaptureItemViewModel?> ResolveDetailItemAsync(string id)
     {
-        return ViewModel.Items.FirstOrDefault(entry => entry.Id == id)
-            ?? ViewModel.FindItemViewModelById(id);
+        QuickCaptureItemViewModel? resolved = ViewModel.FindItemViewModelById(id);
+        if (resolved is not null)
+        {
+            return resolved;
+        }
+
+        // Explicit cold-cache fallback: re-project from the service, then
+        // retry the identity lookup. Scanning the visible list is not an
+        // acceptable fallback because filtering hides exactly these rows.
+        await ViewModel.RefreshItemsAsync();
+        return ViewModel.FindItemViewModelById(id);
     }
 
     private void RenewPendingDetailCreationIntent()
@@ -1701,7 +1712,7 @@ public sealed partial class QuickCaptureSurfaceContent :
             if (created is not null)
             {
                 await ViewModel.RefreshItemsAsync();
-                _detailItem = ResolveDetailItem(created.Id);
+                _detailItem = await ResolveDetailItemAsync(created.Id);
                 _isCreatingDetail = false;
                 _pendingDetailAttachments.Clear();
                 RenewPendingDetailCreationIntent();
@@ -1756,7 +1767,7 @@ public sealed partial class QuickCaptureSurfaceContent :
 
             ReportBodyTruncation(updateResult);
             await ViewModel.RefreshItemsAsync();
-            _detailItem = ResolveDetailItem(item.Id);
+            _detailItem = await ResolveDetailItemAsync(item.Id);
         }
 
         _detailSavedRevision = Math.Max(_detailSavedRevision, revisionAtStart);
@@ -1843,7 +1854,7 @@ public sealed partial class QuickCaptureSurfaceContent :
             }
 
             await ViewModel.RefreshItemsAsync();
-            QuickCaptureItemViewModel? refreshed = ResolveDetailItem(item.Id);
+            QuickCaptureItemViewModel? refreshed = await ResolveDetailItemAsync(item.Id);
             if (refreshed is not null)
             {
                 _detailItem = refreshed;
