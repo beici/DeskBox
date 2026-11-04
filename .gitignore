@@ -112,3 +112,4 @@ store-listing/
 
 # Local cyclic audit artifacts (may contain vulnerability details; never commit/push)
 docs/audit*/
+doc/audit*/
