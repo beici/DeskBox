@@ -867,7 +867,7 @@ settings.FocusClickedWidgetOnRaise = false;
                 // Run schema migrations if the loaded version is older than current.
                 // Copy-on-write: the pipeline returns the migrated graph (or the
                 // input untouched on failure) and this service swaps the reference.
-                var migrationPipeline = new SettingsMigrationPipeline();
+                var migrationPipeline = new SettingsMigrationPipeline(DataDirectory);
                 (_settings, bool migrationsApplied) = migrationPipeline.RunMigrationsOnCopy(_settings);
                 changed |= migrationsApplied;
 
