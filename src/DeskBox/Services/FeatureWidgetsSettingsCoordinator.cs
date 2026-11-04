@@ -34,7 +34,7 @@ public sealed class FeatureWidgetsSettingsCoordinator : IFeatureWidgetsSettings
         // Fork: the music widget reads its presentation options from the
         // per-kind MusicSettingsStore, which is authoritative, while the
         // AppSettings.Music fields are only a debounced mirror. Mirroring the
-        // two options the music page owns keeps the store from going stale
+        // presentation options keeps the store from going stale
         // (the split-brain the store was introduced to remove). The store is
         // rooted at the service's data directory so a test-supplied temporary
         // root never touches the real user profile.
@@ -87,12 +87,14 @@ public sealed class FeatureWidgetsSettingsCoordinator : IFeatureWidgetsSettings
         ThrowIfStopped();
         string normalized = SettingsService.NormalizeMusicDisplayMode(mode);
         MusicSettingsSlice music = _settings.Settings.Music;
-        if (string.Equals(music.MusicDisplayMode, normalized, StringComparison.Ordinal))
+        if (string.Equals(music.MusicDisplayMode, normalized, StringComparison.Ordinal) &&
+            string.Equals(_musicSettingsStore.Load().DisplayMode, normalized, StringComparison.Ordinal))
         {
             return false;
         }
 
         music.MusicDisplayMode = normalized;
+        _musicSettingsStore.Update(store => store.DisplayMode = normalized);
         _settings.SaveDebounced();
         return true;
     }
@@ -101,7 +103,8 @@ public sealed class FeatureWidgetsSettingsCoordinator : IFeatureWidgetsSettings
     {
         ThrowIfStopped();
         MusicSettingsSlice music = _settings.Settings.Music;
-        if (music.MusicUseArtworkBackdrop == value)
+        if (music.MusicUseArtworkBackdrop == value &&
+            _musicSettingsStore.Load().UseArtworkBackdrop == value)
         {
             return false;
         }
@@ -116,7 +119,8 @@ public sealed class FeatureWidgetsSettingsCoordinator : IFeatureWidgetsSettings
     {
         ThrowIfStopped();
         MusicSettingsSlice music = _settings.Settings.Music;
-        if (music.MusicEnableCoverHoverMotion == value)
+        if (music.MusicEnableCoverHoverMotion == value &&
+            _musicSettingsStore.Load().EnableCoverHoverMotion == value)
         {
             return false;
         }
@@ -145,6 +149,7 @@ public sealed class FeatureWidgetsSettingsCoordinator : IFeatureWidgetsSettings
     {
         ThrowIfStopped();
         MusicSettingsSlice music = _settings.Settings.Music;
+        MusicWidgetSettings storedMusic = _musicSettingsStore.Load();
         bool changed =
             music.MusicUseArtworkBackdrop != true ||
             music.MusicEnableCoverHoverMotion != true ||
@@ -152,11 +157,23 @@ public sealed class FeatureWidgetsSettingsCoordinator : IFeatureWidgetsSettings
             !string.Equals(
                 music.MusicDisplayMode,
                 SettingsService.MusicDisplayModeAuto,
+                StringComparison.Ordinal) ||
+            !storedMusic.UseArtworkBackdrop ||
+            !storedMusic.EnableCoverHoverMotion ||
+            !string.Equals(
+                storedMusic.DisplayMode,
+                SettingsService.MusicDisplayModeAuto,
                 StringComparison.Ordinal);
         music.MusicUseArtworkBackdrop = true;
         music.MusicEnableCoverHoverMotion = true;
         music.MusicHideTimelineWhenUnavailable = true;
         music.MusicDisplayMode = SettingsService.MusicDisplayModeAuto;
+        _musicSettingsStore.Update(store =>
+        {
+            store.UseArtworkBackdrop = true;
+            store.EnableCoverHoverMotion = true;
+            store.DisplayMode = SettingsService.MusicDisplayModeAuto;
+        });
         if (scheduleSave && changed)
         {
             _settings.SaveDebounced();

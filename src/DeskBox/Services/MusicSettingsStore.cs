@@ -36,15 +36,19 @@ internal sealed partial class MusicSettingsJsonContext : JsonSerializerContext
 /// </summary>
 public sealed class MusicSettingsStore
 {
-    private readonly object _lock = new();
-    private readonly string _storePath;
-    private MusicWidgetSettings? _cached;
+    private sealed class SharedState
+    {
+        internal readonly object SyncRoot = new();
+        internal MusicWidgetSettings? Cached;
+        internal Task WriteChain = Task.CompletedTask;
+    }
 
-    // Tail of the persistence chain. Reads and appends happen under _lock so
-    // concurrent Updates enqueue in cache-mutation order; the chain itself
-    // runs on pool threads and never faults (PersistAsync logs its own
-    // failures and the link re-observes its predecessor).
-    private Task _writeChain = Task.CompletedTask;
+    private static readonly object s_statesLock = new();
+    private static readonly Dictionary<string, WeakReference<SharedState>> s_states =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    private readonly SharedState _state;
+    private readonly string _storePath;
 
     public MusicSettingsStore()
         : this(Path.Combine(
@@ -55,8 +59,31 @@ public sealed class MusicSettingsStore
 
     internal MusicSettingsStore(string musicDataDirectory)
     {
-        Directory.CreateDirectory(musicDataDirectory);
-        _storePath = Path.Combine(musicDataDirectory, "settings.json");
+        _storePath = Path.GetFullPath(Path.Combine(musicDataDirectory, "settings.json"));
+        Directory.CreateDirectory(Path.GetDirectoryName(_storePath)!);
+        lock (s_statesLock)
+        {
+            // A store or pending write keeps its state alive. Retired profile
+            // and staging directories must not become process-lifetime caches.
+            foreach (var entry in s_states.ToArray())
+            {
+                if (!entry.Value.TryGetTarget(out _))
+                {
+                    s_states.Remove(entry.Key);
+                }
+            }
+
+            if (s_states.TryGetValue(_storePath, out var reference) &&
+                reference.TryGetTarget(out var state))
+            {
+                _state = state;
+            }
+            else
+            {
+                _state = new SharedState();
+                s_states[_storePath] = new WeakReference<SharedState>(_state);
+            }
+        }
     }
 
     internal string StorePath => _storePath;
@@ -69,10 +96,10 @@ public sealed class MusicSettingsStore
     /// </summary>
     public MusicWidgetSettings Load()
     {
-        lock (_lock)
+        lock (_state.SyncRoot)
         {
-            _cached ??= LoadFromDisk();
-            return Clone(_cached);
+            _state.Cached ??= LoadFromDisk();
+            return Clone(_state.Cached);
         }
     }
 
@@ -88,14 +115,14 @@ public sealed class MusicSettingsStore
     public void Update(Action<MusicWidgetSettings> update)
     {
         ArgumentNullException.ThrowIfNull(update);
-        lock (_lock)
+        lock (_state.SyncRoot)
         {
-            _cached ??= LoadFromDisk();
-            update(_cached);
-            MusicWidgetSettings snapshot = Clone(_cached);
+            _state.Cached ??= LoadFromDisk();
+            update(_state.Cached);
+            MusicWidgetSettings snapshot = Clone(_state.Cached);
 
-            Task predecessor = _writeChain;
-            _writeChain = Task.Run(async () =>
+            Task predecessor = _state.WriteChain;
+            _state.WriteChain = Task.Run(async () =>
             {
                 try
                 {
@@ -123,9 +150,9 @@ public sealed class MusicSettingsStore
     internal void WaitForPendingPersist()
     {
         Task chain;
-        lock (_lock)
+        lock (_state.SyncRoot)
         {
-            chain = _writeChain;
+            chain = _state.WriteChain;
         }
 
         chain.GetAwaiter().GetResult();
@@ -134,14 +161,33 @@ public sealed class MusicSettingsStore
     public async Task SaveAsync(MusicWidgetSettings settings)
     {
         ArgumentNullException.ThrowIfNull(settings);
-        MusicWidgetSettings snapshot;
-        lock (_lock)
+        Task link;
+        lock (_state.SyncRoot)
         {
-            _cached = Normalize(Clone(settings));
-            snapshot = Clone(_cached);
+            _state.Cached = Normalize(Clone(settings));
+            MusicWidgetSettings snapshot = Clone(_state.Cached);
+
+            // Routed through the write chain exactly like Update (FCFG-05):
+            // a direct PersistAsync here could interleave with a concurrent
+            // Update link and File.Replace an older snapshot over a newer
+            // one. Awaiting the link keeps SaveAsync's contract that the
+            // mutation is durable when it returns.
+            Task predecessor = _state.WriteChain;
+            _state.WriteChain = link = Task.Run(async () =>
+            {
+                try
+                {
+                    await predecessor;
+                    await PersistAsync(snapshot);
+                }
+                catch (Exception ex)
+                {
+                    App.Log($"[MusicSettingsStore] Persist chain failed: {ex.Message}");
+                }
+            });
         }
 
-        await PersistAsync(snapshot);
+        await link;
     }
 
     private async Task PersistAsync(MusicWidgetSettings snapshot)
