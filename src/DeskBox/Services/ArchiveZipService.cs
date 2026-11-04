@@ -302,6 +302,7 @@ public static class ArchiveZipService
         string entryPath = entry.FullName.Replace(
             '/',
             Path.DirectorySeparatorChar);
+        ValidateEntryPath(entryPath);
 
         string fullPath;
         try
@@ -340,5 +341,37 @@ public static class ArchiveZipService
         }
 
         entry.ExtractToFile(fullPath, overwrite: false);
+    }
+
+    private static void ValidateEntryPath(string entryPath)
+    {
+        char[] invalidCharacters = Path.GetInvalidFileNameChars();
+        foreach (string segment in entryPath.Split(
+                     Path.DirectorySeparatorChar,
+                     StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (segment == ".")
+            {
+                continue;
+            }
+
+            // Win32 interprets device stems even with an extension, and ADS
+            // or trailing dots/spaces do not identify ordinary distinct files.
+            string stem = segment.Split('.', 2)[0].TrimEnd(' ').ToUpperInvariant();
+            bool isDeviceName = stem is "CON" or "PRN" or "AUX" or "NUL" or
+                "CONIN$" or "CONOUT$" ||
+                (stem.Length == 4 &&
+                 (stem.StartsWith("COM", StringComparison.Ordinal) ||
+                  stem.StartsWith("LPT", StringComparison.Ordinal)) &&
+                 (stem[3] is >= '1' and <= '9' or '\u00b9' or '\u00b2' or '\u00b3'));
+            if (segment == ".." ||
+                segment.IndexOfAny(invalidCharacters) >= 0 ||
+                segment.EndsWith('.') || segment.EndsWith(' ') ||
+                isDeviceName)
+            {
+                throw new InvalidDataException(
+                    "The archive contains an unsafe Windows entry name.");
+            }
+        }
     }
 }
