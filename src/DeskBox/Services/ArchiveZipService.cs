@@ -92,6 +92,12 @@ public static class ArchiveZipService
                 stream,
                 ZipArchiveMode.Create,
                 leaveOpen: false);
+            // Mixed selections can include a file and one of its ancestors.
+            // Write each file once, excluding the output inside that ancestor.
+            var writtenFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                Path.GetFullPath(zipPath)
+            };
             foreach (string sourcePath in sourcePaths)
             {
                 string fullPath = Path.GetFullPath(sourcePath);
@@ -99,6 +105,11 @@ public static class ArchiveZipService
                     .Replace('\\', '/');
                 if (File.Exists(fullPath))
                 {
+                    if (!writtenFiles.Add(fullPath))
+                    {
+                        continue;
+                    }
+
                     archive.CreateEntryFromFile(
                         fullPath,
                         relativePath,
@@ -121,6 +132,11 @@ public static class ArchiveZipService
                                      "*",
                                      SearchOption.AllDirectories))
                     {
+                        if (!writtenFiles.Add(Path.GetFullPath(file)))
+                        {
+                            continue;
+                        }
+
                         string fileRelative =
                             Path.GetRelativePath(container, file)
                                 .Replace('\\', '/');

@@ -140,6 +140,22 @@ public sealed class ArchiveZipServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task Compress_OverlappingZipSelection_RoundTripsWithoutDuplicateOrTemporaryEntries()
+    {
+        string folder = Directory.CreateDirectory(Path.Combine(_root, "overlap")).FullName;
+        string file = Path.Combine(folder, "top.txt");
+        await File.WriteAllTextAsync(file, "payload");
+
+        string archivePath = await ArchiveZipService.CompressToZipAsync([file, folder]);
+        string destination = await ArchiveZipService.ExtractAllAsync(archivePath);
+
+        Assert.Equal("payload", await File.ReadAllTextAsync(Path.Combine(destination, "top.txt")));
+        using var archive = System.IO.Compression.ZipFile.OpenRead(archivePath);
+        Assert.Single(archive.Entries.Where(entry => entry.FullName == "top.txt"));
+        Assert.DoesNotContain(archive.Entries, entry => entry.FullName.Contains(".tmp-", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public async Task Extract_RejectsEntriesEscapingDestination()
     {
         string zipPath = Path.Combine(_root, "evil.zip");
