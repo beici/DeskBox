@@ -92,6 +92,41 @@ public sealed class ArchiveZipServiceTests : IDisposable
         Assert.EndsWith("dup (2).zip", zipPath, StringComparison.Ordinal);
     }
 
+    [Theory]
+    [InlineData(ArchiveCompressionFormat.Zip, false)]
+    [InlineData(ArchiveCompressionFormat.Zip, true)]
+    [InlineData(ArchiveCompressionFormat.Tar, false)]
+    [InlineData(ArchiveCompressionFormat.Tar, true)]
+    public async Task Compress_PreservesEmptyDirectories(ArchiveCompressionFormat format, bool nested)
+    {
+        string folder = Path.Combine(_root, "empty-tree");
+        string empty = nested ? Path.Combine(folder, "inner", "leaf") : folder;
+        Directory.CreateDirectory(empty);
+        if (nested)
+        {
+            await File.WriteAllTextAsync(Path.Combine(folder, "file.txt"), "payload");
+        }
+
+        string archive = await ArchiveZipService.CompressAsync([folder], format);
+        string destination;
+        if (format == ArchiveCompressionFormat.Zip)
+        {
+            destination = await ArchiveZipService.ExtractAllAsync(archive);
+        }
+        else
+        {
+            destination = Directory.CreateDirectory(Path.Combine(_root, "tar-out")).FullName;
+            System.Formats.Tar.TarFile.ExtractToDirectory(archive, destination, overwriteFiles: false);
+        }
+
+        Assert.True(Directory.Exists(Path.Combine(destination, Path.GetRelativePath(_root, empty))));
+        if (nested)
+        {
+            Assert.Equal("payload", await File.ReadAllTextAsync(
+                Path.Combine(destination, "empty-tree", "file.txt")));
+        }
+    }
+
     [Fact]
     public async Task Extract_NameCollision_GetsSuffixedFolder()
     {

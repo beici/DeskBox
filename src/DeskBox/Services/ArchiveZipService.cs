@@ -109,6 +109,12 @@ public static class ArchiveZipService
                     archive.CreateEntry(
                         relativePath + "/",
                         CompressionLevel.Optimal);
+                    foreach (string directory in Directory.EnumerateDirectories(
+                                 fullPath, "*", SearchOption.AllDirectories))
+                    {
+                        archive.CreateEntry(
+                            Path.GetRelativePath(container, directory).Replace('\\', '/') + "/");
+                    }
                     foreach (string file in Directory
                                  .EnumerateFiles(
                                      fullPath,
@@ -138,6 +144,22 @@ public static class ArchiveZipService
             FileAccess.Write,
             FileShare.None);
         using var writer = new System.Formats.Tar.TarWriter(stream);
+        foreach (string sourcePath in sourcePaths)
+        {
+            string fullPath = Path.GetFullPath(sourcePath);
+            if (!Directory.Exists(fullPath))
+            {
+                continue;
+            }
+
+            writer.WriteEntry(fullPath, Path.GetRelativePath(container, fullPath).Replace('\\', '/'));
+            foreach (string directory in Directory.EnumerateDirectories(
+                         fullPath, "*", SearchOption.AllDirectories))
+            {
+                writer.WriteEntry(directory, Path.GetRelativePath(container, directory).Replace('\\', '/'));
+            }
+        }
+
         foreach (string file in EnumerateFiles(sourcePaths, tarPath))
         {
             string relativePath = Path.GetRelativePath(container, file)
