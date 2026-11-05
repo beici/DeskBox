@@ -46,17 +46,16 @@ public sealed class ScreenshotSettingsStore
             | HotkeyModifierKeys.Shift
             | HotkeyModifierKeys.Windows);
 
-    private readonly object _lock = new();
     private readonly string _storePath;
     private ScreenshotSettings? _cached;
     private int _cachedVersion = -1;
 
-    // Tail of the persistence chain; see the class doc for why it is static.
-    // Reads and appends happen under s_chainLock (nested inside _lock, see
-    // Update). The chain runs on pool threads and never faults — PersistAsync
-    // logs its own failures and every link re-observes its predecessor.
+    // Cache mutations and queue publication share one lock. A pending snapshot
+    // is authoritative for every instance of its path until its write finishes.
     private static readonly object s_chainLock = new();
     private static Task s_writeChain = Task.CompletedTask;
+    private static readonly Dictionary<string, ScreenshotSettings> s_pendingSnapshots =
+        new(StringComparer.OrdinalIgnoreCase);
 
     // Bumped by every committed mutation in ANY store instance; an instance
     // whose cached snapshot predates the current version reloads from disk.
@@ -77,14 +76,14 @@ public sealed class ScreenshotSettingsStore
     internal ScreenshotSettingsStore(string screenshotDataDirectory)
     {
         Directory.CreateDirectory(screenshotDataDirectory);
-        _storePath = Path.Combine(screenshotDataDirectory, "settings.json");
+        _storePath = Path.GetFullPath(Path.Combine(screenshotDataDirectory, "settings.json"));
     }
 
     internal string StorePath => _storePath;
 
     public ScreenshotSettings Load()
     {
-        lock (_lock)
+        lock (s_chainLock)
         {
             EnsureCacheLoadedLocked();
             return Clone(_cached!);
@@ -94,39 +93,14 @@ public sealed class ScreenshotSettingsStore
     public void Update(Action<ScreenshotSettings> update)
     {
         ArgumentNullException.ThrowIfNull(update);
-        lock (_lock)
+        lock (s_chainLock)
         {
             EnsureCacheLoadedLocked();
             update(_cached!);
             Normalize(_cached!);
             ScreenshotSettings snapshot = Clone(_cached!);
 
-            // Enqueue inside _lock so cache-mutation order equals enqueue
-            // order (FCFG-05). The only lock nesting in the store is _lock
-            // -> s_chainLock and it cannot deadlock: chain links never take
-            // s_chainLock, nobody blocks while holding it, and a link that
-            // re-enters _lock (AdvanceVersionAndNotify) only stalls its own
-            // pool thread — the enqueueing thread leaves both locks without
-            // ever waiting on a link.
-            lock (s_chainLock)
-            {
-                Task predecessor = s_writeChain;
-                s_writeChain = Task.Run(async () =>
-                {
-                    try
-                    {
-                        await predecessor;
-                        await PersistAsync(snapshot);
-                        // Advanced only after the snapshot is on disk, then
-                        // raised, so reloading instances see the new file.
-                        AdvanceVersionAndNotify();
-                    }
-                    catch (Exception ex)
-                    {
-                        App.Log($"[ScreenshotSettingsStore] Persist chain failed: {ex.Message}");
-                    }
-                });
-            }
+            EnqueuePersistLocked(snapshot);
         }
     }
 
@@ -139,6 +113,14 @@ public sealed class ScreenshotSettingsStore
     /// </summary>
     private void EnsureCacheLoadedLocked()
     {
+        if (s_pendingSnapshots.TryGetValue(_storePath, out ScreenshotSettings? pending))
+        {
+            _cached = Clone(pending);
+            // When the pending snapshot retires, reload the committed bytes.
+            _cachedVersion = -1;
+            return;
+        }
+
         int version = Volatile.Read(ref s_dataVersion);
         if (_cached is null || _cachedVersion != version)
         {
@@ -186,33 +168,56 @@ public sealed class ScreenshotSettingsStore
     public async Task SaveAsync(ScreenshotSettings settings)
     {
         ArgumentNullException.ThrowIfNull(settings);
-        ScreenshotSettings snapshot;
-        lock (_lock)
+        Task link;
+        lock (s_chainLock)
         {
             _cached = Normalize(Clone(settings));
-            snapshot = Clone(_cached);
+            link = EnqueuePersistLocked(Clone(_cached));
         }
 
-        await PersistAsync(snapshot);
-        AdvanceVersionAndNotify();
+        await link;
     }
 
-    /// <summary>
-    /// Called after a snapshot has been persisted: advances the shared
-    /// version so other instances reload, re-stamps this instance's cache,
-    /// and notifies subscribers. Keeping the bump behind the persist is what
-    /// prevents version-stamp poisoning (a reader caching old bytes under a
-    /// new version during the write window).
-    /// </summary>
-    private void AdvanceVersionAndNotify()
+    private Task EnqueuePersistLocked(ScreenshotSettings snapshot)
     {
-        int version = Interlocked.Increment(ref s_dataVersion);
-        lock (_lock)
+        s_pendingSnapshots[_storePath] = snapshot;
+        Task predecessor = s_writeChain;
+        return s_writeChain = Task.Run(async () =>
         {
-            _cachedVersion = version;
-        }
+            bool persisted = false;
+            try
+            {
+                await predecessor;
+                await PersistAsync(snapshot);
+                persisted = true;
+            }
+            catch (Exception ex)
+            {
+                App.Log($"[ScreenshotSettingsStore] Persist chain failed: {ex.Message}");
+            }
+            finally
+            {
+                lock (s_chainLock)
+                {
+                    if (persisted)
+                    {
+                        Interlocked.Increment(ref s_dataVersion);
+                    }
 
-        OnChanged();
+                    // An earlier completion must not discard a newer queued edit.
+                    if (s_pendingSnapshots.TryGetValue(_storePath, out var pending) &&
+                        ReferenceEquals(pending, snapshot))
+                    {
+                        s_pendingSnapshots.Remove(_storePath);
+                    }
+                }
+            }
+
+            if (persisted)
+            {
+                OnChanged();
+            }
+        });
     }
 
     private async Task PersistAsync(ScreenshotSettings snapshot)
@@ -225,7 +230,11 @@ public sealed class ScreenshotSettingsStore
         }
         catch (Exception ex)
         {
+            // Logged then rethrown: the version bump and Changed event that
+            // follow this write in the chain link must only run for a
+            // snapshot that actually reached the disk.
             App.Log($"[ScreenshotSettingsStore] Failed to persist '{_storePath}': {ex.Message}");
+            throw;
         }
     }
 

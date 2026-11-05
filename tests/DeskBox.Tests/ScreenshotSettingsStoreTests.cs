@@ -228,4 +228,70 @@ public sealed class ScreenshotSettingsStoreTests
             Directory.Delete(directory, recursive: true);
         }
     }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PendingMutations_AreVisibleAcrossInstancesAndPreserveOtherFields(bool saveFirst)
+    {
+        string directory = CreateStoreDirectory();
+        string blockerDirectory = CreateStoreDirectory();
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        int blockOnce = 0;
+        // Changed is synchronous on the shared persistence queue. Hold one
+        // completed unrelated write there to exercise a deterministic pending
+        // window without relying on disk speed or private implementation state.
+        void HoldQueue()
+        {
+            if (Interlocked.Exchange(ref blockOnce, 1) == 0)
+            {
+                entered.Set();
+                release.Wait(TimeSpan.FromSeconds(15));
+            }
+        }
+
+        ScreenshotSettingsStore.Changed += HoldQueue;
+        try
+        {
+            var blocker = new ScreenshotSettingsStore(blockerDirectory);
+            blocker.Update(settings => settings.HotkeyKey = 0x42);
+            Assert.True(entered.Wait(TimeSpan.FromSeconds(5)));
+            var writer = new ScreenshotSettingsStore(directory);
+            var reader = new ScreenshotSettingsStore(Path.Combine(directory, "."));
+            _ = writer.Load();
+            _ = reader.Load();
+
+            Task save = Task.CompletedTask;
+            if (saveFirst)
+            {
+                save = writer.SaveAsync(new ScreenshotSettings { HotkeyKey = 0x51 });
+            }
+            else
+            {
+                writer.Update(settings => settings.HotkeyKey = 0x51);
+            }
+
+            Assert.Equal(0x51, reader.Load().HotkeyKey);
+            reader.Update(settings => settings.HotkeyEnabled = false);
+            Assert.False(writer.Load().HotkeyEnabled);
+            Assert.Equal(0x51, writer.Load().HotkeyKey);
+            Assert.Equal(0x42, blocker.Load().HotkeyKey);
+            release.Set();
+            await save;
+            ScreenshotSettingsStore.WaitForAllPendingPersists();
+            using var persisted = System.Text.Json.JsonDocument.Parse(
+                await File.ReadAllTextAsync(Path.Combine(directory, "settings.json")));
+            Assert.Equal(0x51, persisted.RootElement.GetProperty("hotkeyKey").GetInt32());
+            Assert.False(persisted.RootElement.GetProperty("hotkeyEnabled").GetBoolean());
+        }
+        finally
+        {
+            release.Set();
+            ScreenshotSettingsStore.WaitForAllPendingPersists();
+            ScreenshotSettingsStore.Changed -= HoldQueue;
+            Directory.Delete(directory, recursive: true);
+            Directory.Delete(blockerDirectory, recursive: true);
+        }
+    }
 }
