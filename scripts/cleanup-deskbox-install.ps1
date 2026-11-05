@@ -15,6 +15,30 @@ param(
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
 
+function Assert-NoReparsePointPath {
+    param([Parameter(Mandatory)][string]$Path)
+
+    # Lexical containment cannot see a junction in any parent directory.
+    # Check every existing component, including the volume/install ancestors.
+    $current = [System.IO.Path]::GetFullPath($Path)
+    while (-not [string]::IsNullOrEmpty($current)) {
+        try {
+            $attributes = [System.IO.File]::GetAttributes($current)
+            if (($attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                throw "Refusing install cleanup through a reparse point: '$current'."
+            }
+        }
+        catch [System.IO.FileNotFoundException] {
+            # A stale entry may already be gone; its ancestors still matter.
+        }
+        catch [System.IO.DirectoryNotFoundException] {
+            # Continue upward to validate any existing parent.
+        }
+
+        $current = [System.IO.Path]::GetDirectoryName($current)
+    }
+}
+
 function Resolve-SafeInstallRoot {
     param([Parameter(Mandatory)][string]$Path)
 
@@ -22,6 +46,7 @@ function Resolve-SafeInstallRoot {
     if (-not (Test-Path -LiteralPath $resolved -PathType Container)) {
         throw "The DeskBox install root does not exist: '$resolved'."
     }
+    Assert-NoReparsePointPath -Path $resolved
 
     $normalized = $resolved.TrimEnd('\', '/')
     $volumeRoot = [System.IO.Path]::GetPathRoot($resolved).TrimEnd('\', '/')
@@ -156,6 +181,7 @@ function Remove-StaleInstallEntries {
             continue
         }
 
+        Assert-NoReparsePointPath -Path $resolved.FullPath
         if (-not (Test-Path -LiteralPath $resolved.FullPath -PathType Leaf)) {
             continue
         }
@@ -183,6 +209,7 @@ function Remove-StaleInstallEntries {
     $failures = [System.Collections.Generic.List[string]]::new()
     foreach ($target in $targets) {
         try {
+            Assert-NoReparsePointPath -Path $target.FullPath
             Remove-Item -LiteralPath $target.FullPath -Force -ErrorAction Stop
             Write-Output "Removed stale DeskBox install file: $($target.RelativePath)"
         }
