@@ -310,6 +310,23 @@ public static class WidgetLayerService
         MoveToDesktopBottom(windowHandle);
     }
 
+    /// <summary>
+    /// Releases transient layer state after the HWND has been hidden. A hidden
+    /// window has no resting band to join: preserve its owner bookkeeping and
+    /// let the next prepared show select the desktop or raised layer. Reattaching
+    /// here would restack Explorer and resample visible sibling backdrops.
+    /// </summary>
+    internal static void ReleaseHiddenWindowLayer(IntPtr windowHandle)
+    {
+        // Title editing can temporarily clear NOACTIVATE in desktop-pinned
+        // mode. Restore it before the next AppWindow.Show can activate the HWND.
+        ApplyDesktopPinnedActivationStyle(windowHandle);
+        if (Win32Helper.IsWindowTopMost(windowHandle))
+        {
+            Win32Helper.ClearWindowTopMost(windowHandle);
+        }
+    }
+
     public static void HoldTemporaryTopMost(
         IntPtr windowHandle,
         bool showWindow = true)
