@@ -614,10 +614,9 @@ public sealed class WidgetTrayAnimationController : IDisposable
     }
 
     /// <summary>
-    /// Shared-clock variant of <see cref="Animate"/>: prepares state and starts
-    /// the GPU-driven opacity/scale Composition animations, but leaves window
-    /// position interpolation to the batch driver (single clock + atomic
-    /// DeferWindowPos commit for all windows in lockstep).
+    /// Shared-clock variant of <see cref="Animate"/>: parks all visual channels
+    /// at their start values. The batch driver starts them on the entry's actual
+    /// first frame and owns position interpolation and atomic HWND submission.
     /// Returns null when the transition completes instantly (duration &lt;= 1ms).
     /// </summary>
     public WidgetTrayBatchAnimationEntry? BeginSharedAnimate(
@@ -665,42 +664,28 @@ public sealed class WidgetTrayAnimationController : IDisposable
             return null;
         }
 
-        // ── Opacity & Scale: Composition KeyFrame animations (GPU-driven) ──
+        // Park the complete start pose through content-ready and stagger waits.
+        // Starting any channel while collecting entries lets the compositor
+        // finish it before the batch has moved this window's first pixel.
         var compositor = GetCachedCompositor(visual);
         var easing = _compositionResources.GetTrayEasing(compositor, easingIntensity, isShowing);
         var duration = TimeSpan.FromMilliseconds(durationMs);
-
-        if (_useCrossingFade)
+        visual.Opacity = _useCrossingFade
+            ? ComputeCrossingFadeOpacity(fromOffsetX, fromOffsetY)
+            : fromOpacity;
+        visual.CenterPoint = GetVisualCenterPoint();
+        visual.Scale = new Vector3(fromScale, fromScale, 1);
+        visual.RotationAngleInDegrees = isShowing ? _showStartRotation : 0f;
+        if (_wipeDirection is not null)
         {
-            // Crossing fade replaces the opacity keyframe animation: opacity
-            // tracks the boundary-relative displacement of the window frame
-            // by frame. Anchor the first presented frame here so the parked
-            // state is already correct.
-            visual.Opacity = ComputeCrossingFadeOpacity(fromOffsetX, fromOffsetY);
+            var clip = _cachedRootClip ??= compositor.CreateInsetClip();
+            visual.Clip = clip;
+            ApplyWipeInset(clip, isShowing ? GetWipeInsetTarget().FullInset : 0f);
         }
         else
         {
-            StartOpacityAnimation(visual, compositor, easing, duration, fromOpacity, toOpacity);
+            ClearWipeClip(visual);
         }
-
-        if (Math.Abs(fromScale - toScale) > 0.001f)
-        {
-            visual.CenterPoint = GetVisualCenterPoint();
-            var scaleAnim = _compositionResources.CreateVector3(compositor);
-            scaleAnim.Duration = duration;
-            scaleAnim.InsertKeyFrame(0, new Vector3(fromScale, fromScale, 1));
-            scaleAnim.InsertKeyFrame(1, new Vector3(toScale, toScale, 1), easing);
-            visual.Scale = new Vector3(fromScale, fromScale, 1);
-            visual.StartAnimation("Scale", scaleAnim);
-        }
-        else
-        {
-            visual.CenterPoint = GetVisualCenterPoint();
-            visual.Scale = new Vector3(toScale, toScale, 1);
-        }
-
-        StartTiltAnimation(visual, compositor, easing, duration, isShowing);
-        StartWipeAnimation(visual, compositor, easing, duration, isShowing);
 
         // Position frames are owned by the batch driver from here on.
         var basePosition = _targetPosition ?? GetCurrentBasePosition();
@@ -718,6 +703,41 @@ public sealed class WidgetTrayAnimationController : IDisposable
             RefreshRateHz = _preparedRefreshRateHz,
             RefreshAnchorX = _preparedRefreshAnchorX,
             RefreshAnchorY = _preparedRefreshAnchorY,
+            StartVisual = progress =>
+            {
+                if (capturedGeneration != Generation)
+                {
+                    return;
+                }
+
+                if (!_useCrossingFade)
+                {
+                    StartOpacityAnimation(visual, compositor, easing, duration, fromOpacity, toOpacity);
+                }
+                if (Math.Abs(fromScale - toScale) > 0.001f)
+                {
+                    var scaleAnim = _compositionResources.CreateVector3(compositor);
+                    scaleAnim.Duration = duration;
+                    scaleAnim.InsertKeyFrame(0, new Vector3(fromScale, fromScale, 1));
+                    scaleAnim.InsertKeyFrame(1, new Vector3(toScale, toScale, 1), easing);
+                    visual.StartAnimation("Scale", scaleAnim);
+                }
+                StartTiltAnimation(visual, compositor, easing, duration, isShowing);
+                StartWipeAnimation(visual, compositor, easing, duration, isShowing);
+
+                // Seek only once. The channels then keep running independently
+                // on the compositor instead of consuming a UI callback per frame.
+                if (progress > 0)
+                {
+                    SeekVisualAnimation(visual, "Opacity", progress);
+                    SeekVisualAnimation(visual, "Scale", progress);
+                    SeekVisualAnimation(visual, "RotationAngleInDegrees", progress);
+                    if (_wipeDirection is not null && _cachedRootClip is { } clip)
+                    {
+                        SeekVisualAnimation(clip, GetWipeInsetTarget().InsetProperty, progress);
+                    }
+                }
+            },
             FrameVisual = _useCrossingFade
                 ? progress =>
                 {
@@ -754,6 +774,19 @@ public sealed class WidgetTrayAnimationController : IDisposable
         return new PointInt32(
             (int)Math.Round(bounds.X),
             (int)Math.Round(bounds.Y));
+    }
+
+    private static void SeekVisualAnimation(
+        Microsoft.UI.Composition.CompositionObject target,
+        string propertyName,
+        double progress)
+    {
+        if (target.TryGetAnimationController(propertyName) is { } controller)
+        {
+            controller.Pause();
+            controller.Progress = (float)Math.Clamp(progress, 0, 1);
+            controller.Resume();
+        }
     }
 
     /// <summary>

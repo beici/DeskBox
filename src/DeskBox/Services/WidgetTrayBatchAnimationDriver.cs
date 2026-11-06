@@ -26,6 +26,13 @@ public sealed class WidgetTrayBatchAnimationEntry
     public int? RefreshAnchorY { get; init; }
 
     /// <summary>
+    /// Starts independent Composition channels once the entry reaches its
+    /// actual start frame. The argument is linear timeline progress so a late
+    /// first frame can seek the visuals to the same phase as native movement.
+    /// </summary>
+    public Action<double>? StartVisual { get; init; }
+
+    /// <summary>
     /// Optional per-frame visual hook (eased progress) for effects whose
     /// visuals must track the shared position clock — e.g. the crossing fade,
     /// whose opacity follows the window's boundary-relative displacement.
@@ -401,6 +408,12 @@ public sealed class WidgetTrayBatchAnimationDriver
         foreach (var entry in _entries)
         {
             EntryMotionState state = _motionStates[entry];
+            double entryElapsedMs = nowMs - state.DelayMs;
+            if (entryElapsedMs < 0)
+            {
+                continue;
+            }
+
             double budgetMs = _getFrameBudget(entry);
             if (!state.Pacing.ShouldSubmit(nowMs, budgetMs, force: finalFrame))
             {
@@ -409,8 +422,15 @@ public sealed class WidgetTrayBatchAnimationDriver
 
             // Each window runs its own eased progress on the shared clock,
             // offset by its stagger delay (zero when staggering is off).
-            double entryElapsedMs = nowMs - state.DelayMs;
             double entryProgress = Math.Clamp(entryElapsedMs / _durationMs, 0.0, 1.0);
+            if (!state.VisualStarted)
+            {
+                // Start before position deduplication: fade/scale/wipe effects
+                // can animate for their whole duration without moving an HWND.
+                state.VisualStarted = true;
+                entry.StartVisual?.Invoke(entryProgress);
+            }
+
             double easedProgress = entryProgress >= 1.0
                 ? 1.0
                 : WidgetAnimationSettings.Ease(entryProgress, _easingIntensity, _isShowing);
@@ -549,6 +569,8 @@ public sealed class WidgetTrayBatchAnimationDriver
         public WidgetAnimationFramePacingPolicy Pacing { get; } = new();
 
         public double DelayMs { get; init; }
+
+        public bool VisualStarted { get; set; }
 
         public (int X, int Y) LastPosition { get; set; }
     }
