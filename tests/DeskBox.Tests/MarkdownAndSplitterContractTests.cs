@@ -303,7 +303,7 @@ public sealed class MarkdownAndSplitterContractTests
         Assert.Contains("MinWidth=\"96\"", xaml, StringComparison.Ordinal);
         Assert.Contains("QueueTodoSegmentedRestore", code, StringComparison.Ordinal);
         Assert.Contains("CompositionTarget.Rendering", code, StringComparison.Ordinal);
-        Assert.Contains("_todoSegmentedStableFrameCount < 3", code, StringComparison.Ordinal);
+        Assert.Contains("_todoSegmentedRestoreSession.ObserveFrame(candidateWidth)", code, StringComparison.Ordinal);
         Assert.Contains("WidgetSegmentedLayoutHelper.MinimumSafeWidth", code, StringComparison.Ordinal);
         Assert.Contains("CancelTodoSegmentedRestore", code, StringComparison.Ordinal);
     }

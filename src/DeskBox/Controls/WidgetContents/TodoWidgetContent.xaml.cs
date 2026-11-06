@@ -55,10 +55,8 @@ public sealed partial class TodoWidgetContent : UserControl
     private bool _isResponsiveLayoutTransitionActive;
     private bool _isInteractiveResizeActive;
     private bool _segmentedLayoutRefreshPending;
-    private bool _todoSegmentedRestoreQueued;
+    private readonly WidgetSegmentedRestoreSession _todoSegmentedRestoreSession = new();
     private EventHandler<object>? _todoSegmentedRenderingHandler;
-    private int _todoSegmentedStableFrameCount;
-    private double _todoSegmentedLastCandidateWidth;
     private DateTimeOffset _suppressColorFilterClickUntil;
     private Windows.Foundation.Point _colorFilterDragStartPoint;
     private Windows.Foundation.Point _selectionStartPoint;
@@ -85,6 +83,8 @@ public sealed partial class TodoWidgetContent : UserControl
             handledEventsToo: true);
         Loaded += TodoWidgetContent_Loaded;
         Unloaded += TodoWidgetContent_Unloaded;
+        ListHeaderArea.SizeChanged += TodoSegmentedRestoreSlot_SizeChanged;
+        RootGrid.SizeChanged += TodoSegmentedRestoreSlot_SizeChanged;
         ActualThemeChanged += (_, _) =>
         {
             ApplyEditorVisualStyle();
@@ -201,6 +201,12 @@ public sealed partial class TodoWidgetContent : UserControl
     private void TodoWidgetContent_Unloaded(object sender, RoutedEventArgs e)
     {
         CancelTodoSegmentedRestore();
+        // A group switch can detach this view before its old host finishes
+        // resizing. The completion belongs to the new current content, so
+        // discard attachment-only flags here without laying out the old view.
+        _isInteractiveResizeActive = false;
+        _isResponsiveLayoutTransitionActive = false;
+        _segmentedLayoutRefreshPending = false;
         if (ViewModel is not null)
         {
             ViewModel.PropertyChanged -= ViewModel_PropertyChanged;
@@ -372,25 +378,40 @@ public sealed partial class TodoWidgetContent : UserControl
     private void QueueTodoSegmentedRestore()
     {
         if (!IsLoaded ||
+            !_todoSegmentedRestoreSession.IsHostVisible ||
+            _isResponsiveLayoutTransitionActive ||
+            _isInteractiveResizeActive ||
             TodoFilterSegmented is null ||
             ViewModel?.TabBarVisibility != Visibility.Visible ||
             ListHeaderArea.Visibility != Visibility.Visible ||
             TodoFilterSegmented.Visibility == Visibility.Visible ||
-            _todoSegmentedRestoreQueued)
+            _todoSegmentedRenderingHandler is not null)
         {
             return;
         }
 
-        _todoSegmentedRestoreQueued = true;
-        _todoSegmentedStableFrameCount = 0;
-        _todoSegmentedLastCandidateWidth = 0;
+        double candidateWidth = Math.Min(ListHeaderArea.ActualWidth, RootGrid.ActualWidth);
+        if (!_todoSegmentedRestoreSession.TryStart(candidateWidth))
+        {
+            return;
+        }
+
         _todoSegmentedRenderingHandler = TodoSegmentedRestore_Rendering;
         CompositionTarget.Rendering += _todoSegmentedRenderingHandler;
+    }
+
+    private void TodoSegmentedRestoreSlot_SizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        _todoSegmentedRestoreSession.NotifyLayoutChanged();
+        QueueTodoSegmentedRestore();
     }
 
     private void TodoSegmentedRestore_Rendering(object? sender, object e)
     {
         if (!IsLoaded ||
+            !_todoSegmentedRestoreSession.IsHostVisible ||
+            _isResponsiveLayoutTransitionActive ||
+            _isInteractiveResizeActive ||
             ViewModel?.TabBarVisibility != Visibility.Visible ||
             ListHeaderArea.Visibility != Visibility.Visible)
         {
@@ -401,34 +422,27 @@ public sealed partial class TodoWidgetContent : UserControl
             return;
         }
 
-        if (_isResponsiveLayoutTransitionActive)
-        {
-            _todoSegmentedStableFrameCount = 0;
-            return;
-        }
-
         double candidateWidth = Math.Min(ListHeaderArea.ActualWidth, RootGrid.ActualWidth);
-        if (!double.IsFinite(candidateWidth) ||
-            candidateWidth < WidgetSegmentedLayoutHelper.MinimumSafeWidth)
-        {
-            _todoSegmentedStableFrameCount = 0;
-            _todoSegmentedLastCandidateWidth = candidateWidth;
-            return;
-        }
-
-        if (Math.Abs(candidateWidth - _todoSegmentedLastCandidateWidth) > 0.5)
-        {
-            _todoSegmentedLastCandidateWidth = candidateWidth;
-            _todoSegmentedStableFrameCount = 1;
-            return;
-        }
-
-        if (++_todoSegmentedStableFrameCount < 3)
+        WidgetSegmentedRestoreFrameResult result =
+            _todoSegmentedRestoreSession.ObserveFrame(candidateWidth);
+        if (result == WidgetSegmentedRestoreFrameResult.Waiting)
         {
             return;
         }
 
         CancelTodoSegmentedRestore();
+        if (result == WidgetSegmentedRestoreFrameResult.RetryAfterLayoutChange)
+        {
+            _ = DispatcherQueue.TryEnqueue(
+                Microsoft.UI.Dispatching.DispatcherQueuePriority.Low,
+                QueueTodoSegmentedRestore);
+            return;
+        }
+        if (result != WidgetSegmentedRestoreFrameResult.Ready)
+        {
+            return;
+        }
+
         TodoFilterSegmented.Visibility = Visibility.Visible;
         ApplySegmentedStyle();
     }
@@ -441,13 +455,25 @@ public sealed partial class TodoWidgetContent : UserControl
             _todoSegmentedRenderingHandler = null;
         }
 
-        _todoSegmentedRestoreQueued = false;
-        _todoSegmentedStableFrameCount = 0;
-        _todoSegmentedLastCandidateWidth = 0;
+        _todoSegmentedRestoreSession.Cancel();
+    }
+
+    internal void OnWindowVisibilityChanged(bool visible)
+    {
+        _todoSegmentedRestoreSession.SetHostVisibility(visible);
+        if (visible)
+        {
+            QueueTodoSegmentedRestore();
+        }
+        else
+        {
+            CancelTodoSegmentedRestore();
+        }
     }
 
     internal void ReleaseTransientRenderingSubscriptions()
     {
+        _todoSegmentedRestoreSession.SetHostVisibility(false);
         CancelTodoSegmentedRestore();
     }
 

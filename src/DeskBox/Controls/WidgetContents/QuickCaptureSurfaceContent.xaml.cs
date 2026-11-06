@@ -83,8 +83,7 @@ public sealed partial class QuickCaptureSurfaceContent :
     private double? _persistedMasterPaneWidth;
     private double _hostViewportWidth = double.NaN;
     private EventHandler<object>? _segmentedRestoreHandler;
-    private int _segmentedStableFrames;
-    private double _segmentedCandidateWidth;
+    private readonly WidgetSegmentedRestoreSession _segmentedRestoreSession = new();
     private bool _isResponsiveLayoutTransitionActive;
     private bool _isInteractiveResizeActive;
     private bool _deferDetailReaderUntilTransitionCompletes;
@@ -145,6 +144,7 @@ public sealed partial class QuickCaptureSurfaceContent :
         _detailAutoSaveTimer.Tick += DetailAutoSaveTimer_Tick;
         Loaded += OnLoaded;
         Unloaded += OnUnloaded;
+        ListPage.SizeChanged += SegmentedRestoreSlot_SizeChanged;
         ActualThemeChanged += QuickCaptureSurfaceContent_ActualThemeChanged;
         ApplyClipboardItemColors();
         UpdateSelectedViewVisual();
@@ -529,11 +529,17 @@ public sealed partial class QuickCaptureSurfaceContent :
     internal async void OnWindowVisibilityChanged(bool visible)
     {
         _isWindowVisible = visible;
+        _segmentedRestoreSession.SetHostVisibility(visible);
         if (!visible)
         {
+            CancelSegmentedRestore();
             _isWindowRevealCompleted = false;
             ViewModel.SuspendWindowRefresh();
             await FlushPendingDetailSaveAsync();
+        }
+        else
+        {
+            QueueSegmentedRestore();
         }
     }
 
@@ -683,6 +689,7 @@ public sealed partial class QuickCaptureSurfaceContent :
         object sender,
         SizeChangedEventArgs e)
     {
+        _segmentedRestoreSession.NotifyLayoutChanged();
         if (!_isInteractiveResizeActive)
         {
             ApplyResponsiveLayout();
@@ -1094,7 +1101,10 @@ public sealed partial class QuickCaptureSurfaceContent :
     private void QueueSegmentedRestore()
     {
         if (!IsLoaded ||
+            _isDisposed ||
+            !_segmentedRestoreSession.IsHostVisible ||
             _isResponsiveLayoutTransitionActive ||
+            _isInteractiveResizeActive ||
             QuickCaptureViewSegmented is null ||
             ViewModel.TabBarVisibility != Visibility.Visible ||
             ListPage.Visibility != Visibility.Visible ||
@@ -1104,14 +1114,34 @@ public sealed partial class QuickCaptureSurfaceContent :
             return;
         }
 
-        _segmentedStableFrames = 0;
-        _segmentedCandidateWidth = 0;
+        double width = Math.Min(ListPage.ActualWidth, ResponsiveContentGrid.ActualWidth);
+        if (!_segmentedRestoreSession.TryStart(width))
+        {
+            return;
+        }
+
         _segmentedRestoreHandler = SegmentedRestore_Rendering;
         CompositionTarget.Rendering += _segmentedRestoreHandler;
     }
 
+    private void SegmentedRestoreSlot_SizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        _segmentedRestoreSession.NotifyLayoutChanged();
+        QueueSegmentedRestore();
+    }
+
     private void SegmentedRestore_Rendering(object? sender, object e)
     {
+        if (!IsLoaded ||
+            _isDisposed ||
+            !_segmentedRestoreSession.IsHostVisible ||
+            _isResponsiveLayoutTransitionActive ||
+            _isInteractiveResizeActive)
+        {
+            CancelSegmentedRestore();
+            return;
+        }
+
         if (ViewModel.TabBarVisibility != Visibility.Visible ||
             ListPage.Visibility != Visibility.Visible)
         {
@@ -1119,34 +1149,27 @@ public sealed partial class QuickCaptureSurfaceContent :
             return;
         }
 
-        if (_isResponsiveLayoutTransitionActive)
-        {
-            _segmentedStableFrames = 0;
-            return;
-        }
-
         double width = Math.Min(ListPage.ActualWidth, ResponsiveContentGrid.ActualWidth);
-        if (!double.IsFinite(width) ||
-            width < WidgetSegmentedLayoutHelper.MinimumSafeWidth)
-        {
-            _segmentedStableFrames = 0;
-            _segmentedCandidateWidth = width;
-            return;
-        }
-
-        if (Math.Abs(width - _segmentedCandidateWidth) > 0.5)
-        {
-            _segmentedCandidateWidth = width;
-            _segmentedStableFrames = 1;
-            return;
-        }
-
-        if (++_segmentedStableFrames < 3)
+        WidgetSegmentedRestoreFrameResult result =
+            _segmentedRestoreSession.ObserveFrame(width);
+        if (result == WidgetSegmentedRestoreFrameResult.Waiting)
         {
             return;
         }
 
         CancelSegmentedRestore();
+        if (result == WidgetSegmentedRestoreFrameResult.RetryAfterLayoutChange)
+        {
+            _ = DispatcherQueue.TryEnqueue(
+                Microsoft.UI.Dispatching.DispatcherQueuePriority.Low,
+                QueueSegmentedRestore);
+            return;
+        }
+        if (result != WidgetSegmentedRestoreFrameResult.Ready)
+        {
+            return;
+        }
+
         RevealSegmentedAtSelectedView();
     }
 
@@ -1183,8 +1206,7 @@ public sealed partial class QuickCaptureSurfaceContent :
             CompositionTarget.Rendering -= _segmentedRestoreHandler;
             _segmentedRestoreHandler = null;
         }
-        _segmentedStableFrames = 0;
-        _segmentedCandidateWidth = 0;
+        _segmentedRestoreSession.Cancel();
     }
 
     private void SearchTextBox_KeyDown(object sender, KeyRoutedEventArgs e)
@@ -3744,6 +3766,7 @@ public sealed partial class QuickCaptureSurfaceContent :
         CancelSegmentedRestore();
         Loaded -= OnLoaded;
         Unloaded -= OnUnloaded;
+        ListPage.SizeChanged -= SegmentedRestoreSlot_SizeChanged;
         ActualThemeChanged -= QuickCaptureSurfaceContent_ActualThemeChanged;
         if (_detailAutoSaveTimer is not null)
         {

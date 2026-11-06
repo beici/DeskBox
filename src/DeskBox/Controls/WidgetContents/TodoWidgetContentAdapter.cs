@@ -87,6 +87,14 @@ public sealed class TodoWidgetContentAdapter :
         ViewModel.ApplyAppearance();
     }
 
+    public override void OnWindowVisibilityChanged(bool visible)
+    {
+        if (MaterializedView is TodoWidgetContent todoContent)
+        {
+            todoContent.OnWindowVisibilityChanged(visible);
+        }
+    }
+
     public override void OnWindowLongHidden()
     {
         if (MaterializedView is TodoWidgetContent todoContent)
