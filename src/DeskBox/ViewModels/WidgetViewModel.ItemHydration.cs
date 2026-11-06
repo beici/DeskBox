@@ -196,7 +196,7 @@ public partial class WidgetViewModel
     private void SyncFolderItems(IReadOnlyList<WidgetItem> refreshedItems)
     {
         bool stackProjectionChanged = false;
-        bool trackStackProjection = UsesStackProjection && _settingsService.Settings.FileStackAutoStacking;
+        bool trackStackProjection = UsesStackProjection && _settingsService.Settings.FileWidget.FileStackAutoStacking;
         string stackGroupBy = FileStackGroupBy;
         string stackOrderBy = FileStackOrderBy;
         DateTime projectionNow = DateTime.Now;

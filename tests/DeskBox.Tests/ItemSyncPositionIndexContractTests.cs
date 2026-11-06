@@ -53,7 +53,7 @@ public sealed class ItemSyncPositionIndexContractTests
     public void MetadataOnlyRefresh_InvalidatesEnabledAutomaticStacksThroughTheExistingScheduler()
     {
         string sync = SliceMethod(ReadHydration(), "private void SyncFolderItems(");
-        Assert.Contains("UsesStackProjection && _settingsService.Settings.FileStackAutoStacking", sync, StringComparison.Ordinal);
+        Assert.Contains("UsesStackProjection && _settingsService.Settings.FileWidget.FileStackAutoStacking", sync, StringComparison.Ordinal);
         Assert.Contains("trackStackProjection && !stackProjectionChanged", sync, StringComparison.Ordinal);
         int capture = sync.IndexOf("WidgetStackProjectionInvalidationPolicy.Capture(", StringComparison.Ordinal);
         int merge = sync.IndexOf("ApplyRuntimeItemData(", StringComparison.Ordinal);
