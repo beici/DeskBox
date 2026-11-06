@@ -172,7 +172,10 @@ public abstract partial class WidgetWindowBase
     /// </summary>
     protected void UpdateCustomPanoramaViewport()
     {
-        if (_customPanoramaSource is not BitmapImage bitmap ||
+        // The decoded source can stay memoized after switching to a per-widget
+        // image or material. Only the currently displayed panorama needs native
+        // geometry reads and render updates during a window move.
+        if (WidgetShellControl.CustomBackgroundPanoramaSource is not BitmapImage bitmap ||
             bitmap.PixelWidth <= 0 ||
             bitmap.PixelHeight <= 0 ||
             HWnd == IntPtr.Zero ||

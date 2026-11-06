@@ -139,6 +139,9 @@ public sealed partial class WidgetShell : UserControl
     private double _lastCompactTransitionCornerRadius = double.NaN;
     private bool _isPersistentAttentionActive;
     private Color _persistentAttentionColor = Colors.Transparent;
+    private readonly WidgetPanoramaPlacementState _customPanoramaPlacement = new();
+    private TranslateTransform? _customPanoramaTranslation;
+    private RectangleGeometry? _customPanoramaClip;
 
     public void ShowFeedback(WidgetFeedbackRequest request)
     {
@@ -692,9 +695,52 @@ public sealed partial class WidgetShell : UserControl
         double left,
         double top)
     {
-        CustomBackgroundPanoramaImage.Width = width;
-        CustomBackgroundPanoramaImage.Height = height;
-        CustomBackgroundPanoramaImage.Margin = new Thickness(left, top, 0, 0);
+        WidgetPanoramaPlacementChanges changes = _customPanoramaPlacement.Update(width, height, left, top);
+        if (changes == WidgetPanoramaPlacementChanges.None)
+        {
+            return;
+        }
+
+        TranslateTransform translation = EnsureCustomPanoramaTranslation();
+        if ((changes & WidgetPanoramaPlacementChanges.Width) != 0)
+        {
+            CustomBackgroundPanoramaImage.Width = width;
+        }
+        if ((changes & WidgetPanoramaPlacementChanges.Height) != 0)
+        {
+            CustomBackgroundPanoramaImage.Height = height;
+        }
+        if ((changes & WidgetPanoramaPlacementChanges.Left) != 0)
+        {
+            translation.X = left;
+        }
+        if ((changes & WidgetPanoramaPlacementChanges.Top) != 0)
+        {
+            translation.Y = top;
+        }
+    }
+
+    private TranslateTransform EnsureCustomPanoramaTranslation()
+    {
+        if (_customPanoramaTranslation is not null)
+        {
+            return _customPanoramaTranslation;
+        }
+
+        // Canvas measures the oversized image without the widget's layout-slot
+        // constraint. The existing host remains the clipping boundary. Keeping
+        // image translation out of Margin avoids a measure/arrange pass for
+        // every native window position during dragging and tray animation.
+        // Ordinary backgrounds never create this extra visual container.
+        var canvas = new Canvas();
+        var translation = new TranslateTransform();
+        CustomBackgroundPanoramaHost.Children.Remove(CustomBackgroundPanoramaImage);
+        CustomBackgroundPanoramaImage.Margin = new Thickness(0);
+        CustomBackgroundPanoramaImage.RenderTransform = translation;
+        canvas.Children.Add(CustomBackgroundPanoramaImage);
+        CustomBackgroundPanoramaHost.Children.Add(canvas);
+        _customPanoramaTranslation = translation;
+        return translation;
     }
 
     public bool IsCustomBackgroundActive =>
@@ -4530,16 +4576,28 @@ public sealed partial class WidgetShell : UserControl
             return;
         }
 
-        CustomBackgroundPanoramaHost.Clip = new RectangleGeometry
+        var bounds = new Windows.Foundation.Rect(0, 0, size.Width, size.Height);
+        if (_customPanoramaClip is null)
         {
-            Rect = new Windows.Foundation.Rect(0, 0, size.Width, size.Height)
-        };
+            _customPanoramaClip = new RectangleGeometry { Rect = bounds };
+            CustomBackgroundPanoramaHost.Clip = _customPanoramaClip;
+        }
+        else if (!_customPanoramaClip.Rect.Equals(bounds))
+        {
+            _customPanoramaClip.Rect = bounds;
+        }
     }
 
     private static void OnCustomBackgroundChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
     {
         if (d is WidgetShell shell)
         {
+            if (e.Property == CustomBackgroundPanoramaSourceProperty)
+            {
+                // Source replacement and long-hidden surface recovery use the
+                // same Image instance, but must reapply a complete placement.
+                shell._customPanoramaPlacement.Reset();
+            }
             shell.UpdateCustomBackgroundVisual();
         }
     }
