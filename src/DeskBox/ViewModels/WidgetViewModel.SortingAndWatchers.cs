@@ -269,17 +269,8 @@ public partial class WidgetViewModel
             return;
         }
 
-        var sortedItems = Items.ToList();
-        sortedItems.Sort(CompareItems);
-        for (int targetIndex = 0; targetIndex < sortedItems.Count; targetIndex++)
-        {
-            var item = sortedItems[targetIndex];
-            int currentIndex = Items.IndexOf(item);
-            if (currentIndex >= 0 && currentIndex != targetIndex)
-            {
-                Items.Move(currentIndex, targetIndex);
-            }
-        }
+        List<WidgetItem> sortedItems = WidgetItemCollectionReconciler.Sort(Items.ToList(), CompareItems);
+        WidgetItemCollectionReconciler.Reconcile(Items, sortedItems);
 
         NormalizeSortOrder();
     }
@@ -934,7 +925,7 @@ public partial class WidgetViewModel
                sourceIsLoaded;
     }
 
-    private static void ApplyRuntimeItemData(
+    internal static void ApplyRuntimeItemData(
         WidgetItem target,
         WidgetItem source,
         bool preserveExistingIconWhenMissing = false)
@@ -1004,14 +995,21 @@ public partial class WidgetViewModel
         target.IsFolder = source.IsFolder;
     }
 
-    private int CompareItems(WidgetItem left, WidgetItem right)
+    private int CompareItems(WidgetItem left, WidgetItem right) =>
+        CompareItems(left, right, Config.SortMode, Config.SortDescending);
+
+    internal static int CompareItems(
+        WidgetItem left,
+        WidgetItem right,
+        WidgetSortMode sortMode,
+        bool sortDescending)
     {
         if (left.IsFolder != right.IsFolder)
         {
             return left.IsFolder ? -1 : 1;
         }
 
-        int result = Config.SortMode switch
+        int result = sortMode switch
         {
             WidgetSortMode.Size => left.FileSize.CompareTo(right.FileSize),
             WidgetSortMode.Type => string.Compare(
@@ -1033,6 +1031,6 @@ public partial class WidgetViewModel
             result = NaturalStringComparer.CurrentCultureIgnoreCase.Compare(left.Path, right.Path);
         }
 
-        return Config.SortDescending ? -result : result;
+        return sortDescending ? -result : result;
     }
 }

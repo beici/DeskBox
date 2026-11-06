@@ -167,8 +167,6 @@ public partial class WidgetViewModel
         long afterAddedMs = loadStopwatch.ElapsedMilliseconds;
         SyncFolderItems(items);
         long afterSyncMs = loadStopwatch.ElapsedMilliseconds;
-        SortItems();
-        long afterSortMs = loadStopwatch.ElapsedMilliseconds;
         if (clearIconCacheBeforeHydration)
         {
             ClearCurrentItemIconCache();
@@ -181,15 +179,14 @@ public partial class WidgetViewModel
             // log slow loads by default so big-folder regressions surface
             // without opting into performance logging. enumMs includes
             // thread-pool queueing, addedMs covers persisted-time merge and
-            // the pre-replace callback, syncMs the Items collection sync,
-            // sortMs the final sort pass.
+            // the pre-replace callback, syncMs the final-order merge and
+            // collection sync (including sorting before publishing changes).
             App.Log(
                 $"[FolderLoad] Slow load items={items.Count} " +
                 $"totalMs={loadStopwatch.ElapsedMilliseconds} " +
                 $"enumMs={(enumerateMs < 0 ? afterEnumerateMs : enumerateMs)} " +
                 $"addedMs={afterAddedMs - afterEnumerateMs} " +
                 $"syncMs={afterSyncMs - afterAddedMs} " +
-                $"sortMs={afterSortMs - afterSyncMs} " +
                 $"path='{folderPath}'");
         }
 
@@ -198,154 +195,63 @@ public partial class WidgetViewModel
 
     private void SyncFolderItems(IReadOnlyList<WidgetItem> refreshedItems)
     {
-        var existingByPath = Items
-            .GroupBy(item => item.Path, StringComparer.OrdinalIgnoreCase)
-            .ToDictionary(group => group.Key, group => group.First(), StringComparer.OrdinalIgnoreCase);
-        var refreshedPaths = refreshedItems
-            .Select(item => item.Path)
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        bool stackProjectionChanged = false;
+        bool trackStackProjection = UsesStackProjection && _settingsService.Settings.FileStackAutoStacking;
+        string stackGroupBy = FileStackGroupBy;
+        string stackOrderBy = FileStackOrderBy;
+        DateTime projectionNow = DateTime.Now;
+        List<WidgetItem> snapshotItems = WidgetItemCollectionReconciler.MergeSnapshot(
+            Items,
+            refreshedItems,
+            (existing, refreshed) =>
+            {
+                bool inspectProjection = trackStackProjection && !stackProjectionChanged &&
+                    WidgetStackProjectionInvalidationPolicy.MayAffectProjection(
+                        existing, refreshed, stackGroupBy, stackOrderBy);
+                WidgetStackProjectionInvalidationPolicy.State before = inspectProjection
+                    ? WidgetStackProjectionInvalidationPolicy.Capture(existing, stackGroupBy, stackOrderBy, projectionNow)
+                    : default;
+
+                ApplyRuntimeItemData(existing, refreshed, preserveExistingIconWhenMissing: true);
+
+                if (inspectProjection)
+                {
+                    stackProjectionChanged = WidgetStackProjectionInvalidationPolicy.HasChanged(
+                        before,
+                        WidgetStackProjectionInvalidationPolicy.Capture(existing, stackGroupBy, stackOrderBy, projectionNow));
+                }
+            });
+
+        IReadOnlyList<WidgetItem> finalOrder;
+        if (Config.SortMode == WidgetSortMode.Manual)
+        {
+            finalOrder = WidgetManualOrderPolicy.Reconcile(
+                snapshotItems,
+                Items.Select(item => item.Path).ToList(),
+                Config.Items,
+                item => item.Path);
+        }
+        else
+        {
+            // The filesystem snapshot arrives in name order. Sorting before
+            // touching Items avoids moving every retained row into that order
+            // and back into the user's chosen order on an unchanged refresh.
+            finalOrder = WidgetItemCollectionReconciler.Sort(snapshotItems, CompareItems);
+        }
+
+        WidgetItemCollectionReconciler.Reconcile(Items, finalOrder);
+        NormalizeSortOrder();
+        if (stackProjectionChanged)
+        {
+            // Membership and stack-specific ordering can change while the raw
+            // Items order stays identical. Use the existing coalesced scheduler
+            // instead of depending on incidental Move notifications to refresh.
+            QueueStackDisplayRebuild();
+        }
 
         if (Config.SortMode == WidgetSortMode.Manual)
         {
-            List<string> liveOrderPaths = Items.Select(item => item.Path).ToList();
-            List<WidgetItem> snapshotItems = refreshedItems
-                .Select(refreshedItem =>
-                {
-                    if (existingByPath.TryGetValue(refreshedItem.Path, out WidgetItem? existingItem))
-                    {
-                        ApplyRuntimeItemData(
-                            existingItem,
-                            refreshedItem,
-                            preserveExistingIconWhenMissing: true);
-                        return existingItem;
-                    }
-
-                    return refreshedItem;
-                })
-                .ToList();
-            IReadOnlyList<WidgetItem> reconciled = WidgetManualOrderPolicy.Reconcile(
-                snapshotItems,
-                liveOrderPaths,
-                Config.Items,
-                item => item.Path);
-
-            ApplyReconciledManualOrder(reconciled);
-            NormalizeSortOrder();
             PersistManualOrderSnapshotIfChanged();
-            return;
-        }
-
-        for (int index = Items.Count - 1; index >= 0; index--)
-        {
-            if (!refreshedPaths.Contains(Items[index].Path))
-            {
-                Items.RemoveAt(index);
-            }
-        }
-
-        // Items.IndexOf is O(n) and used to sit inside this loop, making the whole
-        // method O(n²): on a desktop holding a few thousand entries that is
-        // millions of comparisons on the UI thread for every refresh, and the
-        // index channel triggers a refresh on every shell invalidation. Track
-        // positions in a dictionary instead, and repair only the tail that a
-        // structural change actually shifted. In steady state — data-only updates
-        // with no reorder, which is the common case — this is a single O(n) pass.
-        Dictionary<WidgetItem, int> positionsByItem = BuildPositionIndex(Items);
-
-        for (int targetIndex = 0; targetIndex < refreshedItems.Count; targetIndex++)
-        {
-            var refreshedItem = refreshedItems[targetIndex];
-            if (!existingByPath.TryGetValue(refreshedItem.Path, out var existingItem))
-            {
-                Items.Insert(targetIndex, refreshedItem);
-                ReindexPositions(positionsByItem, Items, targetIndex);
-                continue;
-            }
-
-            ApplyRuntimeItemData(
-                existingItem,
-                refreshedItem,
-                preserveExistingIconWhenMissing: true);
-
-            if (!positionsByItem.TryGetValue(existingItem, out int currentIndex))
-            {
-                // Defensive: existingItem came out of Items and its path is in
-                // refreshedPaths, so the prune above cannot have dropped it. Keep
-                // the insert path rather than trusting that invariant blindly.
-                Items.Insert(targetIndex, existingItem);
-                ReindexPositions(positionsByItem, Items, targetIndex);
-            }
-            else if (currentIndex != targetIndex)
-            {
-                Items.Move(currentIndex, targetIndex);
-                ReindexPositions(positionsByItem, Items, Math.Min(currentIndex, targetIndex));
-            }
-        }
-
-        NormalizeSortOrder();
-    }
-
-    /// <summary>
-    /// Builds a position index for <paramref name="items"/>, keyed by identity.
-    /// WidgetItem does not override Equals, so the default comparer is reference
-    /// equality — the same relation the collection's IndexOf used. If WidgetItem
-    /// ever gains value equality, this index must switch to an explicit reference
-    /// comparer to stay correct.
-    /// </summary>
-    private static Dictionary<WidgetItem, int> BuildPositionIndex(IList<WidgetItem> items)
-    {
-        var positions = new Dictionary<WidgetItem, int>(items.Count);
-        for (int index = 0; index < items.Count; index++)
-        {
-            positions[items[index]] = index;
-        }
-
-        return positions;
-    }
-
-    /// <summary>
-    /// Rewrites the position index from <paramref name="startIndex"/> to the end
-    /// of the list. A structural change only shifts that tail, so repairing it
-    /// from the change point keeps an append near the end O(1) instead of O(n).
-    /// </summary>
-    private static void ReindexPositions(
-        Dictionary<WidgetItem, int> positions,
-        IList<WidgetItem> items,
-        int startIndex)
-    {
-        for (int index = startIndex; index < items.Count; index++)
-        {
-            positions[items[index]] = index;
-        }
-    }
-
-    private void ApplyReconciledManualOrder(IReadOnlyList<WidgetItem> reconciled)
-    {
-        var retained = reconciled.ToHashSet();
-        for (int index = Items.Count - 1; index >= 0; index--)
-        {
-            if (!retained.Contains(Items[index]))
-            {
-                Items.RemoveAt(index);
-            }
-        }
-
-        // Same O(n²) shape as SyncFolderItems above: an IndexOf per reconciled
-        // item. Reuse the position index rather than re-scanning the list.
-        Dictionary<WidgetItem, int> positionsByItem = BuildPositionIndex(Items);
-        for (int targetIndex = 0; targetIndex < reconciled.Count; targetIndex++)
-        {
-            WidgetItem item = reconciled[targetIndex];
-            if (!positionsByItem.TryGetValue(item, out int currentIndex))
-            {
-                Items.Insert(targetIndex, item);
-                ReindexPositions(positionsByItem, Items, targetIndex);
-            }
-            else if (currentIndex != targetIndex)
-            {
-                Items.Move(currentIndex, targetIndex);
-                ReindexPositions(positionsByItem, Items, Math.Min(currentIndex, targetIndex));
-            }
         }
     }
 

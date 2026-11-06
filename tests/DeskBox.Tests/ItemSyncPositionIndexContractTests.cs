@@ -1,14 +1,9 @@
 namespace DeskBox.Tests;
 
 /// <summary>
-/// Source contract for the O(n²) item-sync fix (backlog #1①). SyncFolderItems
-/// and ApplyReconciledManualOrder used Items.IndexOf inside their per-item
-/// loops, making every folder refresh quadratic on the UI thread — the index
-/// channel fires on every shell invalidation, so a few-thousand-entry desktop
-/// paid millions of reference comparisons per refresh. Both methods must track
-/// positions through a dictionary keyed by item identity and repair only the
-/// tail a structural change shifted, collapsing the steady state (data-only
-/// updates, no reorder) to a single O(n) pass.
+/// Pins the production integration of the final-order reconciler. Behavior and
+/// move-count coverage lives in WidgetItemCollectionReconcilerTests; these checks
+/// ensure the actual folder refresh and sort entry points use that path.
 /// </summary>
 public sealed class ItemSyncPositionIndexContractTests
 {
@@ -17,51 +12,57 @@ public sealed class ItemSyncPositionIndexContractTests
     {
         string hydration = ReadHydration();
 
-        // The only remaining mention is the explanatory comment above the
-        // rebuilt loop; an active call would reintroduce the quadratic scan.
         Assert.DoesNotContain("Items.IndexOf(", hydration, StringComparison.Ordinal);
+        string sorting = File.ReadAllText(TestPaths.FromRepository(
+            "src/DeskBox/ViewModels/WidgetViewModel.SortingAndWatchers.cs"))
+            .Replace("\r\n", "\n");
+        Assert.DoesNotContain("Items.IndexOf(", SliceMethod(sorting, "private void SortItems()"), StringComparison.Ordinal);
     }
 
     [Fact]
-    public void BothBulkSyncMethods_TrackPositionsThroughTheIndex()
+    public void RefreshAndSort_UseTheSharedFinalOrderReconciler()
     {
         string hydration = ReadHydration();
 
         string sync = SliceMethod(hydration, "private void SyncFolderItems(");
-        string reconcile = SliceMethod(hydration, "private void ApplyReconciledManualOrder(");
+        Assert.Contains("WidgetItemCollectionReconciler.MergeSnapshot(", sync, StringComparison.Ordinal);
+        Assert.Contains("preserveExistingIconWhenMissing: true", sync, StringComparison.Ordinal);
+        Assert.Contains("WidgetManualOrderPolicy.Reconcile(", sync, StringComparison.Ordinal);
+        int sort = sync.IndexOf("WidgetItemCollectionReconciler.Sort(", StringComparison.Ordinal);
+        int publish = sync.IndexOf("WidgetItemCollectionReconciler.Reconcile(Items, finalOrder)", StringComparison.Ordinal);
+        Assert.True(sort > 0 && publish > sort, "Compute the final order before notifying the collection.");
 
-        Assert.Contains("Dictionary<WidgetItem, int> positionsByItem = BuildPositionIndex(Items);", sync, StringComparison.Ordinal);
-        Assert.Contains("Dictionary<WidgetItem, int> positionsByItem = BuildPositionIndex(Items);", reconcile, StringComparison.Ordinal);
-
-        // A move only shifts the tail between the two involved slots; the
-        // repair must start at the earlier index, not reindex the whole list.
-        Assert.Contains(
-            "ReindexPositions(positionsByItem, Items, Math.Min(currentIndex, targetIndex));",
-            sync,
-            StringComparison.Ordinal);
-        Assert.Contains(
-            "ReindexPositions(positionsByItem, Items, Math.Min(currentIndex, targetIndex));",
-            reconcile,
-            StringComparison.Ordinal);
+        string sorting = File.ReadAllText(TestPaths.FromRepository(
+            "src/DeskBox/ViewModels/WidgetViewModel.SortingAndWatchers.cs"))
+            .Replace("\r\n", "\n");
+        Assert.Contains("WidgetItemCollectionReconciler.Reconcile(Items, sortedItems)",
+            SliceMethod(sorting, "private void SortItems()"), StringComparison.Ordinal);
     }
 
     [Fact]
-    public void PositionIndex_IsKeyedByReferenceIdentity()
+    public void FullReload_DoesNotPublishAnIntermediateOrderAndThenSortAgain()
     {
         string hydration = ReadHydration();
 
-        // WidgetItem has no Equals override, so the default comparer preserves
-        // the reference equality Items.IndexOf used to provide. Pin the helper
-        // signature so a future value-equality WidgetItem fails here instead of
-        // silently corrupting the index.
-        Assert.Contains(
-            "private static Dictionary<WidgetItem, int> BuildPositionIndex(IList<WidgetItem> items)",
-            hydration,
-            StringComparison.Ordinal);
-        Assert.Contains(
-            "private static void ReindexPositions(",
-            hydration,
-            StringComparison.Ordinal);
+        string reload = SliceMethod(hydration, "private async Task<bool> LoadFolderContentsAsync(");
+        Assert.Contains("SyncFolderItems(items);", reload, StringComparison.Ordinal);
+        Assert.DoesNotContain("SortItems();", reload, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void MetadataOnlyRefresh_InvalidatesEnabledAutomaticStacksThroughTheExistingScheduler()
+    {
+        string sync = SliceMethod(ReadHydration(), "private void SyncFolderItems(");
+        Assert.Contains("UsesStackProjection && _settingsService.Settings.FileStackAutoStacking", sync, StringComparison.Ordinal);
+        Assert.Contains("trackStackProjection && !stackProjectionChanged", sync, StringComparison.Ordinal);
+        int capture = sync.IndexOf("WidgetStackProjectionInvalidationPolicy.Capture(", StringComparison.Ordinal);
+        int merge = sync.IndexOf("ApplyRuntimeItemData(", StringComparison.Ordinal);
+        int compare = sync.IndexOf("WidgetStackProjectionInvalidationPolicy.HasChanged(", StringComparison.Ordinal);
+        int publish = sync.IndexOf("WidgetItemCollectionReconciler.Reconcile(", StringComparison.Ordinal);
+        int invalidation = sync.IndexOf("if (stackProjectionChanged)", StringComparison.Ordinal);
+        int schedule = sync.IndexOf("QueueStackDisplayRebuild();", StringComparison.Ordinal);
+        Assert.True(capture > 0 && merge > capture && compare > merge && publish > compare &&
+                    invalidation > publish && schedule > invalidation);
     }
 
     private static string ReadHydration()

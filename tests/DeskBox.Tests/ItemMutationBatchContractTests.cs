@@ -326,16 +326,13 @@ public sealed class ItemMutationBatchContractTests
             "SyncFolderItems(items);",
             guard,
             StringComparison.Ordinal);
-        int sort = hydration.IndexOf(
-            "SortItems();",
-            sync,
-            StringComparison.Ordinal);
         int hydrate = hydration.IndexOf(
             "StartItemHydration();",
-            sort,
+            sync,
             StringComparison.Ordinal);
-        Assert.True(addedTimes > guard && sync > addedTimes && sort > sync && hydrate > sort,
+        Assert.True(addedTimes > guard && sync > addedTimes && hydrate > sync,
             "the Items mutation sequence must run only after the commit guard");
+        Assert.DoesNotContain("SortItems();", hydration[sync..hydrate], StringComparison.Ordinal);
 
         string betweenGuardAndSync = hydration[guard..sync];
         // Strip comment lines first - the guard's own comment explains the
