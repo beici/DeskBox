@@ -185,11 +185,12 @@ public sealed class CapsuleClickAndMorphContinuityTests
         double[] rawSteps = [117.1, frameBudgetMs, frameBudgetMs, 51.1, frameBudgetMs];
         foreach (double rawStepMs in rawSteps)
         {
-            double stepMs = stalledMs < maximumStallMs
-                ? WidgetCompactTransitionProgressPolicy.ClampStepMs(rawStepMs, maximumStepMs)
-                : rawStepMs;
+            (double stepMs, double absorbedMs) = WidgetCompactTransitionProgressPolicy.ResolveStep(
+                rawStepMs,
+                frameBudgetMs,
+                maximumStallMs - stalledMs);
             progressMs += stepMs;
-            stalledMs += rawStepMs - stepMs;
+            stalledMs += absorbedMs;
             progressSamples.Add(Math.Clamp(progressMs / durationMs, 0, 1));
         }
 

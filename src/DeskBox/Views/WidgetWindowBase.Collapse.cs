@@ -180,7 +180,6 @@ public abstract partial class WidgetWindowBase
     private long _collapseAnimationProgressTimestamp;
     private double _collapseAnimationProgressMs;
     private double _collapseAnimationStalledMs;
-    private double _collapseAnimationMaximumStepMs;
     private double _collapseAnimationMaximumStallMs;
     private bool _hasCommittedCollapseAnimationFrame;
     private RectInt32 _pendingBoundsMoveFallbackBounds;
@@ -3795,10 +3794,6 @@ public abstract partial class WidgetWindowBase
         _collapseAnimationProgressMs = 0;
         _collapseAnimationStalledMs = 0;
         _hasCommittedCollapseAnimationFrame = false;
-        _collapseAnimationMaximumStepMs =
-            WidgetCompactTransitionProgressPolicy.ResolveMaximumStepMs(
-                _collapseAnimationFrameBudgetMs,
-                _collapseAnimationFrameSkip);
         _collapseAnimationMaximumStallMs =
             WidgetCompactTransitionProgressPolicy.ResolveMaximumStallMs(durationMs);
         if (PerformanceLogger.IsEnabled)
@@ -3908,14 +3903,16 @@ public abstract partial class WidgetWindowBase
         double rawStepMs = Stopwatch
             .GetElapsedTime(_collapseAnimationProgressTimestamp, frameTimestamp)
             .TotalMilliseconds;
-        _collapseAnimationProgressTimestamp = frameTimestamp;
-        double stepMs = _collapseAnimationStalledMs < _collapseAnimationMaximumStallMs
-            ? WidgetCompactTransitionProgressPolicy.ClampStepMs(
-                rawStepMs,
-                _collapseAnimationMaximumStepMs)
-            : rawStepMs;
+        // Keep a monotonic origin even if a clock sample moves backwards.
+        _collapseAnimationProgressTimestamp = Math.Max(_collapseAnimationProgressTimestamp, frameTimestamp);
+        // Pacing may intentionally submit less often after expensive bounds
+        // work or a display change. Clamp against that effective interval so
+        // normal adapted frames do not consume the UI-stall recovery budget.
+        (double stepMs, double absorbedMs) = WidgetCompactTransitionProgressPolicy.ResolveStep(
+            rawStepMs,
+            _collapseAnimationPacing.TargetIntervalMilliseconds,
+            _collapseAnimationMaximumStallMs - _collapseAnimationStalledMs);
         _collapseAnimationProgressMs += stepMs;
-        double absorbedMs = rawStepMs - stepMs;
         _collapseAnimationStalledMs += absorbedMs;
         double progress = Math.Clamp(
             _collapseAnimationProgressMs / Math.Max(1, _collapseAnimationDurationMs),
