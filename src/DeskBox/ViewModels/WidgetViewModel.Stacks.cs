@@ -25,6 +25,8 @@ public partial class WidgetViewModel
     private string? _expandedStackKey;
     private bool _stackRebuildQueued;
     private bool _hasBuiltStackDisplay;
+    private WidgetStackSettingsSnapshot? _appliedStackSettings;
+    private StackLayoutMetrics? _appliedStackLayoutMetrics;
     private bool _legacyStackMigrationQueued;
     private DispatcherQueueTimer? _stackDateBoundaryTimer;
     private HashSet<string> _disabledStacks = new(StringComparer.Ordinal);
@@ -321,7 +323,9 @@ public partial class WidgetViewModel
             member.IsStackChild = true;
             _stackDisplayItems.Insert(targetIndex + 1 + i, member);
         }
-        target.SetExpanded(true);
+        target.SetExpanded(
+            true,
+            _localizationService.T("Widget.Stack.State.Expanded"));
         _expandedStackKey = target.StackKey;
         return true;
     }
@@ -374,7 +378,9 @@ public partial class WidgetViewModel
             _stackDisplayItems[index + 1].IsStackChild = false;
             _stackDisplayItems.RemoveAt(index + 1);
         }
-        stack.SetExpanded(false);
+        stack.SetExpanded(
+            false,
+            _localizationService.T("Widget.Stack.State.Collapsed"));
         return true;
     }
 
@@ -1056,6 +1062,11 @@ public partial class WidgetViewModel
 
     internal void StabilizeStackDisplay()
     {
+        if (!UsesStackProjection)
+        {
+            return;
+        }
+
         RebuildStackDisplayItems();
         foreach (var stack in _stackItems.Values)
         {
@@ -1065,6 +1076,11 @@ public partial class WidgetViewModel
 
     internal void PrepareStackDisplayForReuse()
     {
+        if (!UsesStackProjection)
+        {
+            return;
+        }
+
         if (!_hasBuiltStackDisplay || _stackRebuildQueued)
         {
             StabilizeStackDisplay();
@@ -1132,7 +1148,6 @@ public partial class WidgetViewModel
         }
         WidgetFileStackSettings.SetDisabledStacks(Config, _disabledStacks);
         PersistStackOverrides();
-        QueueStackDisplayRebuild();
     }
 
     public void SetStackNameOverride(string stackKey, string? name)
@@ -1147,7 +1162,6 @@ public partial class WidgetViewModel
         }
         WidgetFileStackSettings.SetStackNameOverrides(Config, _stackNameOverrides);
         PersistStackOverrides();
-        QueueStackDisplayRebuild();
     }
 
     public void SetStackOrder(List<string> order)
@@ -1155,7 +1169,6 @@ public partial class WidgetViewModel
         _stackOrder = order.ToList();
         WidgetFileStackSettings.SetStackOrder(Config, _stackOrder);
         PersistStackOverrides();
-        QueueStackDisplayRebuild();
     }
 
     public void ClearStackDisplayOrderOverride()
@@ -1172,7 +1185,7 @@ public partial class WidgetViewModel
             notifySubscribers: false);
         _settingsService.SaveDebounced(
             notifySubscribers: false);
-        RebuildStackDisplayItems();
+        ApplyStackSettings();
     }
 
     public bool CreateManualStack(
@@ -1731,7 +1744,7 @@ public partial class WidgetViewModel
             notifySubscribers: false);
         _settingsService.SaveDebounced(
             notifySubscribers: false);
-        RebuildStackDisplayItems();
+        ApplyStackSettings();
     }
 
     private void PersistStackCustomizations()
@@ -1753,43 +1766,27 @@ public partial class WidgetViewModel
             notifySubscribers: false);
         _settingsService.SaveDebounced(
             notifySubscribers: false);
-        RebuildStackDisplayItems();
+        ApplyStackSettings();
     }
 
     private void PersistStackOverrides()
     {
         _settingsService.UpdateWidget(Config, notifySubscribers: false);
         ApplyStackSettings();
-        OnPropertyChanged(nameof(FileStacksFollowGlobalDefaults));
-        OnPropertyChanged(nameof(FileStacksEnabledFollowsGlobal));
-        OnPropertyChanged(nameof(FileStackGroupByFollowsGlobal));
-        OnPropertyChanged(nameof(FileStackThresholdFollowsGlobal));
-        OnPropertyChanged(nameof(FileStackOrderByFollowsGlobal));
-        OnPropertyChanged(nameof(FileStackOpenModeFollowsGlobal));
     }
 
     private void InitializeStacks()
     {
-        _fileStacksEnabled = WidgetFileStackSettings.ResolveEnabled(
-            Config,
-            _settingsService.Settings.FileStacksEnabled);
-        _fileStackGroupBy = WidgetFileStackSettings.ResolveGroupBy(
-            Config,
-            _settingsService.Settings.FileStackGroupBy);
-        _fileStackThreshold = WidgetFileStackSettings.ResolveThreshold(
-            Config,
-            _settingsService.Settings.FileStackThreshold);
-        _fileStackOrderBy = WidgetFileStackSettings.ResolveOrderBy(
-            Config,
-            _settingsService.Settings.FileStackOrderBy);
-        _fileStackOpenMode = WidgetFileStackSettings.ResolveOpenMode(
-            Config,
-            _settingsService.Settings.FileStackOpenMode);
-        _disabledStacks = WidgetFileStackSettings.GetDisabledStacks(Config);
-        _stackNameOverrides = WidgetFileStackSettings.GetStackNameOverrides(Config);
-        _stackOrder = WidgetFileStackSettings.GetStackOrder(Config);
-        _stackMemberOverrides =
-            WidgetFileStackSettings.GetStackMemberOverrides(Config);
+        WidgetStackSettingsSnapshot settings = WidgetStackSettingsSnapshot.Capture(
+            Config, _settingsService.Settings);
+        _appliedStackSettings = settings;
+        _fileStacksEnabled = settings.Enabled;
+        _fileStackGroupBy = settings.GroupBy;
+        _fileStackThreshold = settings.Threshold;
+        _fileStackOrderBy = settings.OrderBy;
+        _fileStackOpenMode = settings.OpenMode;
+        ApplyStackCustomizationSnapshot(settings);
+        _appliedStackLayoutMetrics = CaptureStackLayoutMetrics();
         Items.CollectionChanged += StackSourceItems_CollectionChanged;
         ScheduleStackDateBoundaryRefresh();
         QueueStackDisplayRebuild();
@@ -1813,6 +1810,14 @@ public partial class WidgetViewModel
 
     private void QueueStackDisplayRebuild()
     {
+        if (!UsesStackProjection)
+        {
+            // Disabled widgets expose Items directly. Source changes have no
+            // projection to invalidate; enabling builds from the current Items.
+            _hasBuiltStackDisplay = true;
+            return;
+        }
+
         _hasBuiltStackDisplay = false;
         if (_stackRebuildQueued)
         {
@@ -1844,29 +1849,20 @@ public partial class WidgetViewModel
 
     private void ApplyStackSettings()
     {
-        bool projectionWasEnabled = UsesStackProjection;
-        bool enabled = WidgetFileStackSettings.ResolveEnabled(
-            Config,
-            _settingsService.Settings.FileStacksEnabled);
-        string groupBy = WidgetFileStackSettings.ResolveGroupBy(
-            Config,
-            _settingsService.Settings.FileStackGroupBy);
-        int threshold = WidgetFileStackSettings.ResolveThreshold(
-            Config,
-            _settingsService.Settings.FileStackThreshold);
-        string orderBy = WidgetFileStackSettings.ResolveOrderBy(
-            Config,
-            _settingsService.Settings.FileStackOrderBy);
-        string openMode = WidgetFileStackSettings.ResolveOpenMode(
-            Config,
-            _settingsService.Settings.FileStackOpenMode);
-        var disabledStacks = WidgetFileStackSettings.GetDisabledStacks(Config);
-        var nameOverrides = WidgetFileStackSettings.GetStackNameOverrides(Config);
-        var stackOrder = WidgetFileStackSettings.GetStackOrder(Config);
-        var stackMemberOverrides =
-            WidgetFileStackSettings.GetStackMemberOverrides(Config);
+        // Layout has its own inputs (icon size, spacing and text scale).
+        // Updating it must not depend on an otherwise unrelated regroup.
+        RefreshStackLayoutMetrics();
+        WidgetStackSettingsSnapshot? previous = _appliedStackSettings;
+        if (previous?.MatchesInputs(Config, _settingsService.Settings) == true)
+        {
+            return;
+        }
 
-        if (projectionWasEnabled && !enabled)
+        WidgetStackSettingsSnapshot settings = WidgetStackSettingsSnapshot.Capture(
+            Config, _settingsService.Settings);
+        bool projectionWasEnabled = UsesStackProjection;
+        bool projectionChanged = previous is null || !previous.HasSameProjection(settings);
+        if (projectionWasEnabled && !settings.Enabled)
         {
             // A disabled projection exposes the raw Items collection. Flatten
             // the currently visible stack order first so switching the mode
@@ -1874,15 +1870,13 @@ public partial class WidgetViewModel
             SynchronizeItemsOrderFromStackProjection();
         }
 
-        FileStacksEnabled = enabled;
-        FileStackGroupBy = groupBy;
-        FileStackThreshold = threshold;
-        FileStackOrderBy = orderBy;
-        FileStackOpenMode = openMode;
-        _disabledStacks = disabledStacks;
-        _stackNameOverrides = nameOverrides;
-        _stackOrder = stackOrder;
-        _stackMemberOverrides = stackMemberOverrides;
+        FileStacksEnabled = settings.Enabled;
+        FileStackGroupBy = settings.GroupBy;
+        FileStackThreshold = settings.Threshold;
+        FileStackOrderBy = settings.OrderBy;
+        FileStackOpenMode = settings.OpenMode;
+        ApplyStackCustomizationSnapshot(settings);
+        _appliedStackSettings = settings;
         if (UsesStackPopover)
         {
             _expandedStackKey = null;
@@ -1893,20 +1887,61 @@ public partial class WidgetViewModel
             _expandedStackKey = null;
         }
 
-        RebuildStackDisplayItems();
-        ScheduleStackDateBoundaryRefresh();
+        if (projectionChanged)
+        {
+            RebuildStackDisplayItems();
+        }
+        if (previous is null || !previous.HasSameDateBoundarySchedule(settings))
+        {
+            ScheduleStackDateBoundaryRefresh();
+        }
         if (sourceChanged)
         {
             OnPropertyChanged(nameof(VisibleItems));
         }
 
-        OnPropertyChanged(nameof(FileStacksFollowGlobalDefaults));
-        OnPropertyChanged(nameof(FileStacksEnabledFollowsGlobal));
-        OnPropertyChanged(nameof(FileStackGroupByFollowsGlobal));
-        OnPropertyChanged(nameof(FileStackThresholdFollowsGlobal));
-        OnPropertyChanged(nameof(FileStackOrderByFollowsGlobal));
-        OnPropertyChanged(nameof(FileStackOpenModeFollowsGlobal));
-        OnPropertyChanged(nameof(HasDisabledStacks));
+        NotifyStackFollowGlobalChanges(previous?.FollowsGlobalFlags, settings.FollowsGlobalFlags);
+        if (previous is null || (previous.DisabledStacks.Count > 0) != HasDisabledStacks)
+        {
+            OnPropertyChanged(nameof(HasDisabledStacks));
+        }
+    }
+
+    private void ApplyStackCustomizationSnapshot(WidgetStackSettingsSnapshot settings)
+    {
+        // Customization commands edit these collections. The applied snapshot
+        // must retain its own values to detect those in-place mutations.
+        _disabledStacks = new HashSet<string>(settings.DisabledStacks, StringComparer.Ordinal);
+        _stackNameOverrides = new Dictionary<string, string>(settings.NameOverrides, StringComparer.Ordinal);
+        _stackOrder = [.. settings.StackOrder];
+        _stackMemberOverrides = settings.MemberOverrides.ToDictionary(
+            entry => entry.Key,
+            entry => entry.Value.ToList(),
+            StringComparer.Ordinal);
+    }
+
+    private void NotifyStackFollowGlobalChanges(int? previous, int current)
+    {
+        if (previous is null ||
+            (previous == WidgetStackSettingsSnapshot.AllFollowGlobalFlags) !=
+            (current == WidgetStackSettingsSnapshot.AllFollowGlobalFlags))
+        {
+            OnPropertyChanged(nameof(FileStacksFollowGlobalDefaults));
+        }
+
+        NotifyFlag(WidgetStackSettingsSnapshot.EnabledFollowsGlobalFlag, nameof(FileStacksEnabledFollowsGlobal));
+        NotifyFlag(WidgetStackSettingsSnapshot.GroupByFollowsGlobalFlag, nameof(FileStackGroupByFollowsGlobal));
+        NotifyFlag(WidgetStackSettingsSnapshot.ThresholdFollowsGlobalFlag, nameof(FileStackThresholdFollowsGlobal));
+        NotifyFlag(WidgetStackSettingsSnapshot.OrderByFollowsGlobalFlag, nameof(FileStackOrderByFollowsGlobal));
+        NotifyFlag(WidgetStackSettingsSnapshot.OpenModeFollowsGlobalFlag, nameof(FileStackOpenModeFollowsGlobal));
+
+        void NotifyFlag(int flag, string propertyName)
+        {
+            if (previous is null || ((previous.Value ^ current) & flag) != 0)
+            {
+                OnPropertyChanged(propertyName);
+            }
+        }
     }
 
     private void SynchronizeItemsOrderFromStackProjection()
@@ -1979,18 +2014,23 @@ public partial class WidgetViewModel
         // dispatcher callback does not repeat the same work after a group switch.
         _stackRebuildQueued = false;
         _hasBuiltStackDisplay = false;
-        PerformanceLogger.RecordStackProjectionRebuild();
-        foreach (var item in Items)
-        {
-            item.IsStackChild = false;
-        }
-
         if (!UsesStackProjection)
         {
-            _stackDisplayItems.Clear();
+            // Only a transition from an enabled projection needs cleanup.
+            // Repeated disabled refreshes neither scan Items nor reset a list.
+            if (_stackDisplayItems.Count > 0)
+            {
+                foreach (WidgetItem item in _stackDisplayItems)
+                {
+                    item.IsStackChild = false;
+                }
+                _stackDisplayItems.Clear();
+            }
             _hasBuiltStackDisplay = true;
             return;
         }
+
+        PerformanceLogger.RecordStackProjectionRebuild();
 
         IReadOnlyList<WidgetStackGroup> automaticGroups =
             FileStacksEnabled && _settingsService.Settings.FileStackAutoStacking
@@ -2018,6 +2058,7 @@ public partial class WidgetViewModel
         }
 
         var projected = new List<WidgetItem>();
+        HashSet<WidgetItem>? expandedMembers = null;
         foreach (StackDisplayUnit unit in
                  OrderDisplayUnits(BuildDisplayUnits(groups)))
         {
@@ -2041,9 +2082,16 @@ public partial class WidgetViewModel
 
             foreach (WidgetItem item in group.Items)
             {
-                item.IsStackChild = true;
+                (expandedMembers ??= new HashSet<WidgetItem>(ReferenceEqualityComparer.Instance)).Add(item);
                 projected.Add(item);
             }
+        }
+
+        foreach (WidgetItem item in Items)
+        {
+            // Retained expanded children keep their true value throughout a
+            // rebuild; false/true toggles would invalidate every child twice.
+            item.IsStackChild = expandedMembers?.Contains(item) == true;
         }
 
         ReconcileStackDisplayItems(projected);
@@ -2487,22 +2535,60 @@ public partial class WidgetViewModel
 
     private void RefreshStackLayoutMetrics()
     {
+        StackLayoutMetrics metrics = CaptureStackLayoutMetrics();
+        if (_appliedStackLayoutMetrics == metrics)
+        {
+            return;
+        }
+
+        _appliedStackLayoutMetrics = metrics;
+        if (!UsesStackProjection)
+        {
+            return;
+        }
+
         foreach (WidgetStackItem stack in _stackItems.Values)
         {
             stack.UpdateLayoutMetrics(
-                IconTileWidth,
-                IconTileHeight,
-                IconTileMargin,
-                IconTilePadding,
-                IconImageSize,
-                Math.Clamp(Math.Round(IconImageSize * 0.76), 14, IconImageSize),
-                IconLabelMaxWidth,
-                IconLabelFontSize,
-                ListItemMargin,
-                ListItemPadding,
-                ListIconSize);
+                metrics.TileWidth,
+                metrics.TileHeight,
+                metrics.TileMargin,
+                metrics.TilePadding,
+                metrics.PreviewSize,
+                metrics.PreviewItemSize,
+                metrics.LabelMaxWidth,
+                metrics.LabelFontSize,
+                metrics.ListMargin,
+                metrics.ListPadding,
+                metrics.ListIconSize);
         }
     }
+
+    private StackLayoutMetrics CaptureStackLayoutMetrics() => new(
+        IconTileWidth,
+        IconTileHeight,
+        IconTileMargin,
+        IconTilePadding,
+        IconImageSize,
+        Math.Clamp(Math.Round(IconImageSize * 0.76), 14, IconImageSize),
+        IconLabelMaxWidth,
+        IconLabelFontSize,
+        ListItemMargin,
+        ListItemPadding,
+        ListIconSize);
+
+    private readonly record struct StackLayoutMetrics(
+        double TileWidth,
+        double TileHeight,
+        Microsoft.UI.Xaml.Thickness TileMargin,
+        Microsoft.UI.Xaml.Thickness TilePadding,
+        double PreviewSize,
+        double PreviewItemSize,
+        double LabelMaxWidth,
+        double LabelFontSize,
+        Microsoft.UI.Xaml.Thickness ListMargin,
+        Microsoft.UI.Xaml.Thickness ListPadding,
+        double ListIconSize);
 
     private void ReconcileStackDisplayItems(IReadOnlyList<WidgetItem> desired)
     {
@@ -2558,18 +2644,21 @@ public partial class WidgetViewModel
 
     private void ScheduleStackDateBoundaryRefresh()
     {
-        _stackDateBoundaryTimer ??= _dispatcherQueue.CreateTimer();
-        _stackDateBoundaryTimer.Stop();
-        _stackDateBoundaryTimer.Tick -= StackDateBoundaryTimer_Tick;
+        if (_stackDateBoundaryTimer is not null)
+        {
+            _stackDateBoundaryTimer.Stop();
+            _stackDateBoundaryTimer.Tick -= StackDateBoundaryTimer_Tick;
+        }
 
         bool usesDateGrouping = FileStackGroupBy is
             SettingsService.FileStackGroupByDateAdded or
             SettingsService.FileStackGroupByDateModified;
-        if (!FileStacksEnabled || !usesDateGrouping)
+        if (!FileStacksEnabled || !_settingsService.Settings.FileWidget.FileStackAutoStacking || !usesDateGrouping)
         {
             return;
         }
 
+        _stackDateBoundaryTimer ??= _dispatcherQueue.CreateTimer();
         DateTime now = DateTime.Now;
         _stackDateBoundaryTimer.Interval = now.Date.AddDays(1).AddSeconds(1) - now;
         _stackDateBoundaryTimer.IsRepeating = false;

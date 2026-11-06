@@ -2036,8 +2036,9 @@ public sealed partial class FileSurfaceContent
             // directly so it can switch between the inline and popover
             // compositions. That local value does not get replaced by a
             // binding notification when a stack grows. Reapply the preview
-            // layout as soon as the stack publishes its new member list.
-            if (e.PropertyName != nameof(WidgetStackItem.Members) ||
+            // layout when members or the three preview geometry inputs change.
+            // Layout no longer relies on a redundant Members notification.
+            if (!RequiresStackFolderPreviewRefresh(e.PropertyName) ||
                 border.XamlRoot is null)
             {
                 return;
@@ -2049,6 +2050,12 @@ public sealed partial class FileSurfaceContent
         stack.PropertyChanged += handler;
         _stackSurfacePropertyChangedHandlers[border] = (stack, handler);
     }
+
+    internal static bool RequiresStackFolderPreviewRefresh(string? propertyName) =>
+        propertyName is nameof(WidgetStackItem.Members) or
+            nameof(WidgetStackItem.PreviewSize) or
+            nameof(WidgetStackItem.PreviewItemSize) or
+            nameof(WidgetStackItem.ListIconSize);
 
     private void UnsubscribeStackSurfacePropertyChanges(Border border)
     {
