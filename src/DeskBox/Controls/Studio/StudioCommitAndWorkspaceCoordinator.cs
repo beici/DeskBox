@@ -1316,7 +1316,7 @@ internal sealed class StudioCommitAndWorkspaceCoordinator : IDisposable
 
         PendingStudioCommit? retryReceipt = _pendingCommit is { ResolvedWidgetId: not null } pending &&
             pending.Snapshot.Epoch == _session.CommitEpoch &&
-            (pending.CommitSource is "manual" or "ai") &&
+            (pending.CommitSource is "manual" or "ai" or "agent-stage") &&
             _session.IsCommitSnapshotCurrent(pending.Snapshot, pending.ResolvedWidgetId)
                 ? pending
                 : null;
@@ -1331,7 +1331,7 @@ internal sealed class StudioCommitAndWorkspaceCoordinator : IDisposable
         // 这样校验、stageId 一次性消费与审计都留在同一条写入路径上。
         string? stagedId = _session.PendingAgentStageId;
         string? abandonedStageId = retryReceipt?.AgentStageId;
-        if (!string.IsNullOrWhiteSpace(stagedId))
+        if (!string.IsNullOrWhiteSpace(stagedId) && retryReceipt is null)
         {
             if (string.Equals(json, _session.PendingAgentStageManifest, StringComparison.Ordinal))
             {
@@ -1712,13 +1712,22 @@ internal sealed class StudioCommitAndWorkspaceCoordinator : IDisposable
             _session.IsExternalImportSession = false;
             _shell.UpdateWindowTitle();
 
-            PendingStudioCommit receipt = _pendingCommit with { ResolvedWidgetId = resolvedWidgetId };
+            // The bridge has consumed the stage. Clear the pending-stage marker before
+            // local persistence so a later retry cannot submit the same stage again.
+            StudioCommitSnapshot committedSnapshot = snapshot with { PendingAgentStageId = null };
+            _session.PendingAgentStageId = null;
+            _session.PendingAgentStageManifest = null;
+            PendingStudioCommit receipt = _pendingCommit with
+            {
+                Snapshot = committedSnapshot,
+                ResolvedWidgetId = resolvedWidgetId
+            };
             _pendingCommit = receipt;
-            await _session.PersistCommitOverridesAsync(resolvedWidgetId, snapshot, _shell);
+            await _session.PersistCommitOverridesAsync(resolvedWidgetId, committedSnapshot, _shell);
             await CompleteAcknowledgedCommitAsync(
                 lease,
                 receipt,
-                snapshot.ManifestJson,
+                committedSnapshot.ManifestJson,
                 closeAfterCommit: _session.Page != StudioPage.Preview,
                 onAcknowledged: () => commitAcknowledged = true);
 
