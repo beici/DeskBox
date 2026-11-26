@@ -116,6 +116,61 @@ public sealed class GlanceWidgetStoreTests : IDisposable
         Assert.True(second.ShowTime);
     }
 
+    [Fact]
+    public async Task UpdateAsync_WhenDelegateThrows_KeepsCommittedSnapshot()
+    {
+        var store = new GlanceWidgetStore(_tempRoot);
+        await store.SaveAsync(new GlanceWidgetData { TimeScale = 1.0 });
+        string committedJson = await File.ReadAllTextAsync(store.StorePath);
+        int changeCount = 0;
+        store.Changed += (_, _) => changeCount++;
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => store.UpdateAsync(data =>
+        {
+            data.TimeScale = 1.35;
+            data.LocalImagePaths.Add("uncommitted-image.jpg");
+            throw new InvalidOperationException("update rejected");
+        }));
+
+        GlanceWidgetData reloaded = await store.LoadAsync();
+        Assert.Equal(1.0, reloaded.TimeScale);
+        Assert.Empty(reloaded.LocalImagePaths);
+        Assert.Equal(committedJson, await File.ReadAllTextAsync(store.StorePath));
+        Assert.Equal(0, changeCount);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DirectWrite_WhenPersistenceFails_KeepsCommittedSnapshot(bool useUpdate)
+    {
+        var store = new GlanceWidgetStore(_tempRoot);
+        await store.SaveAsync(new GlanceWidgetData { TimeScale = 1.0 });
+        string committedJson = await File.ReadAllTextAsync(store.StorePath);
+        int changeCount = 0;
+        store.Changed += (_, _) => changeCount++;
+
+        // Permit the version probe/read, but deny both replacement and the
+        // persistence layer's in-place write fallback.
+        using (var heldFile = new FileStream(
+                   store.StorePath, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            await Assert.ThrowsAnyAsync<IOException>(() => useUpdate
+                ? store.UpdateAsync(data => data.TimeScale = 1.35)
+                : store.SaveAsync(new GlanceWidgetData { TimeScale = 1.35 }));
+        }
+
+        Assert.Equal(1.0, (await store.LoadAsync()).TimeScale);
+        Assert.Equal(committedJson, await File.ReadAllTextAsync(store.StorePath));
+        Assert.Equal(0, changeCount);
+
+        // A later valid update must not commit the failed draft implicitly.
+        await store.UpdateAsync(data => data.ShowWeekday = false);
+        GlanceWidgetData afterRetry = await new GlanceWidgetStore(_tempRoot).LoadAsync();
+        Assert.Equal(1.0, afterRetry.TimeScale);
+        Assert.False(afterRetry.ShowWeekday);
+    }
+
     [Theory]
     [InlineData(0d)]
     [InlineData(10d / 60d)]

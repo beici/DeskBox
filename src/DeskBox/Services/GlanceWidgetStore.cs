@@ -225,9 +225,9 @@ public sealed class GlanceWidgetStore
                 nameof(GlanceWidgetStore));
             EnsureWritable(data.Version);
 
-            _cached = Normalize(Clone(data));
-            _cached.Version = GlanceWidgetData.CurrentVersion;
-            await PersistLockedAsync();
+            GlanceWidgetData draft = Normalize(Clone(data));
+            draft.Version = GlanceWidgetData.CurrentVersion;
+            await PersistLockedAsync(draft);
         }
         finally
         {
@@ -252,10 +252,11 @@ public sealed class GlanceWidgetStore
                 nameof(GlanceWidgetStore));
             EnsureWritable(_cached.Version);
 
-            update(_cached);
-            _cached = Normalize(_cached);
-            _cached.Version = GlanceWidgetData.CurrentVersion;
-            await PersistLockedAsync();
+            GlanceWidgetData draft = Clone(_cached);
+            update(draft);
+            draft = Normalize(draft);
+            draft.Version = GlanceWidgetData.CurrentVersion;
+            await PersistLockedAsync(draft);
         }
         finally
         {
@@ -353,12 +354,15 @@ public sealed class GlanceWidgetStore
         }
     }
 
-    private async Task PersistLockedAsync()
+    private async Task PersistLockedAsync(GlanceWidgetData draft)
     {
         string json = JsonSerializer.Serialize(
-            _cached,
+            draft,
             GlancePreferencesJsonContext.Default.Preferences);
         await ResilientJsonStore.SaveAsync(_storePath, json);
+        // Publish only committed state; a failed update delegate or write
+        // must leave subsequent readers on the previous snapshot.
+        _cached = draft;
         _cachedStamp = ReadFileStamp(_storePath);
     }
 
