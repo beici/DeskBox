@@ -108,6 +108,7 @@ public sealed class CustomWidgetWeatherSource
 
     private readonly WeatherService _weatherService;
     private readonly SettingsService? _settingsService;
+    private readonly object _geoCacheWriteGate = new();
     private readonly ConcurrentDictionary<string, GeoCacheEntry> _geoCache =
         new(StringComparer.OrdinalIgnoreCase);
 
@@ -389,26 +390,29 @@ public sealed class CustomWidgetWeatherSource
 
     private void RecordBoundedGeoCache(string cacheKey, double lat, double lon, string resolvedName)
     {
-        if (!_geoCache.ContainsKey(cacheKey) && _geoCache.Count >= MaxGeoCacheEntries)
+        lock (_geoCacheWriteGate)
         {
-            string? oldestKey = null;
-            long oldestTicks = long.MaxValue;
-            foreach ((string key, GeoCacheEntry entry) in _geoCache)
+            if (!_geoCache.ContainsKey(cacheKey) && _geoCache.Count >= MaxGeoCacheEntries)
             {
-                if (entry.CachedAtUtcTicks < oldestTicks)
+                string? oldestKey = null;
+                long oldestTicks = long.MaxValue;
+                foreach ((string key, GeoCacheEntry entry) in _geoCache)
                 {
-                    oldestTicks = entry.CachedAtUtcTicks;
-                    oldestKey = key;
+                    if (entry.CachedAtUtcTicks < oldestTicks)
+                    {
+                        oldestTicks = entry.CachedAtUtcTicks;
+                        oldestKey = key;
+                    }
+                }
+
+                if (oldestKey is not null)
+                {
+                    _geoCache.TryRemove(oldestKey, out _);
                 }
             }
 
-            if (oldestKey is not null)
-            {
-                _geoCache.TryRemove(oldestKey, out _);
-            }
+            _geoCache[cacheKey] = new GeoCacheEntry(lat, lon, resolvedName, DateTimeOffset.UtcNow.UtcTicks);
         }
-
-        _geoCache[cacheKey] = new GeoCacheEntry(lat, lon, resolvedName, DateTimeOffset.UtcNow.UtcTicks);
     }
 
     private static string FormatClockPart(string? isoTime)
