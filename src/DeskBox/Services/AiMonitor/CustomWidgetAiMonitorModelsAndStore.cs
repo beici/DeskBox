@@ -1491,6 +1491,11 @@ public sealed class CustomWidgetAiMonitorSource
                     culture);
 
                 CustomWidgetAiProviderSnapshot[] cloudResults = await Task.WhenAll(cloudTasks);
+                if (Interlocked.Read(ref _configMutationGeneration) != startGen)
+                {
+                    return _latest;
+                }
+
                 if (shouldFetchCloud &&
                     cloudResults.Any(static cp => cp.IsConfigured && cp.ErrorMessage is null))
                 {
@@ -1500,6 +1505,11 @@ public sealed class CustomWidgetAiMonitorSource
                 DateOnly localToday = DateOnly.FromDateTime(now.ToLocalTime().DateTime);
                 for (int i = 0; i < cloudResults.Length; i++)
                 {
+                    if (Interlocked.Read(ref _configMutationGeneration) != startGen)
+                    {
+                        return _latest;
+                    }
+
                     CustomWidgetAiProviderSnapshot cp = cloudResults[i];
                     if (cp.BillingKind == AiProviderBillingKind.WalletBalance &&
                         cp.HasLiveData &&
@@ -1517,6 +1527,11 @@ public sealed class CustomWidgetAiMonitorSource
                         }
                     }
                 }
+                if (Interlocked.Read(ref _configMutationGeneration) != startGen)
+                {
+                    return _latest;
+                }
+
                 CustomWidgetAiWalletLedger.Shared.FlushIfDirty();
 
                 IReadOnlyDictionary<DateOnly, double> walletDailyUsd =
@@ -1550,6 +1565,11 @@ public sealed class CustomWidgetAiMonitorSource
                     LocalSummary: localSummary,
                     UpdatedAt: now);
 
+                if (Interlocked.Read(ref _configMutationGeneration) != startGen)
+                {
+                    return _latest;
+                }
+
                 if (_subscribers.IsEmpty)
                 {
                     _claudeCache.Clear();
@@ -1557,8 +1577,16 @@ public sealed class CustomWidgetAiMonitorSource
                     _geminiCache.Clear();
                 }
 
+                if (Interlocked.Read(ref _configMutationGeneration) != startGen)
+                {
+                    return _latest;
+                }
+
                 _latest = snapshot;
-                SnapshotUpdated?.Invoke(snapshot);
+                if (Interlocked.Read(ref _configMutationGeneration) == startGen)
+                {
+                    SnapshotUpdated?.Invoke(snapshot);
+                }
                 return snapshot;
             });
         }
