@@ -13,21 +13,6 @@
     <DeskBoxAotAudit Condition="'$(DeskBoxAotAudit)' == ''">false</DeskBoxAotAudit>
   </PropertyGroup>
 
-  <!--
-    Mirror the audit-profile switches of the main project so the contract
-    library keeps the same JSON reflection and trimming discipline
-    (pinned by AotPublishContractTests).
-  -->
-  <PropertyGroup Condition="'$(DeskBoxAotAudit)' == 'true'">
-    <PublishAot>true</PublishAot>
-    <SelfContained>true</SelfContained>
-    <PublishSingleFile>false</PublishSingleFile>
-    <PublishTrimmed>true</PublishTrimmed>
-    <SuppressTrimAnalysisWarnings>false</SuppressTrimAnalysisWarnings>
-    <TrimmerSingleWarn>false</TrimmerSingleWarn>
-    <JsonSerializerIsReflectionEnabledByDefault>false</JsonSerializerIsReflectionEnabledByDefault>
-  </PropertyGroup>
-
   <ItemGroup>
     <!--
       Kept in lockstep with the app project (DeskBox.csproj): the contract
