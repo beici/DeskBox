@@ -661,6 +661,32 @@ public sealed class InstallerUninstallContractTests
     }
 
     [Fact]
+    public void Uninstall_RequiresAnExplicitStrictRootBeforeDestructiveCleanup()
+    {
+        string uninstall = ReadRepositoryFile("installer/DeskBox.Uninstall.iss");
+        string parser = ReadRepositoryFile("installer/DeskBox.StrictSettingsJson.iss");
+        string readRoot = ExtractProcedureBody(uninstall, "function TryGetManagedStorageRootPath(");
+
+        Assert.Contains("LoadCleanupSettingsJson(SettingsPath, Json)", readRoot, StringComparison.Ordinal);
+        Assert.Contains("TryReadCleanupManagedStorageRoot(Json, ConfiguredPath)", readRoot, StringComparison.Ordinal);
+        Assert.Contains("IsCleanupManagedStoragePath(ConfiguredPath)", readRoot, StringComparison.Ordinal);
+        Assert.DoesNotContain("GetManagedStorageRootPath;", readRoot, StringComparison.Ordinal);
+        Assert.DoesNotContain("DeskBoxDefaultManagedStorageRootPath", readRoot, StringComparison.Ordinal);
+        Assert.DoesNotContain("LoadStringFromFile", readRoot, StringComparison.Ordinal);
+        Assert.Contains("DeskBoxInvalidUtf8MustFail", parser, StringComparison.Ordinal);
+        Assert.Contains("DeskBoxCleanupJsonMaxDepth", parser, StringComparison.Ordinal);
+        Assert.Contains("if RootSeen then", parser, StringComparison.Ordinal);
+        Assert.Contains("Position <= Length(Json)", parser, StringComparison.Ordinal);
+
+        string cleanup = ExtractProcedureBody(uninstall, "procedure RemoveDeskBoxDataDirectories;");
+        Assert.Contains("ManagedStorageRootKnown := TryGetManagedStorageRootPath(ManagedStoragePath)", cleanup, StringComparison.Ordinal);
+        Assert.Contains("if not ManagedStorageRootKnown then", cleanup, StringComparison.Ordinal);
+        Assert.Contains("else if PathsOverlap(TemporaryPath, ManagedStoragePath) then", cleanup, StringComparison.Ordinal);
+        Assert.Contains("if PathsOverlap(AppDataPath, ManagedStoragePath) then", cleanup, StringComparison.Ordinal);
+        Assert.Contains("if PathsOverlap(RecoveryPath, ManagedStoragePath) then", cleanup, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void DirectInstaller_InstallationScript_CompilesAndEvaluatesDiscoveryRules()
     {
         string? isccPath = TryFindInnoSetupCompiler();
@@ -765,6 +791,12 @@ public sealed class InstallerUninstallContractTests
             string probeScriptPath = Path.Combine(tempRoot, "DiscoveryProbe.iss");
             string probeOutputDir = Path.Combine(tempRoot, "probe");
             Directory.CreateDirectory(probeOutputDir);
+            File.WriteAllBytes(Path.Combine(tempRoot, "invalid-utf8.json"), [0xFF, 0xFE, 0x7B, 0x7D]);
+            File.WriteAllText(Path.Combine(tempRoot, "empty-settings.json"), string.Empty);
+            File.WriteAllText(
+                Path.Combine(tempRoot, "valid-settings.json"),
+                "{\"defaultManagedStorageRootPath\":\"C:\\\\Data\"}",
+                new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
 
             File.WriteAllText(
                 probeScriptPath,
@@ -814,10 +846,67 @@ public sealed class InstallerUninstallContractTests
                     Log('PROBE:' + Tag + '=0');
                 end;
 
+                // Executes the production Pascal parser rather than a C# copy.
+                // No actual cleanup or installation is invoked by these cases.
+                procedure LogCleanupRootCase(Tag: string; Json: string; ExpectedKnown: Boolean; ExpectedRoot: string);
+                var
+                  Root: string;
+                  Known: Boolean;
+                begin
+                  Known := TryReadCleanupManagedStorageRoot(Json, Root);
+                  if Known then
+                    Known := IsCleanupManagedStoragePath(Root);
+                  LogBool('ROOT_' + Tag,
+                    (Known = ExpectedKnown) and ((not Known) or (Root = ExpectedRoot)));
+                end;
+
                 function InitializeSetup: Boolean;
                 var
-                  SelfExePath: string;
+                  SelfExePath, SettingsJson, DeepJson: string;
+                  DepthIndex: Integer;
                 begin
+                  LogCleanupRootCase('VALID', '{"defaultManagedStorageRootPath":"C:\\Data"}', True, 'C:\Data');
+                  LogCleanupRootCase('EMPTY', '', False, '');
+                  LogCleanupRootCase('MISSING', '{}', False, '');
+                  LogCleanupRootCase('NULL', '{"defaultManagedStorageRootPath":null}', False, '');
+                  LogCleanupRootCase('NUMBER', '{"defaultManagedStorageRootPath":123}', False, '');
+                  LogCleanupRootCase('EMPTY_ROOT', '{"defaultManagedStorageRootPath":""}', False, '');
+                  LogCleanupRootCase('TRUNCATED_BEFORE', '{"other":1', False, '');
+                  LogCleanupRootCase('TRUNCATED_AFTER', '{"defaultManagedStorageRootPath":"C:\\Data"', False, '');
+                  LogCleanupRootCase('GARBAGE', '{"defaultManagedStorageRootPath":"C:\\Data"}x', False, '');
+                  LogCleanupRootCase('NESTED_ONLY', '{"nested":{"defaultManagedStorageRootPath":"C:\\Data"}' + '}', False, '');
+                  LogCleanupRootCase('DUPLICATE', '{"defaultManagedStorageRootPath":"C:\\Data","defaultManagedStorageRootPath":"D:\\Data"}', False, '');
+                  LogCleanupRootCase('ESCAPED_DUPLICATE', '{"defaultManagedStorageRootPath":"C:\\Data","default\u004danagedStorageRootPath":"D:\\Data"}', False, '');
+                  LogCleanupRootCase('ESCAPED_KEY', '{"default\u004danagedStorageRootPath":"C:\\Data"}', True, 'C:\Data');
+                  LogCleanupRootCase('ESCAPED_PATH', '{"defaultManagedStorageRootPath":"C:\\Data\u005cFiles"}', True, 'C:\Data\Files');
+                  LogCleanupRootCase('BAD_ESCAPE', '{"defaultManagedStorageRootPath":"C:\qData"}', False, '');
+                  LogCleanupRootCase('BAD_SURROGATE', '{"defaultManagedStorageRootPath":"C:\\\ud800"}', False, '');
+                  LogCleanupRootCase('VALID_SURROGATE', '{"defaultManagedStorageRootPath":"C:\\\ud83d\ude00"}', True, 'C:\' + Chr($D83D) + Chr($DE00));
+                  LogCleanupRootCase('BAD_HEX', '{"defaultManagedStorageRootPath":"C:\\\u00zz"}', False, '');
+                  LogCleanupRootCase('RAW_CONTROL', '{"defaultManagedStorageRootPath":"C:\\Data' + #1 + '"}', False, '');
+                  LogCleanupRootCase('TRAILING_COMMA', '{"defaultManagedStorageRootPath":"C:\\Data",}', False, '');
+                  LogCleanupRootCase('ARRAY_COMMA', '{"defaultManagedStorageRootPath":"C:\\Data","other":[1,]}', False, '');
+                  LogCleanupRootCase('LEADING_ZERO', '{"defaultManagedStorageRootPath":"C:\\Data","other":01}', False, '');
+                  LogCleanupRootCase('BAD_EXPONENT', '{"defaultManagedStorageRootPath":"C:\\Data","other":1e}', False, '');
+                  LogCleanupRootCase('OTHER_TYPES', '{"defaultManagedStorageRootPath":"C:\\Data","other":[true,false,null,-1.25e+3,{"x":"value"}]}', True, 'C:\Data');
+                  LogCleanupRootCase('RELATIVE', '{"defaultManagedStorageRootPath":"Data"}', False, '');
+                  LogCleanupRootCase('BAD_DRIVE', '{"defaultManagedStorageRootPath":"1:\\Data"}', False, '');
+                  LogCleanupRootCase('TRAILING_DOT', '{"defaultManagedStorageRootPath":"C:\\DeskBox.\\Data"}', False, '');
+                  LogCleanupRootCase('ENVIRONMENT_ROOT', '{"defaultManagedStorageRootPath":"C:\\Users\\%USERNAME%\\AppData\\Local\\DeskBox\\Files"}', False, '');
+                  LogCleanupRootCase('LITERAL_BRACE', '{"defaultManagedStorageRootPath":"C:\\{Folder}\\Data"}', True, 'C:\{Folder}\Data');
+                  DeepJson := '{"defaultManagedStorageRootPath":"C:\\Data","other":';
+                  for DepthIndex := 1 to 65 do DeepJson := DeepJson + '[';
+                  DeepJson := DeepJson + '0';
+                  for DepthIndex := 1 to 65 do DeepJson := DeepJson + ']';
+                  DeepJson := DeepJson + '}';
+                  LogCleanupRootCase('EXCESS_DEPTH', DeepJson, False, '');
+                  LogBool('ROOT_APPDATA_OVERLAP', PathsOverlap(ExpandConstant(DeskBoxAppDataRootPath), ExpandConstant(DeskBoxAppDataRootPath) + '\Files'));
+                  LogBool('ROOT_TEMP_OVERLAP', PathsOverlap(ExpandConstant(DeskBoxTemporaryRootPath), ExpandConstant(DeskBoxTemporaryRootPath) + '\Files'));
+                  LogBool('ROOT_RECOVERY_OVERLAP', PathsOverlap(ExpandConstant(DeskBoxRecoveryRootPath), ExpandConstant(DeskBoxRecoveryRootPath) + '\Files'));
+                  LogBool('ROOT_INVALID_UTF8', not LoadCleanupSettingsJson('{{tempRoot}}\invalid-utf8.json', SettingsJson));
+                  LogBool('ROOT_EMPTY_FILE', not LoadCleanupSettingsJson('{{tempRoot}}\empty-settings.json', SettingsJson));
+                  LogBool('ROOT_VALID_UTF8_BOM', LoadCleanupSettingsJson('{{tempRoot}}\valid-settings.json', SettingsJson));
+                  LogCleanupRootCase('LOADED_UTF8_BOM', SettingsJson, True, 'C:\Data');
                   Log('PROBE:BRACE=' + NormalizeDirPath('C:\Portable\{LiteralBrace}\DeskBox\'));
                   Log('PROBE:UNQUOTE_SPACE=' + UnquoteExecutablePath('C:\Program Files\DeskBox\DeskBox.exe'));
                   Log('PROBE:UNQUOTE_QUOTED=' + UnquoteExecutablePath('"C:\Users\Test User\Desktop\DeskBox\DeskBox.exe"'));
@@ -891,6 +980,20 @@ public sealed class InstallerUninstallContractTests
             Assert.True(process.WaitForExit(15000), "Discovery probe installer timed out.");
 
             string log = File.ReadAllText(probeLogPath);
+            foreach (string rootCase in new[]
+                     {
+                         "VALID", "EMPTY", "MISSING", "NULL", "NUMBER", "EMPTY_ROOT",
+                         "TRUNCATED_BEFORE", "TRUNCATED_AFTER", "GARBAGE", "NESTED_ONLY",
+                         "DUPLICATE", "ESCAPED_DUPLICATE", "ESCAPED_KEY", "ESCAPED_PATH",
+                         "BAD_ESCAPE", "BAD_SURROGATE", "VALID_SURROGATE", "BAD_HEX", "RAW_CONTROL",
+                         "TRAILING_COMMA", "ARRAY_COMMA", "EXCESS_DEPTH",
+                         "LEADING_ZERO", "BAD_EXPONENT", "OTHER_TYPES", "RELATIVE", "BAD_DRIVE",
+                         "TRAILING_DOT", "ENVIRONMENT_ROOT", "LITERAL_BRACE", "APPDATA_OVERLAP", "TEMP_OVERLAP",
+                         "RECOVERY_OVERLAP", "INVALID_UTF8", "EMPTY_FILE", "VALID_UTF8_BOM", "LOADED_UTF8_BOM"
+                     })
+            {
+                Assert.Contains($"PROBE:ROOT_{rootCase}=1", log, StringComparison.Ordinal);
+            }
             Assert.Contains(@"PROBE:BRACE=C:\Portable\{LiteralBrace}\DeskBox", log, StringComparison.Ordinal);
             Assert.Contains(@"PROBE:UNQUOTE_SPACE=C:\Program Files\DeskBox\DeskBox.exe", log, StringComparison.Ordinal);
             Assert.Contains(@"PROBE:UNQUOTE_QUOTED=C:\Users\Test User\Desktop\DeskBox\DeskBox.exe", log, StringComparison.Ordinal);

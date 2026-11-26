@@ -1145,7 +1145,9 @@ var
   SegmentCount, Index, Start: Integer;
 begin
   Result := '';
-  Text := Trim(ExpandConstant(Value));
+  // Callers pass already-expanded absolute paths. User folder names may
+  // contain literal braces and must never be interpreted as Inno constants.
+  Text := Trim(Value);
   StringChangeEx(Text, '/', '\', True);
   if (Length(Text) < 3) or (Text[2] <> ':') or (Text[3] <> '\') then
     Exit;
@@ -1217,15 +1219,58 @@ begin
     CanonicalPathContains(RightCanonical, LeftCanonical);
 end;
 
-// Reports whether the managed storage root is known well enough to compare
-// against the purge targets. A missing or unreadable settings file leaves the
-// real root unknown, and a configured value that does not reduce to an
-// absolute drive path cannot be matched by the containment checks either;
-// both cases must fail closed so no user content is deleted.
+#include "DeskBox.StrictSettingsJson.iss"
+
+function IsCleanupManagedStoragePath(Value: string): Boolean;
+var
+  Text, Segment: string;
+  Index, Start: Integer;
+begin
+  Result := False;
+  Text := Trim(Value);
+  StringChangeEx(Text, '/', '\', True);
+  // The application expands environment variables before using this path.
+  // A literal comparison cannot prove where such a root resolves.
+  if Pos('%', Text) > 0 then
+    Exit;
+  if Length(Text) < 3 then
+    Exit;
+  if not (((Text[1] >= 'A') and (Text[1] <= 'Z')) or
+          ((Text[1] >= 'a') and (Text[1] <= 'z'))) then
+    Exit;
+  if (Text[2] <> ':') or (Text[3] <> '\') then
+    Exit;
+  Start := 4;
+  for Index := 4 to Length(Text) + 1 do
+  begin
+    if Index <= Length(Text) then
+    begin
+      if (Ord(Text[Index]) < 32) or (Pos(Text[Index], '<>:"|?*') > 0) then
+        Exit;
+    end;
+    if (Index > Length(Text)) or (Text[Index] = '\') then
+    begin
+      Segment := Copy(Text, Start, Index - Start);
+      Start := Index + 1;
+      // Win32 normalizes trailing dots/spaces, so accepting those spellings
+      // would let the lexical overlap check miss the real directory.
+      if (Segment <> '') and (Segment <> '.') and (Segment <> '..') then
+      begin
+        if (Segment[Length(Segment)] = '.') or (Segment[Length(Segment)] = ' ') then
+          Exit;
+      end;
+    end;
+  end;
+  Result := CanonicalizeDrivePath(Text) <> '';
+end;
+
+// Only a complete strict document with an explicit valid root authorizes
+// deletion. Missing/empty/unsupported values are unknown, including legacy
+// documents without the field; retaining application data is safer than
+// guessing a default that could hide user files inside a purge target.
 function TryGetManagedStorageRootPath(var ManagedStoragePath: string): Boolean;
 var
-  SettingsPath: string;
-  Json: AnsiString;
+  SettingsPath, Json, ConfiguredPath: string;
 begin
   Result := False;
   ManagedStoragePath := '';
@@ -1234,16 +1279,13 @@ begin
   if not FileExists(SettingsPath) then
     Exit;
 
-  if not LoadStringFromFile(SettingsPath, Json) then
+  if not LoadCleanupSettingsJson(SettingsPath, Json) then
     Exit;
-
-  ManagedStoragePath := GetManagedStorageRootPath;
-  if CanonicalizeDrivePath(ManagedStoragePath) = '' then
-  begin
-    ManagedStoragePath := '';
+  if not TryReadCleanupManagedStorageRoot(Json, ConfiguredPath) then
     Exit;
-  end;
-
+  if not IsCleanupManagedStoragePath(ConfiguredPath) then
+    Exit;
+  ManagedStoragePath := Trim(ConfiguredPath);
   Result := True;
 end;
 
