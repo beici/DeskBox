@@ -128,7 +128,6 @@ internal sealed class DisplayIdentifyOverlayWindow
         catch (Exception ex) when (
             ex is COMException or InvalidOperationException or ArgumentException)
         {
-            _closed = true;
             CloseWindowQuietly();
             App.Log($"[Displays] Identify overlay failed to place on monitor: {ex.Message}");
             return;

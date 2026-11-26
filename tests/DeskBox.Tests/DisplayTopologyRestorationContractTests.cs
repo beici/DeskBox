@@ -3,6 +3,20 @@ namespace DeskBox.Tests;
 public sealed class DisplayTopologyRestorationContractTests
 {
     [Fact]
+    public void IdentifyPlacementFailure_DelegatesClosedStateToUnifiedCleanup()
+    {
+        string source = File.ReadAllText(GetRepoFile(
+            "src/DeskBox/Views/DisplayIdentifyOverlayWindow.cs"));
+        string constructor = ExtractMethod(source, "private DisplayIdentifyOverlayWindow(");
+        int failureStart = constructor.IndexOf("catch (Exception ex)", StringComparison.Ordinal);
+        Assert.True(failureStart >= 0);
+        string placementFailure = constructor[failureStart..];
+
+        Assert.Contains("CloseWindowQuietly();", placementFailure, StringComparison.Ordinal);
+        Assert.DoesNotContain("_closed = true", placementFailure, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void AutomaticDisplayRestore_DoesNotFeedPhysicalBoundsBackIntoConfig()
     {
         string source = File.ReadAllText(GetRepoFile(
