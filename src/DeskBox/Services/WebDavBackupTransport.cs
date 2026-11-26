@@ -24,6 +24,8 @@ internal sealed class WebDavBackupTransport : ICloudBackupTransport
     }
 
     private const int MaxRedirects = 3;
+    private const int MaxPropfindResponseBytes = 4 * 1024 * 1024;
+    private const int MaxPropfindResponseItems = 4_096;
     private static readonly TimeSpan DefaultMetadataTimeout = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan TransferTimeout = TimeSpan.FromMinutes(5);
 
@@ -116,7 +118,7 @@ internal sealed class WebDavBackupTransport : ICloudBackupTransport
                         return request;
                     },
                     ResolveCollectionUri(string.Empty),
-                    HttpCompletionOption.ResponseContentRead,
+                    HttpCompletionOption.ResponseHeadersRead,
                     token).ConfigureAwait(false);
                 using (response)
                 {
@@ -172,7 +174,7 @@ internal sealed class WebDavBackupTransport : ICloudBackupTransport
                     (HttpResponseMessage response, _) = await SendWithRedirectsAsync(
                         uri => BuildRequest(s_mkcol, uri),
                         collectionUri,
-                        HttpCompletionOption.ResponseContentRead,
+                        HttpCompletionOption.ResponseHeadersRead,
                         token).ConfigureAwait(false);
                     using (response)
                     {
@@ -230,14 +232,17 @@ internal sealed class WebDavBackupTransport : ICloudBackupTransport
                         return request;
                     },
                     collectionUri,
-                    HttpCompletionOption.ResponseContentRead,
+                    HttpCompletionOption.ResponseHeadersRead,
                     token).ConfigureAwait(false);
 
                 string body;
                 using (response)
                 {
                     await EnsureSuccessAsync(response, "list", remoteDirectory).ConfigureAwait(false);
-                    body = await response.Content.ReadAsStringAsync(token).ConfigureAwait(false);
+                    body = await ReadResponseStringWithLimitAsync(
+                        response.Content,
+                        MaxPropfindResponseBytes,
+                        token).ConfigureAwait(false);
                 }
 
                 return ParseMultistatus(body, finalUri);
@@ -274,7 +279,7 @@ internal sealed class WebDavBackupTransport : ICloudBackupTransport
                         return request;
                     },
                     ResolveFileUri(remoteFilePath),
-                    HttpCompletionOption.ResponseContentRead,
+                    HttpCompletionOption.ResponseHeadersRead,
                     token,
                     onBeforeRedirectRetry: () =>
                     {
@@ -313,7 +318,17 @@ internal sealed class WebDavBackupTransport : ICloudBackupTransport
                 using (response)
                 {
                     await EnsureSuccessAsync(response, "download", remoteFilePath).ConfigureAwait(false);
-                    await response.Content.CopyToAsync(destination, token).ConfigureAwait(false);
+                    if (response.Content.Headers.ContentLength is > CloudBackupService.MaxSnapshotDownloadBytes)
+                    {
+                        throw new CloudBackupTransportException(
+                            $"WebDAV download for '{remoteFilePath}' exceeds the snapshot size limit.");
+                    }
+
+                    await CopyResponseToStreamWithLimitAsync(
+                        response.Content,
+                        destination,
+                        CloudBackupService.MaxSnapshotDownloadBytes,
+                        token).ConfigureAwait(false);
                 }
 
                 return true;
@@ -331,7 +346,7 @@ internal sealed class WebDavBackupTransport : ICloudBackupTransport
                 (HttpResponseMessage response, _) = await SendWithRedirectsAsync(
                     uri => BuildRequest(HttpMethod.Delete, uri),
                     ResolveFileUri(remoteFilePath),
-                    HttpCompletionOption.ResponseContentRead,
+                    HttpCompletionOption.ResponseHeadersRead,
                     token).ConfigureAwait(false);
                 using (response)
                 {
@@ -360,7 +375,7 @@ internal sealed class WebDavBackupTransport : ICloudBackupTransport
                 return request;
             },
             collectionUri,
-            HttpCompletionOption.ResponseContentRead,
+            HttpCompletionOption.ResponseHeadersRead,
             effectiveToken).ConfigureAwait(false);
 
         using (response)
@@ -377,7 +392,10 @@ internal sealed class WebDavBackupTransport : ICloudBackupTransport
 
             if (response.StatusCode == HttpStatusCode.MultiStatus)
             {
-                string body = await response.Content.ReadAsStringAsync(effectiveToken).ConfigureAwait(false);
+                string body = await ReadResponseStringWithLimitAsync(
+                    response.Content,
+                    MaxPropfindResponseBytes,
+                    effectiveToken).ConfigureAwait(false);
                 return InspectCollectionProbeBody(body, displayPath);
             }
 
@@ -400,6 +418,11 @@ internal sealed class WebDavBackupTransport : ICloudBackupTransport
 
         XDocument document = LoadMultistatusXml(body);
         List<XElement> responses = DescendantDavElements(document, "response").ToList();
+        if (responses.Count > MaxPropfindResponseItems)
+        {
+            throw new CloudBackupTransportException(
+                $"The WebDAV metadata response contains more than {MaxPropfindResponseItems} items.");
+        }
         if (responses.Count == 0)
         {
             return CollectionProbeState.Exists;
@@ -632,6 +655,101 @@ internal sealed class WebDavBackupTransport : ICloudBackupTransport
         }
     }
 
+    private static async Task<string> ReadResponseStringWithLimitAsync(
+        HttpContent content,
+        int maxBytes,
+        CancellationToken cancellationToken)
+    {
+        if (content.Headers.ContentLength is > maxBytes)
+        {
+            throw new CloudBackupTransportException(
+                $"The WebDAV metadata response exceeds the {maxBytes} byte limit.");
+        }
+
+        Encoding encoding = Encoding.UTF8;
+        string? charset = content.Headers.ContentType?.CharSet;
+        if (!string.IsNullOrWhiteSpace(charset))
+        {
+            try
+            {
+                encoding = Encoding.GetEncoding(charset.Trim().Trim('\"'));
+            }
+            catch (ArgumentException)
+            {
+                // Keep UTF-8 as the safe default for malformed/unknown charset labels.
+            }
+            catch (NotSupportedException)
+            {
+                // Keep UTF-8 as the safe default for malformed/unknown charset labels.
+            }
+        }
+
+        await using Stream source = await content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+        using var buffer = new MemoryStream();
+        byte[] chunk = new byte[81920];
+        long bytesRead = 0;
+        while (true)
+        {
+            int read = await source.ReadAsync(chunk.AsMemory(), cancellationToken).ConfigureAwait(false);
+            if (read == 0)
+            {
+                break;
+            }
+
+            bytesRead += read;
+            if (bytesRead > maxBytes)
+            {
+                throw new CloudBackupTransportException(
+                    $"The WebDAV metadata response exceeds the {maxBytes} byte limit.");
+            }
+
+            await buffer.WriteAsync(chunk.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
+        }
+
+        buffer.Position = 0;
+        using var reader = new StreamReader(
+            buffer,
+            encoding,
+            detectEncodingFromByteOrderMarks: true,
+            bufferSize: 81920,
+            leaveOpen: false);
+        return await reader.ReadToEndAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task<long> CopyResponseToStreamWithLimitAsync(
+        HttpContent content,
+        Stream destination,
+        long maxBytes,
+        CancellationToken cancellationToken)
+    {
+        if (content.Headers.ContentLength is > maxBytes)
+        {
+            throw new CloudBackupTransportException(
+                $"The WebDAV snapshot response exceeds the {maxBytes} byte limit.");
+        }
+
+        await using Stream source = await content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+        byte[] chunk = new byte[81920];
+        long total = 0;
+        while (true)
+        {
+            int read = await source.ReadAsync(chunk.AsMemory(), cancellationToken).ConfigureAwait(false);
+            if (read == 0)
+            {
+                return total;
+            }
+
+            total += read;
+            if (total > maxBytes)
+            {
+                throw new CloudBackupTransportException(
+                    $"The WebDAV snapshot response exceeds the {maxBytes} byte limit.");
+            }
+
+            await destination.WriteAsync(chunk.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
+        }
+    }
+
     /// <summary>
     /// Parses a DAV:multistatus document. The first response normally
     /// describes the collection itself and is skipped by comparing the
@@ -648,6 +766,11 @@ internal sealed class WebDavBackupTransport : ICloudBackupTransport
         foreach (XElement response in DescendantDavElements(document, "response"))
         {
             responseIndex++;
+            if (responseIndex >= MaxPropfindResponseItems)
+            {
+                throw new CloudBackupTransportException(
+                    $"The WebDAV metadata response contains more than {MaxPropfindResponseItems} items.");
+            }
             string? href = FirstChildDavElement(response, "href")?.Value?.Trim();
             if (string.IsNullOrEmpty(href))
             {

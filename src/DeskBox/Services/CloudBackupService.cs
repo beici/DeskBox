@@ -18,6 +18,11 @@ internal sealed class CloudBackupService
 {
     internal const string SnapshotFilePrefix = "DeskBox-CloudBackup-";
     internal const string SnapshotFileExtension = ".zip";
+    // Keep the remote package cap aligned with the restore validator's 16 GiB
+    // uncompressed budget while allowing a bounded amount of ZIP metadata and
+    // compression overhead. Both the transport and the orchestration layer
+    // enforce this cap because transports are replaceable.
+    internal const long MaxSnapshotDownloadBytes = 16L * 1024 * 1024 * 1024 + 64L * 1024 * 1024;
 
     // R20-V5-03: snapshot names written while the device identity is missing
     // carry this placeholder. It is shared by every install in that state, so
@@ -580,12 +585,32 @@ internal sealed class CloudBackupService
         ICloudBackupTransport transport = await CreateConfiguredTransportAsync(options, cancellationToken);
         Directory.CreateDirectory(destinationDirectory);
         string destinationPath = Path.Combine(destinationDirectory, remoteFileName);
-        await using (FileStream destination = File.Create(destinationPath))
+        string temporaryPath = Path.Combine(
+            destinationDirectory,
+            $".{remoteFileName}.{Guid.NewGuid():N}.download");
+        try
         {
-            await transport.DownloadAsync($"{options.RemotePath}/{remoteFileName}", destination, cancellationToken);
-        }
+            await using (FileStream destination = File.Create(temporaryPath))
+            await using (var boundedDestination = new SnapshotDownloadLimitStream(
+                               destination,
+                               MaxSnapshotDownloadBytes,
+                               leaveOpen: true))
+            {
+                await transport.DownloadAsync(
+                    $"{options.RemotePath}/{remoteFileName}",
+                    boundedDestination,
+                    cancellationToken);
+                await boundedDestination.FlushAsync(cancellationToken);
+            }
 
-        return destinationPath;
+            File.Move(temporaryPath, destinationPath, overwrite: true);
+            return destinationPath;
+        }
+        catch
+        {
+            TryDeleteFile(temporaryPath);
+            throw;
+        }
     }
 
     /// <summary>
@@ -984,6 +1009,107 @@ internal sealed class CloudBackupService
         catch
         {
             // Best effort — temp staging must not fail the backup.
+        }
+    }
+
+    internal static void TryDeleteFile(string path)
+    {
+        try
+        {
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+            }
+        }
+        catch
+        {
+            // Best effort — a failed download must not mask its original error.
+        }
+    }
+
+    private sealed class SnapshotDownloadLimitStream : Stream
+    {
+        private readonly Stream _inner;
+        private readonly long _limit;
+        private readonly bool _leaveOpen;
+        private long _written;
+
+        public SnapshotDownloadLimitStream(Stream inner, long limit, bool leaveOpen)
+        {
+            _inner = inner ?? throw new ArgumentNullException(nameof(inner));
+            _limit = limit > 0 ? limit : throw new ArgumentOutOfRangeException(nameof(limit));
+            _leaveOpen = leaveOpen;
+        }
+
+        public override bool CanRead => false;
+        public override bool CanSeek => false;
+        public override bool CanWrite => _inner.CanWrite;
+        public override long Length => _written;
+        public override long Position
+        {
+            get => _written;
+            set => throw new NotSupportedException();
+        }
+
+        public override void Flush() => _inner.Flush();
+
+        public override Task FlushAsync(CancellationToken cancellationToken) =>
+            _inner.FlushAsync(cancellationToken);
+
+        public override int Read(byte[] buffer, int offset, int count) =>
+            throw new NotSupportedException();
+
+        public override long Seek(long offset, SeekOrigin origin) =>
+            throw new NotSupportedException();
+
+        public override void SetLength(long value) =>
+            throw new NotSupportedException();
+
+        public override void Write(byte[] buffer, int offset, int count)
+        {
+            EnsureWithinLimit(count);
+            _inner.Write(buffer, offset, count);
+            _written += count;
+        }
+
+        public override Task WriteAsync(
+            byte[] buffer,
+            int offset,
+            int count,
+            CancellationToken cancellationToken) =>
+            WriteAsyncCore(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+        public override ValueTask WriteAsync(
+            ReadOnlyMemory<byte> buffer,
+            CancellationToken cancellationToken = default) =>
+            WriteAsyncCore(buffer, cancellationToken);
+
+        private async ValueTask WriteAsyncCore(
+            ReadOnlyMemory<byte> buffer,
+            CancellationToken cancellationToken)
+        {
+            EnsureWithinLimit(buffer.Length);
+            await _inner.WriteAsync(buffer, cancellationToken).ConfigureAwait(false);
+            _written += buffer.Length;
+        }
+
+        private void EnsureWithinLimit(int count)
+        {
+            if (count < 0 || _written > _limit - count)
+            {
+                throw new CloudBackupTransportException(
+                    $"The downloaded snapshot exceeds the {_limit} byte size limit.");
+            }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && !_leaveOpen)
+            {
+                _inner.Dispose();
+            }
+
+            base.Dispose(disposing);
         }
     }
 }

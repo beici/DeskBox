@@ -92,6 +92,42 @@ public sealed class CloudBackupTransportTests : IDisposable
     }
 
     [Fact]
+    public async Task List_RejectsOversizedPropfindResponseBeforeBufferingBody()
+    {
+        var handler = new RecordingHandler(_ =>
+        {
+            var response = new HttpResponseMessage(HttpStatusCode.MultiStatus)
+            {
+                Content = new ByteArrayContent([])
+            };
+            response.Content.Headers.ContentLength = 4L * 1024 * 1024 + 1;
+            return response;
+        });
+        var transport = new WebDavBackupTransport(Options(), handler);
+
+        await Assert.ThrowsAsync<CloudBackupTransportException>(() =>
+            transport.ListAsync("DeskBox/backups"));
+    }
+
+    [Fact]
+    public void ParseMultistatus_RejectsTooManyResponseItems()
+    {
+        var body = new StringBuilder("<multistatus xmlns='DAV:'>");
+        for (int i = 0; i < 4_097; i++)
+        {
+            body.Append("<response><href>/dav/DeskBox/backups/item");
+            body.Append(i);
+            body.Append("</href><propstat><prop><resourcetype/></prop><status>HTTP/1.1 200 OK</status></propstat></response>");
+        }
+        body.Append("</multistatus>");
+
+        Assert.Throws<CloudBackupTransportException>(() =>
+            WebDavBackupTransport.ParseMultistatus(
+                body.ToString(),
+                new Uri("https://dav.example.com/dav/DeskBox/backups/")));
+    }
+
+    [Fact]
     public async Task List_DecodesHrefsOnce_AndSkipsEscapedCollectionSelf()
     {
         // The remote folder contains a space (escaped as %20 in hrefs and in
@@ -461,6 +497,24 @@ public sealed class CloudBackupTransportTests : IDisposable
 
         Assert.Equal(payload, destination.ToArray());
         Assert.Equal("GET", Assert.Single(handler.Requests).Method);
+    }
+
+    [Fact]
+    public async Task Download_RejectsOversizedContentLength()
+    {
+        var handler = new RecordingHandler(_ =>
+        {
+            var response = new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new ByteArrayContent([])
+            };
+            response.Content.Headers.ContentLength = CloudBackupService.MaxSnapshotDownloadBytes + 1;
+            return response;
+        });
+        var transport = new WebDavBackupTransport(Options(), handler);
+
+        await Assert.ThrowsAsync<CloudBackupTransportException>(() =>
+            transport.DownloadAsync("DeskBox/backups/large.zip", new MemoryStream()));
     }
 
     [Fact]
@@ -1234,6 +1288,23 @@ public sealed class CloudBackupTransportTests : IDisposable
 
         Assert.Single(snapshots);
         Assert.Equal([0x1, 0x2], await File.ReadAllBytesAsync(path));
+    }
+
+    [Fact]
+    public async Task DownloadSnapshot_FailurePreservesExistingDestinationAndCleansTemporaryFile()
+    {
+        const string name = "DeskBox-CloudBackup-20260101-000000-aaaabbbb.zip";
+        var transport = new FakeCloudBackupTransport { FailOn = operation => operation.EndsWith(".zip", StringComparison.Ordinal) };
+        (CloudBackupService service, _) = CreateService(transport);
+        service.UpdateOptions(ConfiguredOptions(scope: CloudBackupDomain.None));
+        string destinationPath = Path.Combine(_tempRoot, name);
+        await File.WriteAllTextAsync(destinationPath, "existing snapshot");
+
+        await Assert.ThrowsAsync<CloudBackupTransportException>(() =>
+            service.DownloadSnapshotAsync(name, _tempRoot));
+
+        Assert.Equal("existing snapshot", await File.ReadAllTextAsync(destinationPath));
+        Assert.Empty(Directory.EnumerateFiles(_tempRoot, $".{name}.*.download"));
     }
 
     /// <summary>The credential belongs to the endpoint, not the backup scope.</summary>
