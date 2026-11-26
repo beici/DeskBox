@@ -4,6 +4,7 @@
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:controls="using:DeskBox.Controls"
+    xmlns:svc="using:DeskBox.Services"
     Title="DeskBox">
 
     <Grid x:Name="RootGrid" Background="Black" KeyboardAcceleratorPlacementMode="Hidden" RightTapped="RootGrid_RightTapped">
@@ -400,54 +401,63 @@
                         Visibility="Collapsed">
                         <Button
                             x:Name="ColorRedButton"
+                            svc:Localized.AutomationNameKey="Todo.Color.Red"
                             Tag="#FFFF3B30"
                             Style="{StaticResource SwatchButtonStyle}"
                             Background="#FFFF3B30"
                             Click="ColorSwatch_Click" />
                         <Button
                             x:Name="ColorOrangeButton"
+                            svc:Localized.AutomationNameKey="Todo.Color.Orange"
                             Tag="#FFFF9500"
                             Style="{StaticResource SwatchButtonStyle}"
                             Background="#FFFF9500"
                             Click="ColorSwatch_Click" />
                         <Button
                             x:Name="ColorYellowButton"
+                            svc:Localized.AutomationNameKey="Todo.Color.Yellow"
                             Tag="#FFFFCC00"
                             Style="{StaticResource SwatchButtonStyle}"
                             Background="#FFFFCC00"
                             Click="ColorSwatch_Click" />
                         <Button
                             x:Name="ColorGreenButton"
+                            svc:Localized.AutomationNameKey="Todo.Color.Green"
                             Tag="#FF34C759"
                             Style="{StaticResource SwatchButtonStyle}"
                             Background="#FF34C759"
                             Click="ColorSwatch_Click" />
                         <Button
                             x:Name="ColorCyanButton"
+                            svc:Localized.AutomationNameKey="Screenshot.Color.Cyan"
                             Tag="#FF32ADE6"
                             Style="{StaticResource SwatchButtonStyle}"
                             Background="#FF32ADE6"
                             Click="ColorSwatch_Click" />
                         <Button
                             x:Name="ColorBlueButton"
+                            svc:Localized.AutomationNameKey="Todo.Color.Blue"
                             Tag="#FF007AFF"
                             Style="{StaticResource SwatchButtonStyle}"
                             Background="#FF007AFF"
                             Click="ColorSwatch_Click" />
                         <Button
                             x:Name="ColorPurpleButton"
+                            svc:Localized.AutomationNameKey="Todo.Color.Purple"
                             Tag="#FFAF52DE"
                             Style="{StaticResource SwatchButtonStyle}"
                             Background="#FFAF52DE"
                             Click="ColorSwatch_Click" />
                         <Button
                             x:Name="ColorWhiteButton"
+                            svc:Localized.AutomationNameKey="Screenshot.Color.White"
                             Tag="#FFFFFFFF"
                             Style="{StaticResource SwatchButtonStyle}"
                             Background="#FFFFFFFF"
                             Click="ColorSwatch_Click" />
                         <Button
                             x:Name="ColorBlackButton"
+                            svc:Localized.AutomationNameKey="Screenshot.Color.Black"
                             Tag="#FF101010"
                             Style="{StaticResource SwatchButtonStyle}"
                             Background="#FF101010"
@@ -468,6 +478,7 @@
 
                         <Slider
                             x:Name="ThicknessSlider"
+                            svc:Localized.AutomationNameKey="Screenshot.Thickness"
                             Width="72"
                             Margin="6,0,0,0"
                             VerticalAlignment="Center"
