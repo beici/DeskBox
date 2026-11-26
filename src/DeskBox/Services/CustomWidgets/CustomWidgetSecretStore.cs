@@ -295,10 +295,12 @@ public sealed class CustomWidgetSecretStore
                         continue;
                     }
 
+                    // A temporary DPAPI failure makes the value unavailable,
+                    // but must not delete its ciphertext on an unrelated save.
+                    cipherMap[keyProp.Name] = cipher;
                     string plain = DpapiSecretProtector.UnprotectBase64ToUtf8(cipher);
                     if (!string.IsNullOrEmpty(plain))
                     {
-                        cipherMap[keyProp.Name] = cipher;
                         secretMap[keyProp.Name] = plain;
                     }
                 }
