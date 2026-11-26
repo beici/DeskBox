@@ -1,5 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
+using System.Net;
+using System.Net.Http;
 using DeskBox.Models;
 using DeskBox.Features.Clipboard;
 using DeskBox.Services;
@@ -289,6 +291,91 @@ public sealed class ClipboardPrivacyAndConcurrencyTests
                 Directory.Delete(tempRoot, recursive: true);
             }
         }
+    }
+
+    [Theory]
+    [InlineData("/account/verify-email?user=1")]
+    [InlineData("https://example.com/auth/magic?id=123")]
+    [InlineData("https://example.com/document?X-Amz-Signature=secret")]
+    [InlineData("https://example.com/article#access_token=secret")]
+    [InlineData("http://127.0.0.1/action")]
+    [InlineData("https://name:secret@example.com/article")]
+    public async Task ClipboardUrlTitleResolver_RejectsSensitiveRedirectBeforeSending(string destination)
+    {
+        var requests = new List<Uri>();
+        using var client = new HttpClient(new RedirectHandler(uri =>
+        {
+            requests.Add(uri);
+            return new HttpResponseMessage(HttpStatusCode.Redirect)
+            {
+                Headers = { Location = new Uri(destination, UriKind.RelativeOrAbsolute) }
+            };
+        }));
+
+        using HttpResponseMessage? response = await ClipboardUrlTitleResolver.SendGetWithValidatedRedirectsAsync(
+            new Uri("https://example.com/article"), 3, CancellationToken.None, client);
+
+        Assert.Null(response);
+        Assert.Equal("https://example.com/article", Assert.Single(requests).AbsoluteUri);
+    }
+
+    [Fact]
+    public async Task ClipboardUrlTitleResolver_RevalidatesEveryHopAndHonorsRedirectLimit()
+    {
+        var requests = new List<Uri>();
+        using var client = new HttpClient(new RedirectHandler(uri =>
+        {
+            requests.Add(uri);
+            return new HttpResponseMessage(HttpStatusCode.Redirect)
+            {
+                Headers = { Location = new Uri(requests.Count == 2 ? "/reset/password" : "/article-next", UriKind.Relative) }
+            };
+        }));
+
+        using HttpResponseMessage? sensitive = await ClipboardUrlTitleResolver.SendGetWithValidatedRedirectsAsync(
+            new Uri("https://example.com/article"), 3, CancellationToken.None, client);
+        Assert.Null(sensitive);
+        Assert.Equal(2, requests.Count);
+
+        requests.Clear();
+        using HttpResponseMessage? limited = await ClipboardUrlTitleResolver.SendGetWithValidatedRedirectsAsync(
+            new Uri("https://example.com/article"), 0, CancellationToken.None, client);
+        Assert.Null(limited);
+        Assert.Single(requests);
+    }
+
+    [Fact]
+    public async Task ClipboardUrlTitleResolver_FiltersInitialRequestAndAllowsSafeRelativeRedirect()
+    {
+        var requests = new List<Uri>();
+        using var client = new HttpClient(new RedirectHandler(uri =>
+        {
+            requests.Add(uri);
+            return requests.Count == 1
+                ? new HttpResponseMessage(HttpStatusCode.Redirect)
+                {
+                    Headers = { Location = new Uri("/public-article", UriKind.Relative) }
+                }
+                : new HttpResponseMessage(HttpStatusCode.OK);
+        }));
+
+        using HttpResponseMessage? blocked = await ClipboardUrlTitleResolver.SendGetWithValidatedRedirectsAsync(
+            new Uri("https://example.com/view?token=secret"), 3, CancellationToken.None, client);
+        Assert.Null(blocked);
+        Assert.Empty(requests);
+
+        using HttpResponseMessage? allowed = await ClipboardUrlTitleResolver.SendGetWithValidatedRedirectsAsync(
+            new Uri("https://example.com/article"), 3, CancellationToken.None, client);
+        Assert.NotNull(allowed);
+        Assert.Equal(HttpStatusCode.OK, allowed!.StatusCode);
+        Assert.Equal(2, requests.Count);
+        Assert.Equal("https://example.com/public-article", requests[1].AbsoluteUri);
+    }
+
+    private sealed class RedirectHandler(Func<Uri, HttpResponseMessage> respond) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+            Task.FromResult(respond(request.RequestUri!));
     }
 
     [Fact]

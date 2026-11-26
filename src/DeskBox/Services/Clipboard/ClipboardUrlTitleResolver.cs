@@ -244,19 +244,27 @@ internal static partial class ClipboardUrlTitleResolver
         fragment.Contains("token=", StringComparison.OrdinalIgnoreCase) ||
         fragment.Contains("code=", StringComparison.OrdinalIgnoreCase);
 
-    private static async Task<HttpResponseMessage?> SendGetWithValidatedRedirectsAsync(
+    internal static async Task<HttpResponseMessage?> SendGetWithValidatedRedirectsAsync(
         Uri initialUri,
         int maxRedirects,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        HttpClient? httpClient = null)
     {
         Uri currentUri = initialUri;
         for (int hop = 0; ; hop++)
         {
+            // A public article can redirect to a one-time action or signed URL.
+            // Apply the same privacy policy before every request, including hop zero.
+            if (!IsSafePublicPageCandidate(currentUri.OriginalString, out _))
+            {
+                return null;
+            }
+
             using var req = new HttpRequestMessage(HttpMethod.Get, currentUri);
             req.Headers.TryAddWithoutValidation("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) DeskBox/1.0");
             req.Headers.TryAddWithoutValidation("Accept", "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1");
 
-            HttpResponseMessage resp = await s_safeTitleHttpClient.Value
+            HttpResponseMessage resp = await (httpClient ?? s_safeTitleHttpClient.Value)
                 .SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
                 .ConfigureAwait(false);
 
@@ -274,14 +282,6 @@ internal static partial class ClipboardUrlTitleResolver
                     ? location
                     : new Uri(currentUri, location);
                 resp.Dispose();
-
-                if ((!string.Equals(nextCandidate.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) &&
-                     !string.Equals(nextCandidate.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)) ||
-                    !string.IsNullOrEmpty(nextCandidate.UserInfo) ||
-                    IsDisallowedHostName(nextCandidate.IdnHost))
-                {
-                    return null;
-                }
 
                 currentUri = nextCandidate;
                 continue;
