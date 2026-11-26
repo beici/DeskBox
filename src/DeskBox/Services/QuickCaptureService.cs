@@ -31,6 +31,15 @@ public sealed record QuickCaptureWriteResult(
     bool WasTruncated,
     QuickCaptureItem? Item);
 
+/// <summary>Retains one popout's creation identity and imports until its complete draft is committed.</summary>
+internal sealed class QuickCaptureQuickJotDraft
+{
+    internal string ItemId { get; } = Guid.NewGuid().ToString("N");
+    internal Dictionary<string, TodoAttachment> ImportedAttachments { get; } = new(StringComparer.OrdinalIgnoreCase);
+    internal string? InlineMarkdownSource { get; set; }
+    internal MarkdownInlineImageExtractionResult? InlineMarkdownResult { get; set; }
+}
+
 public sealed record QuickCaptureSearchProjection(
     string Id,
     string? Title,
@@ -631,6 +640,133 @@ public sealed partial class QuickCaptureService
             NormalizePinnedSortOrders(_data.Items);
             await SaveCoreAsync();
             return targets.Count;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    /// <summary>
+    /// Commits a Quick Jot's body and attachments together. The caller retains
+    /// the draft after failure, so a retry uses the same record and imported
+    /// copies instead of creating another attachment-only record. Source
+    /// staging files remain owned by the caller until this returns success.
+    /// </summary>
+    internal async Task<QuickCaptureWriteResult> CommitQuickJotAsync(
+        QuickCaptureQuickJotDraft draft,
+        string body,
+        IReadOnlyList<DroppedFilePath> files,
+        bool copyLinkedFiles,
+        QuickCaptureAppearancePreset appearance,
+        TextContentFormat format)
+    {
+        ArgumentNullException.ThrowIfNull(draft);
+        ArgumentNullException.ThrowIfNull(files);
+        format = NormalizeContentFormat(format);
+        string normalizedBody = NormalizeBody(body, format);
+        if (string.IsNullOrWhiteSpace(normalizedBody) && files.Count == 0)
+        {
+            return new QuickCaptureWriteResult(false, false, null);
+        }
+
+        await _gate.WaitAsync();
+        try
+        {
+            await EnsureLoadedCoreAsync();
+            // Keep a failed Quick Jot private to its window. Publishing it to
+            // _data before the write would let an unrelated later save commit
+            // an abandoned draft after the user emptied the retained editor.
+            QuickCaptureStoreData candidate = Clone(_data!);
+            QuickCaptureItem? existing = candidate.Items.FirstOrDefault(item =>
+                string.Equals(item.Id, draft.ItemId, StringComparison.Ordinal));
+            if (existing?.IsDeleted == true)
+            {
+                return new QuickCaptureWriteResult(false, false, null);
+            }
+
+            // The gate also excludes attachment GC while imports are prepared.
+            _undoWindowItemIds[draft.ItemId] = DateTime.UtcNow;
+            var attachments = new List<TodoAttachment>();
+            var sourceKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (DroppedFilePath file in files)
+            {
+                string source = Path.GetFullPath(file.Path);
+                bool managed = file.ForceManagedCopy || copyLinkedFiles;
+                string sourceKey = (managed ? "managed:" : "linked:") + source;
+                if (!sourceKeys.Add(sourceKey)) continue;
+                if (!draft.ImportedAttachments.TryGetValue(sourceKey, out TodoAttachment? attachment) ||
+                    !File.Exists(attachment.FilePath))
+                {
+                    attachment = await AttachmentStorageService.ImportPathAsync(
+                        source, Path.Combine(_store.AttachmentDirectory, draft.ItemId), managed);
+                    if (attachment is null)
+                    {
+                        throw new IOException("A Quick Jot attachment could not be imported. The draft has been retained.");
+                    }
+                    draft.ImportedAttachments[sourceKey] = attachment;
+                }
+                attachments.Add(attachment.Clone());
+            }
+
+            if (format == TextContentFormat.Markdown)
+            {
+                MarkdownInlineImageExtractionResult? inlineResult = draft.InlineMarkdownResult;
+                if (!string.Equals(draft.InlineMarkdownSource, normalizedBody, StringComparison.Ordinal) ||
+                    inlineResult is null || inlineResult.Attachments.Any(attachment => !File.Exists(attachment.FilePath)))
+                {
+                    inlineResult = await MarkdownInlineImageExtractor.ExtractAsync(
+                        normalizedBody, Path.Combine(_store.AttachmentDirectory, draft.ItemId));
+                    // Retain successful imports across a later metadata failure.
+                    // Publish the cache only after extraction has fully returned.
+                    draft.InlineMarkdownSource = normalizedBody;
+                    draft.InlineMarkdownResult = inlineResult;
+                }
+                normalizedBody = inlineResult.Body;
+                attachments.AddRange(inlineResult.Attachments.Select(attachment => attachment.Clone()));
+            }
+            normalizedBody = TruncateBody(normalizedBody, out bool wasTruncated);
+            if (string.IsNullOrWhiteSpace(normalizedBody))
+            {
+                normalizedBody = string.Join(", ", attachments.Select(attachment => attachment.DisplayName));
+                format = TextContentFormat.PlainText;
+            }
+
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            QuickCaptureItem item = existing is null ? new QuickCaptureItem { Id = draft.ItemId, CreatedAt = now } : Clone(existing);
+            item.Body = normalizedBody;
+            item.ContentFormat = format;
+            item.Attachments = attachments;
+            item.ImagePath = attachments.FirstOrDefault(attachment =>
+                string.Equals(attachment.Type, "image", StringComparison.OrdinalIgnoreCase))?.FilePath;
+            bool isLink = TryDetectUrl(normalizedBody, out string? url);
+            item.Type = item.ImagePath is not null ? QuickCaptureItemType.Image : isLink ? QuickCaptureItemType.Link : QuickCaptureItemType.Text;
+            item.Url = url;
+            item.AppearancePreset = NormalizeAppearancePreset(appearance);
+            item.SourceKind = files.Count > 0 ? QuickCaptureSourceKind.DragDrop : QuickCaptureSourceKind.Manual;
+            item.Tags = QuickCaptureTagParser.MergeInlineTags(item.Tags, item.Title, existing?.Body, item.Title, normalizedBody);
+            item.UpdatedAt = now;
+            if (existing is null)
+            {
+                foreach (QuickCaptureItem other in candidate.Items) other.SortOrder++;
+                item.SortOrder = 0;
+                item.PinnedSortOrder = -1;
+                candidate.Items.Insert(0, item);
+            }
+            else
+            {
+                candidate.Items[candidate.Items.IndexOf(existing)] = item;
+            }
+
+            NormalizePinnedSortOrders(candidate.Items);
+            var prunedIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            PruneExcessTombstonesCore(candidate, prunedIds);
+            await _store.SaveAsync(candidate);
+            _data = candidate;
+            _pendingPrunedTombstoneIds.UnionWith(prunedIds);
+            _dataTrusted = _loadTrustedSource;
+            Changed?.Invoke();
+            return new QuickCaptureWriteResult(true, wasTruncated, Clone(item));
         }
         finally
         {
@@ -2302,9 +2438,12 @@ public sealed partial class QuickCaptureService
         }
     }
 
-    private bool PruneExcessTombstonesCore(QuickCaptureStoreData data)
+    private bool PruneExcessTombstonesCore(
+        QuickCaptureStoreData data,
+        HashSet<string>? candidatePrunedIds = null)
     {
         PruneExpiredUndoAttachmentProtectionCore();
+        HashSet<string> prunedIds = candidatePrunedIds ?? _pendingPrunedTombstoneIds;
         int itemsTombstones = data.Items.Count(item => item is not null && item.IsDeleted);
         int recentTombstones = data.RecentItems.Count(item => item is not null && item.IsDeleted);
         if (itemsTombstones + recentTombstones <= MaxTombstones)
@@ -2348,9 +2487,9 @@ public sealed partial class QuickCaptureService
                 kept.Add(entry.Item);
             }
             else if (!string.IsNullOrWhiteSpace(entry.Item.Id) &&
-                     _pendingPrunedTombstoneIds.Count < MaxPendingPrunedTombstoneIds)
+                     prunedIds.Count + (candidatePrunedIds is null ? 0 : _pendingPrunedTombstoneIds.Count) < MaxPendingPrunedTombstoneIds)
             {
-                _pendingPrunedTombstoneIds.Add(entry.Item.Id);
+                prunedIds.Add(entry.Item.Id);
             }
         }
 
