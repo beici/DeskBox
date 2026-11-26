@@ -23,13 +23,12 @@ internal sealed partial class PomodoroSettingsJsonContext : JsonSerializerContex
 /// defaults on every property, so future fields migrate by absence alone and
 /// no schema version marker is required.
 ///
-/// Write-path design (mirrors MusicSettingsStore): the monitor lock is held
-/// only for in-memory work; persistence runs on pool threads chained behind
-/// the previous write so concurrent Updates reach the disk in mutation
-/// order and callers never block on I/O. Unlike the music pilot the chain
-/// tail is static: the production writers are private per-surface instances
-/// the shutdown sequence cannot reach, so a static tail is the only handle
-/// the settings-flush step has on their pending disk writes.
+/// Updates work on independent drafts; pending snapshots are shared by path
+/// under the queue lock so concurrent instances build on the latest edit.
+/// Persistence runs on pool threads in enqueue order. The static chain lets
+/// shutdown drain writes from private per-surface instances. Failed drafts
+/// retire without becoming the committed cache. Public loads expose only
+/// committed state so a success notification cannot apply a later draft.
 ///
 /// Deviation from the music pilot: pomodoro settings must refresh a live
 /// running timer, so every successful mutation raises the static
@@ -59,17 +58,16 @@ public sealed class PomodoroSettingsStore
     internal static int NormalizeLongBreakMinutes(int value) =>
         Math.Clamp(value, MinBreakMinutes, MaxBreakMinutes);
 
-    private readonly object _lock = new();
     private readonly string _storePath;
     private PomodoroWidgetSettings? _cached;
     private int _cachedVersion = -1;
 
-    // Tail of the persistence chain; see the class doc for why it is static.
-    // Reads and appends happen under s_chainLock (nested inside _lock, see
-    // Update). The chain runs on pool threads and never faults — PersistAsync
-    // logs its own failures and every link re-observes its predecessor.
+    // Cache reads, draft creation and queue publication use the same lock.
+    // Pending snapshots never replace the instance's committed cache.
     private static readonly object s_chainLock = new();
     private static Task s_writeChain = Task.CompletedTask;
+    private static readonly Dictionary<string, PomodoroWidgetSettings> s_pendingSnapshots =
+        new(StringComparer.OrdinalIgnoreCase);
 
     // Bumped by every committed mutation in ANY store instance; an instance
     // whose cached snapshot predates the current version reloads from disk.
@@ -81,7 +79,7 @@ public sealed class PomodoroSettingsStore
     /// <summary>
     /// Raised after any store instance commits a mutation (settings section
     /// save or programmatic update) so running pomodoro widgets can re-read
-    /// their timings. Handlers run on the mutating thread and must marshal
+    /// their timings. Handlers run on the persistence queue and must marshal
     /// themselves; a throwing handler is logged and does not break others.
     /// </summary>
     public static event Action? Changed;
@@ -96,7 +94,7 @@ public sealed class PomodoroSettingsStore
     internal PomodoroSettingsStore(string pomodoroDataDirectory)
     {
         Directory.CreateDirectory(pomodoroDataDirectory);
-        _storePath = Path.Combine(pomodoroDataDirectory, "settings.json");
+        _storePath = Path.GetFullPath(Path.Combine(pomodoroDataDirectory, "settings.json"));
     }
 
     internal string StorePath => _storePath;
@@ -108,54 +106,26 @@ public sealed class PomodoroSettingsStore
     /// </summary>
     public PomodoroWidgetSettings Load()
     {
-        lock (_lock)
+        lock (s_chainLock)
         {
-            EnsureCacheLoadedLocked();
-            return Clone(_cached!);
+            return Clone(GetCommittedSnapshotLocked());
         }
     }
 
     /// <summary>
-    /// Updates the cached settings synchronously (UI-safe), persists
-    /// asynchronously on the write chain, and raises <see cref="Changed"/>
-    /// once the mutation is durable.
+    /// Publishes an independent pending snapshot synchronously, persists on
+    /// the shared write chain, and raises <see cref="Changed"/> once durable.
     /// </summary>
     public void Update(Action<PomodoroWidgetSettings> update)
     {
         ArgumentNullException.ThrowIfNull(update);
-        lock (_lock)
+        lock (s_chainLock)
         {
-            EnsureCacheLoadedLocked();
-            update(_cached!);
-            Normalize(_cached!);
-            PomodoroWidgetSettings snapshot = Clone(_cached!);
-
-            // Enqueue inside _lock so cache-mutation order equals enqueue
-            // order (FCFG-05). The only lock nesting in the store is _lock
-            // -> s_chainLock and it cannot deadlock: chain links never take
-            // s_chainLock, nobody blocks while holding it, and a link that
-            // re-enters _lock (AdvanceVersionAndNotify) only stalls its own
-            // pool thread — the enqueueing thread leaves both locks without
-            // ever waiting on a link.
-            lock (s_chainLock)
-            {
-                Task predecessor = s_writeChain;
-                s_writeChain = Task.Run(async () =>
-                {
-                    try
-                    {
-                        await predecessor;
-                        await PersistAsync(snapshot);
-                        // Advanced only after the snapshot is on disk, then
-                        // raised, so reloading instances see the new file.
-                        AdvanceVersionAndNotify();
-                    }
-                    catch (Exception ex)
-                    {
-                        App.Log($"[PomodoroSettingsStore] Persist chain failed: {ex.Message}");
-                    }
-                });
-            }
+            PomodoroWidgetSettings draft = Clone(GetDraftSnapshotLocked());
+            update(draft);
+            // A throwing delegate cannot mutate either the cache or another
+            // pending edit. Clone again so a retained draft cannot alter I/O.
+            EnqueuePersistLocked(Clone(Normalize(draft)));
         }
     }
 
@@ -166,7 +136,7 @@ public sealed class PomodoroSettingsStore
     /// version always describes the file's state and a load inside a write
     /// window can never stamp a version newer than the bytes it read.
     /// </summary>
-    private void EnsureCacheLoadedLocked()
+    private PomodoroWidgetSettings GetCommittedSnapshotLocked()
     {
         int version = Volatile.Read(ref s_dataVersion);
         if (_cached is null || _cachedVersion != version)
@@ -174,7 +144,13 @@ public sealed class PomodoroSettingsStore
             _cached = LoadFromDisk();
             _cachedVersion = version;
         }
+        return _cached!;
     }
+
+    private PomodoroWidgetSettings GetDraftSnapshotLocked() =>
+        s_pendingSnapshots.TryGetValue(_storePath, out PomodoroWidgetSettings? pending)
+            ? pending
+            : GetCommittedSnapshotLocked();
 
     /// <summary>
     /// Blocks until every write enqueued so far — by any store instance —
@@ -215,60 +191,58 @@ public sealed class PomodoroSettingsStore
     public async Task<bool> SaveAsync(PomodoroWidgetSettings settings)
     {
         ArgumentNullException.ThrowIfNull(settings);
-        Task link;
-        bool persisted = false;
-        lock (_lock)
+        Task<bool> link;
+        lock (s_chainLock)
         {
-            _cached = Normalize(Clone(settings));
-            PomodoroWidgetSettings snapshot = Clone(_cached);
-
-            // Routed through the shared write chain exactly like Update
-            // (FCFG-05): a direct PersistAsync here could interleave with a
-            // concurrent Update link and File.Replace an older snapshot
-            // over a newer one. Awaiting the link keeps SaveAsync's
-            // contract that the mutation is durable when it returns.
-            lock (s_chainLock)
-            {
-                Task predecessor = s_writeChain;
-                s_writeChain = link = Task.Run(async () =>
-                {
-                    try
-                    {
-                        await predecessor;
-                        await PersistAsync(snapshot);
-                    persisted = true;
-                        // Advanced only after the snapshot is on disk, then
-                        // raised, so reloading instances see the new file.
-                        AdvanceVersionAndNotify();
-                    }
-                    catch (Exception ex)
-                    {
-                        App.Log($"[PomodoroSettingsStore] Persist chain failed: {ex.Message}");
-                    }
-                });
-            }
+            link = EnqueuePersistLocked(Normalize(Clone(settings)));
         }
 
-        await link;
-        return persisted;
+        return await link;
     }
 
-    /// <summary>
-    /// Called after a snapshot has been persisted: advances the shared
-    /// version so other instances reload, re-stamps this instance's cache,
-    /// and notifies subscribers. Keeping the bump behind the persist is what
-    /// prevents version-stamp poisoning (a reader caching old bytes under a
-    /// new version during the write window).
-    /// </summary>
-    private void AdvanceVersionAndNotify()
+    private Task<bool> EnqueuePersistLocked(PomodoroWidgetSettings snapshot)
     {
-        int version = Interlocked.Increment(ref s_dataVersion);
-        lock (_lock)
+        s_pendingSnapshots[_storePath] = snapshot;
+        Task predecessor = s_writeChain;
+        Task<bool> link = Task.Run(async () =>
         {
-            _cachedVersion = version;
-        }
+            bool persisted = false;
+            try
+            {
+                await predecessor;
+                await PersistAsync(snapshot);
+                persisted = true;
+            }
+            catch (Exception ex)
+            {
+                App.Log($"[PomodoroSettingsStore] Persist chain failed: {ex.Message}");
+            }
+            finally
+            {
+                lock (s_chainLock)
+                {
+                    if (persisted)
+                    {
+                        Interlocked.Increment(ref s_dataVersion);
+                    }
 
-        OnChanged();
+                    // Earlier completions must leave newer queued drafts intact.
+                    if (s_pendingSnapshots.TryGetValue(_storePath, out var pending) &&
+                        ReferenceEquals(pending, snapshot))
+                    {
+                        s_pendingSnapshots.Remove(_storePath);
+                    }
+                }
+            }
+
+            if (persisted)
+            {
+                OnChanged();
+            }
+            return persisted;
+        });
+        s_writeChain = link;
+        return link;
     }
 
     private async Task PersistAsync(PomodoroWidgetSettings snapshot)

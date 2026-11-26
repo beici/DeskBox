@@ -264,4 +264,259 @@ public sealed class PomodoroSettingsStoreTests
             Directory.Delete(directory, recursive: true);
         }
     }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FailedPersist_RetiresDraftAndKeepsCommittedStateAcrossInstances(bool useSave)
+    {
+        string directory = CreateStoreDirectory();
+        int changed = 0;
+        void OnChanged() => Interlocked.Increment(ref changed);
+        try
+        {
+            var store = new PomodoroSettingsStore(directory);
+            Assert.True(await store.SaveAsync(new PomodoroWidgetSettings { FocusMinutes = 30 }));
+            var reader = new PomodoroSettingsStore(directory);
+            Assert.Equal(30, store.Load().FocusMinutes);
+            Assert.Equal(30, reader.Load().FocusMinutes);
+            byte[] original = await File.ReadAllBytesAsync(store.StorePath);
+            PomodoroSettingsStore.Changed += OnChanged;
+
+            using (new FileStream(store.StorePath, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                if (useSave)
+                {
+                    Assert.False(await store.SaveAsync(new PomodoroWidgetSettings { FocusMinutes = 90 }));
+                }
+                else
+                {
+                    store.Update(settings => settings.FocusMinutes = 90);
+                    store.WaitForPendingPersist();
+                }
+
+                Assert.Equal(original, await File.ReadAllBytesAsync(store.StorePath));
+                Assert.Equal(30, store.Load().FocusMinutes);
+                Assert.Equal(30, reader.Load().FocusMinutes);
+                Assert.Equal(30, new PomodoroSettingsStore(directory).Load().FocusMinutes);
+                Assert.Equal(0, changed);
+            }
+
+            store.Update(settings => settings.ShortBreakMinutes = 8);
+            store.WaitForPendingPersist();
+            Assert.Equal(30, reader.Load().FocusMinutes);
+            Assert.Equal(8, reader.Load().ShortBreakMinutes);
+            Assert.Equal(1, changed);
+        }
+        finally
+        {
+            PomodoroSettingsStore.WaitForAllPendingPersists();
+            PomodoroSettingsStore.Changed -= OnChanged;
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task ThrowingUpdate_DoesNotMutateCacheOrPublishPartialDraft()
+    {
+        string directory = CreateStoreDirectory();
+        int changed = 0;
+        void OnChanged() => Interlocked.Increment(ref changed);
+        try
+        {
+            var store = new PomodoroSettingsStore(directory);
+            Assert.True(await store.SaveAsync(new PomodoroWidgetSettings { FocusMinutes = 30 }));
+            byte[] original = await File.ReadAllBytesAsync(store.StorePath);
+            PomodoroSettingsStore.Changed += OnChanged;
+
+            Assert.Throws<InvalidOperationException>(() => store.Update(settings =>
+            {
+                settings.FocusMinutes = 90;
+                settings.ShortBreakMinutes = 9;
+                throw new InvalidOperationException("injected delegate failure");
+            }));
+            store.WaitForPendingPersist();
+
+            Assert.Equal(30, store.Load().FocusMinutes);
+            Assert.Equal(5, store.Load().ShortBreakMinutes);
+            Assert.Equal(original, await File.ReadAllBytesAsync(store.StorePath));
+            Assert.Equal(0, changed);
+        }
+        finally
+        {
+            PomodoroSettingsStore.WaitForAllPendingPersists();
+            PomodoroSettingsStore.Changed -= OnChanged;
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task PendingDrafts_ComposeInOrderAcrossSaveAndUpdate(bool saveFirst, bool separateInstance)
+    {
+        string directory = CreateStoreDirectory();
+        try
+        {
+            using var barrier = new PersistenceQueueBarrier();
+            var first = new PomodoroSettingsStore(directory);
+            var next = separateInstance
+                ? new PomodoroSettingsStore(Path.Combine(directory, "."))
+                : first;
+            Assert.Equal(25, first.Load().FocusMinutes);
+            Assert.Equal(25, next.Load().FocusMinutes);
+            Task<bool>? save = null;
+            if (saveFirst)
+            {
+                save = first.SaveAsync(new PomodoroWidgetSettings { FocusMinutes = 40 });
+            }
+            else
+            {
+                first.Update(settings => settings.FocusMinutes = 40);
+            }
+
+            // Loads stay committed while mutations privately inherit queued drafts.
+            Assert.Equal(25, next.Load().FocusMinutes);
+            next.Update(settings => settings.ShortBreakMinutes = 9);
+            Assert.Equal(25, first.Load().FocusMinutes);
+            Assert.Equal(5, first.Load().ShortBreakMinutes);
+
+            barrier.Release();
+            if (save is not null) Assert.True(await save);
+            PomodoroSettingsStore.WaitForAllPendingPersists();
+            PomodoroWidgetSettings persisted = new PomodoroSettingsStore(directory).Load();
+            Assert.Equal(40, persisted.FocusMinutes);
+            Assert.Equal(9, persisted.ShortBreakMinutes);
+        }
+        finally
+        {
+            PomodoroSettingsStore.WaitForAllPendingPersists();
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void ThrowingUpdate_LeavesEarlierPendingDraftIntactAndIsolatesRetainedDelegateInput()
+    {
+        string directory = CreateStoreDirectory();
+        try
+        {
+            using var barrier = new PersistenceQueueBarrier();
+            var first = new PomodoroSettingsStore(directory);
+            var next = new PomodoroSettingsStore(directory);
+            PomodoroWidgetSettings? retainedDraft = null;
+            first.Update(settings =>
+            {
+                settings.FocusMinutes = 40;
+                retainedDraft = settings;
+            });
+            Assert.Throws<InvalidOperationException>(() => next.Update(settings =>
+            {
+                settings.FocusMinutes = 90;
+                settings.ShortBreakMinutes = 9;
+                throw new InvalidOperationException("injected pending delegate failure");
+            }));
+            retainedDraft!.FocusMinutes = 110;
+
+            Assert.Equal(25, first.Load().FocusMinutes);
+            Assert.Equal(25, next.Load().FocusMinutes);
+            Assert.Equal(5, next.Load().ShortBreakMinutes);
+            barrier.Release();
+            PomodoroSettingsStore.WaitForAllPendingPersists();
+            Assert.Equal(40, next.Load().FocusMinutes);
+        }
+        finally
+        {
+            PomodoroSettingsStore.WaitForAllPendingPersists();
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task EarlierSuccessThenFailure_RestoresCommittedSnapshotAndPreservesNewerPendingUntilItsTurn()
+    {
+        string directory = CreateStoreDirectory();
+        FileStream? primaryLock = null;
+        int changed = 0;
+        int observedCommitted = 0;
+        var writer = new PomodoroSettingsStore(directory);
+        var reader = new PomodoroSettingsStore(directory);
+        void OnChanged()
+        {
+            Interlocked.Increment(ref changed);
+            observedCommitted = reader.Load().FocusMinutes;
+            primaryLock = new FileStream(writer.StorePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+        }
+        try
+        {
+            Assert.True(await writer.SaveAsync(new PomodoroWidgetSettings { FocusMinutes = 30 }));
+            Assert.Equal(30, writer.Load().FocusMinutes);
+            Assert.Equal(30, reader.Load().FocusMinutes);
+            using var barrier = new PersistenceQueueBarrier();
+            PomodoroSettingsStore.Changed += OnChanged;
+            Task<bool> first = writer.SaveAsync(new PomodoroWidgetSettings { FocusMinutes = 40 });
+            Task<bool> second = writer.SaveAsync(new PomodoroWidgetSettings { FocusMinutes = 90 });
+            Assert.Equal(30, writer.Load().FocusMinutes);
+
+            barrier.Release();
+            Assert.True(await first);
+            Assert.False(await second);
+            Assert.Equal(40, observedCommitted);
+            Assert.Equal(1, changed);
+            Assert.Equal(40, writer.Load().FocusMinutes);
+            Assert.Equal(40, reader.Load().FocusMinutes);
+            Assert.Equal(40, new PomodoroSettingsStore(directory).Load().FocusMinutes);
+        }
+        finally
+        {
+            PomodoroSettingsStore.WaitForAllPendingPersists();
+            PomodoroSettingsStore.Changed -= OnChanged;
+            primaryLock?.Dispose();
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    private sealed class PersistenceQueueBarrier : IDisposable
+    {
+        private readonly string _directory = CreateStoreDirectory();
+        private readonly ManualResetEventSlim _entered = new();
+        private readonly ManualResetEventSlim _release = new();
+        private int _held;
+
+        internal PersistenceQueueBarrier()
+        {
+            PomodoroSettingsStore.Changed += HoldFirstCommit;
+            try
+            {
+                new PomodoroSettingsStore(_directory).Update(settings => settings.FocusMinutes = 35);
+                Assert.True(_entered.Wait(TimeSpan.FromSeconds(10)));
+            }
+            catch
+            {
+                Dispose();
+                throw;
+            }
+        }
+
+        private void HoldFirstCommit()
+        {
+            if (Interlocked.Exchange(ref _held, 1) != 0) return;
+            _entered.Set();
+            _release.Wait(TimeSpan.FromSeconds(15));
+        }
+
+        internal void Release() => _release.Set();
+
+        public void Dispose()
+        {
+            Release();
+            PomodoroSettingsStore.WaitForAllPendingPersists();
+            PomodoroSettingsStore.Changed -= HoldFirstCommit;
+            _entered.Dispose();
+            _release.Dispose();
+            Directory.Delete(_directory, recursive: true);
+        }
+    }
 }
