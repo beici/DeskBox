@@ -21,14 +21,14 @@
 1. `original_parent`：删除前项目的完整父目录；
 2. `original_name`：删除前项目名。
 
-Rust 打开 Shell namespace CSIDL 10，完整枚举回收站项目。名称通过 `FolderItem.Name` 按 ordinal ignore-case 比较；来源目录通过 `FolderItem2.ExtendedProperty("System.Recycle.DeletedFrom")` 获取，双方先经 `GetFullPathNameW` 规范化，再忽略大小写和末尾目录分隔符比较。
+Rust 打开 Shell namespace CSIDL 10，完整枚举回收站项目。真实名称通过 `FolderItem2.ExtendedProperty("System.FileName")` 获取，按 ordinal ignore-case 比较；该属性同时用于文件和目录，必须是非空字符串，不回退到可能隐藏扩展名的显示名称。来源目录通过 `FolderItem2.ExtendedProperty("System.Recycle.DeletedFrom")` 获取，双方先经 `GetFullPathNameW` 规范化，再忽略大小写和末尾目录分隔符比较。
 
 | 操作 | 行为 |
 | --- | --- |
 | `QUERY` | 完整枚举并返回 `matched_count`；0、1 或大于 1 均可作为成功查询结果 |
 | `RESTORE` | 完整枚举结束后要求 `matched_count == 1`，才对保留的唯一 `FolderItem` 调用 `InvokeVerb("undelete")` |
 
-恢复不会在看到第一个匹配项时提前执行。0 个匹配返回 file-not-found HRESULT；多个匹配返回 `E_UNEXPECTED`，两种情况都不调用恢复 verb。项目名称读取失败，或同名候选项的来源属性读取、类型转换或路径规范化失败，也会保守地让整个操作失败，不能退化为“0 个匹配”。
+恢复不会在看到第一个匹配项时提前执行。0 个匹配返回 file-not-found HRESULT；多个匹配返回 `E_UNEXPECTED`，两种情况都不调用恢复 verb。集合项目、真实名称读取失败，或同名候选项的来源属性读取、类型转换或路径规范化失败，会保守地让整个查询或恢复失败，保留枚举和相应阶段的 HRESULT，不发布不完整匹配数，也不调用恢复 verb。
 
 5B-4C1B1 runner 每轮生成 32 位小写十六进制 run ID，并把它写入三个 owned 项目名。调用恢复前仍先执行查询并要求恰好一个匹配；原生恢复操作自身再次完整枚举并执行同样的唯一性门禁。
 

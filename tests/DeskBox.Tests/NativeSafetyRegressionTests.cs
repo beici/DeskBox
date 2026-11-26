@@ -24,8 +24,19 @@ public sealed class NativeSafetyRegressionTests
             RecycleBinNativeOperation.Query,
             parent,
             name);
-        Assert.True(query.Success, query.Detail);
-        Assert.Equal(0U, query.MatchedCount);
+        if (query.Success)
+        {
+            Assert.Equal(0U, query.MatchedCount);
+            Assert.Equal(DeskBoxNativeHResultOk, query.EnumerateHResult);
+        }
+        else
+        {
+            // A user's real bin can contain an unreadable identity. The native
+            // contract must fail the entire query instead of reporting zero or
+            // one match from an incomplete scan. Deterministic zero/unique/
+            // ambiguous and unreadable-entry cases live in the Rust module.
+            AssertIncompleteIdentityFailure(query);
+        }
 
         RecycleBinNativeCallResult restore = RecycleBinNativeBackend.Invoke(
             RecycleBinNativeOperation.Restore,
@@ -34,11 +45,14 @@ public sealed class NativeSafetyRegressionTests
 
         Assert.Equal(RecycleBinNativeCallFailure.NativeFailure, restore.Failure);
         Assert.Equal(RecycleBinOperationFailedStatus, restore.Status);
-        Assert.NotEqual(1U, restore.MatchedCount);
+        Assert.Equal(0U, restore.MatchedCount);
         Assert.Equal(0U, restore.RestoredCount);
-        // The gate ran the enumeration to completion, then rejected the
-        // restore: the verb phase was neither attempted nor recorded.
-        Assert.Equal(DeskBoxNativeHResultOk, restore.EnumerateHResult);
+        // Either a completed zero-match scan or an explicitly failed identity
+        // scan must reject restore before touching the verb.
+        if (restore.EnumerateHResult != DeskBoxNativeHResultOk)
+        {
+            AssertIncompleteIdentityFailure(restore);
+        }
         Assert.Equal(0U, restore.AttemptedPhases & RecycleBinInvokePhase);
         Assert.Equal(ShortcutNativeModule.HResultNotAttempted, restore.InvokeHResult);
     }
@@ -46,8 +60,23 @@ public sealed class NativeSafetyRegressionTests
     // ABI contract v1: status 7 is DESKBOX_NATIVE_STATUS_OPERATION_FAILED and
     // phase bit 7 is DESKBOX_RECYCLE_BIN_PHASE_INVOKE.
     private const uint RecycleBinOperationFailedStatus = 7;
+    private const uint RecycleBinEnumeratePhase = 1U << 4;
     private const uint RecycleBinInvokePhase = 1U << 7;
     private const int DeskBoxNativeHResultOk = 0;
+
+    private static void AssertIncompleteIdentityFailure(RecycleBinNativeCallResult result)
+    {
+        Assert.Equal(RecycleBinNativeCallFailure.NativeFailure, result.Failure);
+        Assert.Equal(RecycleBinOperationFailedStatus, result.Status);
+        Assert.NotEqual(0U, result.AttemptedPhases & RecycleBinEnumeratePhase);
+        Assert.True(result.EnumerateHResult < 0);
+        Assert.NotEqual(ShortcutNativeModule.HResultNotAttempted, result.EnumerateHResult);
+        Assert.Equal(result.EnumerateHResult, result.OperationHResult);
+        Assert.Equal(0U, result.MatchedCount);
+        Assert.Equal(0U, result.RestoredCount);
+        Assert.Equal(0U, result.AttemptedPhases & RecycleBinInvokePhase);
+        Assert.Equal(ShortcutNativeModule.HResultNotAttempted, result.InvokeHResult);
+    }
 
 
     [Fact]

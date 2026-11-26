@@ -19,6 +19,7 @@ use crate::{
 
 const RECYCLE_BIN_CSIDL: i32 = 10;
 const DELETED_FROM_PROPERTY: &str = "System.Recycle.DeletedFrom";
+const FILE_NAME_PROPERTY: &str = "System.FileName";
 const RESTORE_VERB: &str = "undelete";
 
 pub(crate) unsafe fn execute(
@@ -103,8 +104,7 @@ pub(crate) unsafe fn execute(
         }
     };
 
-    let mut restore_item: Option<FolderItem> = None;
-    for index in 0..count {
+    let matches = collect_matches(count, |index| {
         let index_variant = VARIANT::from(index);
         // SAFETY: The index VARIANT remains alive for the synchronous collection call.
         // ABI contract §2: any item whose identity cannot be fully read makes the
@@ -113,28 +113,33 @@ pub(crate) unsafe fn execute(
         let item = match unsafe { items.Item(&index_variant) } {
             Ok(value) => value,
             Err(error) => {
-                // Skip unreadable foreign Recycle Bin entries rather than aborting
-                // the entire scan before reaching our target item.
                 result.enumerate_hresult = error.code().0;
-                continue;
+                return Err(error.code().0);
             }
         };
 
-        match unsafe { item_name_matches(&item, expected_name, result) } {
-            Ok(true) => {}
-            Ok(false) | Err(_) => continue,
+        if !unsafe { item_name_matches(&item, expected_name, result) }? {
+            return Ok(None);
         }
-        match unsafe { deleted_from_matches(&item, &normalized_parent, result) } {
-            Ok(true) => {}
-            Ok(false) | Err(_) => continue,
+        if !unsafe { deleted_from_matches(&item, &normalized_parent, result) }? {
+            return Ok(None);
         }
+        Ok(Some(item))
+    });
+    let (matched_count, restore_item) = match matches {
+        Ok(matches) => matches,
+        Err(hresult) => {
+            result.enumerate_hresult = hresult;
+            return finish(
+                result,
+                DESKBOX_NATIVE_STATUS_OPERATION_FAILED,
+                hresult,
+                false,
+            );
+        }
+    };
 
-        result.matched_count += 1;
-        if request.operation == DESKBOX_RECYCLE_BIN_OPERATION_RESTORE && result.matched_count == 1 {
-            restore_item = Some(item);
-        }
-    }
-
+    result.matched_count = matched_count;
     result.enumerate_hresult = DESKBOX_NATIVE_S_OK;
     if request.operation == DESKBOX_RECYCLE_BIN_OPERATION_RESTORE {
         if result.matched_count != 1 {
@@ -191,36 +196,58 @@ unsafe fn item_name_matches(
     result: &mut DeskBoxRecycleBinResultV1,
 ) -> Result<bool, i32> {
     result.attempted_phases |= DESKBOX_RECYCLE_BIN_PHASE_ITEM_NAME;
-    // SAFETY: The generated FolderItem owns the returned BSTR.
-    let name = match unsafe { item.Name() } {
+    // System.FileName includes the extension for both files and directories.
+    // Explorer display names can hide extensions and are not exact identities.
+    let name = match unsafe { read_file_name(item) } {
         Ok(value) => value,
-        Err(error) => {
-            result.item_name_hresult = error.code().0;
-            return Err(error.code().0);
+        Err(hresult) => {
+            result.item_name_hresult = hresult;
+            return Err(hresult);
         }
     };
 
     result.item_name_hresult = DESKBOX_NATIVE_S_OK;
-    // SAFETY: Both slices are readable for their declared lengths.
-    if unsafe { CompareStringOrdinal(&name, expected_name, true) == CSTR_EQUAL } {
-        return Ok(true);
-    }
+    Ok(exact_name_matches(&name, expected_name))
+}
 
-    // When Explorer's "Hide extensions for known file types" is enabled,
-    // FolderItem::Name() omits the file extension while System.FileName keeps it.
-    if let Ok(item2) = item.cast::<FolderItem2>() {
-        let file_name_prop = BSTR::from("System.FileName");
-        if let Ok(prop_val) = unsafe { item2.ExtendedProperty(&file_name_prop) }
-            && prop_val.vt() == VT_BSTR
-            && let Ok(full_file_name) = BSTR::try_from(&prop_val)
-        {
-            return Ok(unsafe {
-                CompareStringOrdinal(&full_file_name, expected_name, true) == CSTR_EQUAL
-            });
+unsafe fn read_file_name(item: &FolderItem) -> Result<BSTR, i32> {
+    let item2: FolderItem2 = item.cast().map_err(|error| error.code().0)?;
+    let property_name = BSTR::from(FILE_NAME_PROPERTY);
+    // SAFETY: The property BSTR and FolderItem remain alive for the call.
+    let value = unsafe { item2.ExtendedProperty(&property_name) }
+        .map_err(|error| error.code().0)?;
+    if value.vt() != VT_BSTR {
+        return Err(windows::Win32::Foundation::TYPE_E_TYPEMISMATCH.0);
+    }
+    let name = BSTR::try_from(&value).map_err(|error| error.code().0)?;
+    if name.is_empty() {
+        return Err(windows::Win32::Foundation::E_UNEXPECTED.0);
+    }
+    Ok(name)
+}
+
+fn exact_name_matches(name: &[u16], expected_name: &[u16]) -> bool {
+    // SAFETY: Both slices are readable for their declared lengths.
+    unsafe { CompareStringOrdinal(name, expected_name, true) == CSTR_EQUAL }
+}
+
+fn collect_matches<T>(
+    count: i32,
+    mut read_match: impl FnMut(i32) -> Result<Option<T>, i32>,
+) -> Result<(u32, Option<T>), i32> {
+    let mut matched_count = 0;
+    let mut first_match = None;
+    for index in 0..count {
+        // An unreadable identity invalidates the whole scan, including any
+        // previously found match. Only a completed scan may publish a count.
+        if let Some(item) = read_match(index)? {
+            matched_count += 1;
+            if first_match.is_none() {
+                first_match = Some(item);
+            }
         }
     }
-
-    Ok(false)
+    Ok((matched_count, first_match))
 }
 
 unsafe fn deleted_from_matches(
@@ -278,4 +305,57 @@ fn finish(
     result.operation_hresult = operation_hresult;
     result.operation_succeeded = u32::from(succeeded);
     status
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn incomplete_identity_never_produces_a_unique_match() {
+        let failure = windows::Win32::Foundation::E_ACCESSDENIED.0;
+        for failed_index in 0..3 {
+            let mut visited = 0;
+            let matches = collect_matches(3, |index| {
+                visited += 1;
+                if index == failed_index {
+                    Err(failure)
+                } else if index == 0 || (failed_index == 0 && index == 1) {
+                    Ok(Some(index))
+                } else {
+                    Ok(None)
+                }
+            });
+
+            assert_eq!(matches, Err(failure));
+            assert_eq!(visited, failed_index + 1);
+        }
+    }
+
+    #[test]
+    fn complete_identity_scan_distinguishes_zero_unique_and_ambiguous_matches() {
+        let none = collect_matches::<i32>(3, |_| Ok(None));
+        assert_eq!(none, Ok((0, None)));
+        assert_eq!(collect_matches::<i32>(0, |_| panic!("empty scan")), Ok((0, None)));
+
+        let unique = collect_matches(3, |index| Ok((index == 1).then_some(index)));
+        assert_eq!(unique, Ok((1, Some(1))));
+
+        let ambiguous = collect_matches(3, |index| Ok((index != 1).then_some(index)));
+        assert_eq!(ambiguous, Ok((2, Some(0))));
+    }
+
+    #[test]
+    fn exact_file_name_does_not_match_the_hidden_extension_display_name() {
+        let file_name: Vec<u16> = "report.txt".encode_utf16().collect();
+        let display_name: Vec<u16> = "report".encode_utf16().collect();
+        let same_file: Vec<u16> = "REPORT.TXT".encode_utf16().collect();
+        assert!(!exact_name_matches(&file_name, &display_name));
+        assert!(exact_name_matches(&file_name, &same_file));
+
+        // System.FileName also identifies directories, including names with dots.
+        let directory: Vec<u16> = "archive.v1".encode_utf16().collect();
+        let same_directory: Vec<u16> = "ARCHIVE.V1".encode_utf16().collect();
+        assert!(exact_name_matches(&directory, &same_directory));
+    }
 }
