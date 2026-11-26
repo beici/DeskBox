@@ -66,9 +66,6 @@ internal static class TodoCapabilityMutations
             }
 
             var store = new TodoWidgetStore(widgetsRoot, targetWidgetId);
-            TodoWidgetData data = await store.LoadAsync().ConfigureAwait(false);
-            data.Items ??= [];
-
             (bool isImportant, string? colorMarker) = MapPriorityInput(priority);
             DateTimeOffset nowUtc = DateTimeOffset.UtcNow;
             bool insertBottom = string.Equals(
@@ -92,29 +89,35 @@ internal static class TodoCapabilityMutations
                 IsDeleted = false
             };
 
-            if (insertBottom)
+            // The shared store gate must cover both the latest read and the
+            // write; the Custom-only lock cannot serialize reminder writers.
+            await store.MutateAsync(data =>
             {
-                item.SortOrder = data.Items
-                    .Where(static i => i is not null && !i.IsDeleted)
-                    .Select(static i => i.SortOrder)
-                    .DefaultIfEmpty(-1)
-                    .Max() + 1;
-                data.Items.Add(item);
-            }
-            else
-            {
-                foreach (TodoItem existing in data.Items)
+                data.Items ??= [];
+                if (insertBottom)
                 {
-                    if (existing is not null && !existing.IsDeleted)
+                    item.SortOrder = data.Items
+                        .Where(static i => i is not null && !i.IsDeleted)
+                        .Select(static i => i.SortOrder)
+                        .DefaultIfEmpty(-1)
+                        .Max() + 1;
+                    data.Items.Add(item);
+                }
+                else
+                {
+                    foreach (TodoItem existing in data.Items)
                     {
-                        existing.SortOrder += 1;
+                        if (existing is not null && !existing.IsDeleted)
+                        {
+                            existing.SortOrder += 1;
+                        }
                     }
+
+                    data.Items.Insert(0, item);
                 }
 
-                data.Items.Insert(0, item);
-            }
-
-            await store.SaveAsync(data).ConfigureAwait(false);
+                return true;
+            }).ConfigureAwait(false);
             await notifyRefresherAsync(targetWidgetId).ConfigureAwait(false);
 
             return true;
@@ -145,7 +148,7 @@ internal static class TodoCapabilityMutations
             notifyRefresherAsync,
             liveBridge,
             liveMutator: (bridge, widgetId, id) => bridge.TryToggleAsync(widgetId, id),
-            applyOfflineAsync: static (store, data, item, nowUtc) =>
+            applyOffline: static (data, item, nowUtc) =>
             {
                 bool nextCompleted = !item.IsCompleted;
                 if (nextCompleted)
@@ -192,8 +195,7 @@ internal static class TodoCapabilityMutations
 
                 item.UpdatedAt = nowUtc;
                 item.DeviceId = DeviceIdentity.Id;
-                _ = store;
-                return Task.FromResult((Changed: true, NeedsAttachmentSweep: false));
+                return (Changed: true, NeedsAttachmentSweep: false);
             });
     }
 
@@ -213,7 +215,7 @@ internal static class TodoCapabilityMutations
             notifyRefresherAsync,
             liveBridge,
             liveMutator: (bridge, widgetId, id) => bridge.TryRemoveAsync(widgetId, id),
-            applyOfflineAsync: static (store, data, item, nowUtc) =>
+            applyOffline: static (data, item, nowUtc) =>
             {
                 TodoItem? deferred = FindDeferredGeneratedOccurrenceInStore(
                     data.Items,
@@ -225,8 +227,7 @@ internal static class TodoCapabilityMutations
                     TombstoneOfflineItem(deferred, nowUtc);
                 }
 
-                _ = store;
-                return Task.FromResult((Changed: true, NeedsAttachmentSweep: true));
+                return (Changed: true, NeedsAttachmentSweep: true);
             });
     }
 
@@ -246,7 +247,7 @@ internal static class TodoCapabilityMutations
             notifyRefresherAsync,
             liveBridge,
             liveMutator: (bridge, widgetId, id) => bridge.TryCyclePriorityAsync(widgetId, id),
-            applyOfflineAsync: static (store, data, item, nowUtc) =>
+            applyOffline: static (data, item, nowUtc) =>
             {
                 string current = ResolvePriorityString(item);
                 string next = current switch
@@ -269,8 +270,7 @@ internal static class TodoCapabilityMutations
                     deferred.DeviceId = DeviceIdentity.Id;
                 }
 
-                _ = store;
-                return Task.FromResult((Changed: true, NeedsAttachmentSweep: false));
+                return (Changed: true, NeedsAttachmentSweep: false);
             });
     }
 
@@ -340,62 +340,71 @@ internal static class TodoCapabilityMutations
                 }
 
                 var store = new TodoWidgetStore(widgetsRoot, widgetId);
-                TodoWidgetData data = await store.LoadAsync().ConfigureAwait(false);
-                if (data.Items is not { Count: > 0 })
+                int widgetCleared = 0;
+                await store.MutateAsync(data =>
                 {
-                    continue;
-                }
-
-                var matchedCompleted = new List<TodoItem>();
-                foreach (TodoItem item in data.Items)
-                {
-                    if (item is null || item.IsDeleted || !item.IsCompleted)
+                    if (data.Items is not { Count: > 0 })
                     {
-                        continue;
+                        return false;
                     }
 
-                    if (filterDate.HasValue)
+                    var matchedCompleted = new List<TodoItem>();
+                    foreach (TodoItem item in data.Items)
                     {
-                        if (!item.DueDate.HasValue)
+                        if (item is null || item.IsDeleted || !item.IsCompleted)
                         {
                             continue;
                         }
 
-                        DateOnly itemLocalDate = DateOnly.FromDateTime(item.DueDate.Value.ToLocalTime().DateTime);
-                        if (itemLocalDate != filterDate.Value)
+                        if (filterDate.HasValue)
                         {
-                            continue;
+                            if (!item.DueDate.HasValue)
+                            {
+                                continue;
+                            }
+
+                            DateOnly itemLocalDate = DateOnly.FromDateTime(item.DueDate.Value.ToLocalTime().DateTime);
+                            if (itemLocalDate != filterDate.Value)
+                            {
+                                continue;
+                            }
+                        }
+
+                        matchedCompleted.Add(item);
+                    }
+
+                    if (matchedCompleted.Count == 0)
+                    {
+                        return false;
+                    }
+
+                    var itemsToTombstone = new List<TodoItem>(matchedCompleted);
+                    foreach (TodoItem completedItem in matchedCompleted)
+                    {
+                        if (FindDeferredGeneratedOccurrenceInStore(data.Items, completedItem, localToday) is { } deferred &&
+                            !itemsToTombstone.Contains(deferred))
+                        {
+                            itemsToTombstone.Add(deferred);
                         }
                     }
 
-                    matchedCompleted.Add(item);
-                }
+                    foreach (TodoItem entry in itemsToTombstone)
+                    {
+                        TombstoneOfflineItem(entry, nowUtc);
+                    }
 
-                if (matchedCompleted.Count == 0)
+                    widgetCleared = matchedCompleted.Count;
+                    return true;
+                }).ConfigureAwait(false);
+                if (widgetCleared == 0)
                 {
                     continue;
                 }
 
-                var itemsToTombstone = new List<TodoItem>(matchedCompleted);
-                foreach (TodoItem completedItem in matchedCompleted)
-                {
-                    if (FindDeferredGeneratedOccurrenceInStore(data.Items, completedItem, localToday) is { } deferred &&
-                        !itemsToTombstone.Contains(deferred))
-                    {
-                        itemsToTombstone.Add(deferred);
-                    }
-                }
-
-                foreach (TodoItem entry in itemsToTombstone)
-                {
-                    TombstoneOfflineItem(entry, nowUtc);
-                }
-
-                await store.SaveAsync(data).ConfigureAwait(false);
-                await RecycleOfflineStoreAttachmentsAsync(store, data).ConfigureAwait(false);
+                await RecycleOfflineStoreAttachmentsAsync(store).ConfigureAwait(false);
                 await notifyRefresherAsync(widgetId).ConfigureAwait(false);
 
-                clearedCount += matchedCompleted.Count;
+                clearedCount += widgetCleared;
             }
 
             return clearedCount;
@@ -440,7 +449,7 @@ internal static class TodoCapabilityMutations
             liveMutator: (bridge, widgetId, id) => bridge.TryUpdateAsync is not null
                 ? bridge.TryUpdateAsync(widgetId, id, trimmedTitle, parsedDueDate, updateDueDate, parsedPriority)
                 : Task.FromResult<bool?>(null),
-            applyOfflineAsync: (store, data, item, nowUtc) =>
+            applyOffline: (data, item, nowUtc) =>
             {
                 if (trimmedTitle is not null)
                 {
@@ -473,8 +482,7 @@ internal static class TodoCapabilityMutations
 
                 item.UpdatedAt = nowUtc;
                 item.DeviceId = DeviceIdentity.Id;
-                _ = store;
-                return Task.FromResult((Changed: true, NeedsAttachmentSweep: false));
+                return (Changed: true, NeedsAttachmentSweep: false);
             });
     }
 
@@ -532,41 +540,44 @@ internal static class TodoCapabilityMutations
                 }
 
                 var store = new TodoWidgetStore(widgetsRoot, widgetId);
-                TodoWidgetData data = await store.LoadAsync().ConfigureAwait(false);
-                if (data.Items is not { Count: > 0 })
-                {
-                    continue;
-                }
-
                 int widgetRolled = 0;
-                foreach (TodoItem item in data.Items)
+                await store.MutateAsync(data =>
                 {
-                    if (item is null || item.IsDeleted || item.IsCompleted || !item.DueDate.HasValue)
+                    if (data.Items is not { Count: > 0 })
                     {
-                        continue;
+                        return false;
                     }
 
-                    DateOnly itemLocalDate = DateOnly.FromDateTime(item.DueDate.Value.ToLocalTime().DateTime);
-                    if (itemLocalDate >= localToday)
+                    foreach (TodoItem item in data.Items)
                     {
-                        continue;
+                        if (item is null || item.IsDeleted || item.IsCompleted || !item.DueDate.HasValue)
+                        {
+                            continue;
+                        }
+
+                        DateOnly itemLocalDate = DateOnly.FromDateTime(item.DueDate.Value.ToLocalTime().DateTime);
+                        if (itemLocalDate >= localToday)
+                        {
+                            continue;
+                        }
+
+                        item.DueDate = normalizedTarget;
+                        item.HasDueTime = false;
+                        item.SnoozedUntil = null;
+                        item.SnoozeLastNotifiedAt = null;
+                        item.UpdatedAt = nowUtc;
+                        item.DeviceId = DeviceIdentity.Id;
+                        widgetRolled++;
                     }
 
-                    item.DueDate = normalizedTarget;
-                    item.HasDueTime = false;
-                    item.SnoozedUntil = null;
-                    item.SnoozeLastNotifiedAt = null;
-                    item.UpdatedAt = nowUtc;
-                    item.DeviceId = DeviceIdentity.Id;
-                    widgetRolled++;
-                }
+                    return widgetRolled > 0;
+                }).ConfigureAwait(false);
 
                 if (widgetRolled == 0)
                 {
                     continue;
                 }
 
-                await store.SaveAsync(data).ConfigureAwait(false);
                 await notifyRefresherAsync(widgetId).ConfigureAwait(false);
 
                 rolledCount += widgetRolled;
@@ -608,7 +619,7 @@ internal static class TodoCapabilityMutations
         Func<string, Task> notifyRefresherAsync,
         TodoLiveWidgetMutationBridge? liveBridge,
         Func<TodoLiveWidgetMutationBridge, string, string, Task<bool?>> liveMutator,
-        Func<TodoWidgetStore, TodoWidgetData, TodoItem, DateTimeOffset, Task<(bool Changed, bool NeedsAttachmentSweep)>> applyOfflineAsync)
+        Func<TodoWidgetData, TodoItem, DateTimeOffset, (bool Changed, bool NeedsAttachmentSweep)> applyOffline)
     {
         string trimmedId = itemId?.Trim() ?? string.Empty;
         if (string.IsNullOrWhiteSpace(trimmedId))
@@ -651,31 +662,42 @@ internal static class TodoCapabilityMutations
                 }
 
                 var store = new TodoWidgetStore(widgetsRoot, widgetId);
-                TodoWidgetData data = await store.LoadAsync().ConfigureAwait(false);
-                if (data.Items is not { Count: > 0 })
+                bool targetFound = false;
+                bool changed = false;
+                bool needsSweep = false;
+                await store.MutateAsync(data =>
+                {
+                    if (data.Items is not { Count: > 0 })
+                    {
+                        return false;
+                    }
+
+                    TodoItem? target = data.Items.FirstOrDefault(i =>
+                        i is not null &&
+                        !i.IsDeleted &&
+                        string.Equals(i.Id, trimmedId, StringComparison.OrdinalIgnoreCase));
+                    if (target is null)
+                    {
+                        return false;
+                    }
+
+                    targetFound = true;
+                    (changed, needsSweep) = applyOffline(data, target, nowUtc);
+                    return changed;
+                }).ConfigureAwait(false);
+                if (!targetFound)
                 {
                     continue;
                 }
 
-                TodoItem? target = data.Items.FirstOrDefault(i =>
-                    i is not null &&
-                    !i.IsDeleted &&
-                    string.Equals(i.Id, trimmedId, StringComparison.OrdinalIgnoreCase));
-                if (target is null)
-                {
-                    continue;
-                }
-
-                (bool changed, bool needsSweep) = await applyOfflineAsync(store, data, target, nowUtc).ConfigureAwait(false);
                 if (!changed)
                 {
                     return false;
                 }
 
-                await store.SaveAsync(data).ConfigureAwait(false);
                 if (needsSweep)
                 {
-                    await RecycleOfflineStoreAttachmentsAsync(store, data).ConfigureAwait(false);
+                    await RecycleOfflineStoreAttachmentsAsync(store).ConfigureAwait(false);
                 }
 
                 await notifyRefresherAsync(widgetId).ConfigureAwait(false);
@@ -756,7 +778,7 @@ internal static class TodoCapabilityMutations
         TodoWidgetStore.StripTombstonePayload(item);
     }
 
-    private static async Task RecycleOfflineStoreAttachmentsAsync(TodoWidgetStore store, TodoWidgetData data)
+    private static async Task RecycleOfflineStoreAttachmentsAsync(TodoWidgetStore store)
     {
         try
         {
@@ -765,50 +787,55 @@ internal static class TodoCapabilityMutations
                 return;
             }
 
-            var referencedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var tombstoneIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (TodoItem item in data.Items)
+            // Another writer may have committed since this mutation. Read
+            // that document and keep its gate through the last recycle.
+            await store.WithCommittedSnapshotAsync(async data =>
             {
-                if (item is null)
+                var referencedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var tombstoneIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (TodoItem item in data.Items)
                 {
-                    continue;
-                }
-
-                if (item.IsDeleted)
-                {
-                    if (!string.IsNullOrWhiteSpace(item.Id))
-                    {
-                        tombstoneIds.Add(item.Id);
-                    }
-
-                    continue;
-                }
-
-                foreach (TodoAttachment attachment in item.Attachments ?? [])
-                {
-                    if (attachment is null || string.IsNullOrWhiteSpace(attachment.FilePath))
+                    if (item is null)
                     {
                         continue;
                     }
 
-                    try
+                    if (item.IsDeleted)
                     {
-                        referencedPaths.Add(Path.GetFullPath(attachment.FilePath));
+                        if (!string.IsNullOrWhiteSpace(item.Id))
+                        {
+                            tombstoneIds.Add(item.Id);
+                        }
+
+                        continue;
                     }
-                    catch
+
+                    foreach (TodoAttachment attachment in item.Attachments ?? [])
                     {
-                        referencedPaths.Add(attachment.FilePath);
+                        if (attachment is null || string.IsNullOrWhiteSpace(attachment.FilePath))
+                        {
+                            continue;
+                        }
+
+                        try
+                        {
+                            referencedPaths.Add(Path.GetFullPath(attachment.FilePath));
+                        }
+                        catch
+                        {
+                            referencedPaths.Add(attachment.FilePath);
+                        }
                     }
                 }
-            }
 
-            var fileService = new FileService();
-            await AttachmentStorageService.RecycleUnreferencedManagedCopiesAsync(
-                store.AttachmentDirectory,
-                referencedPaths,
-                path => fileService.DeleteEntryAsync(path, recycle: true),
-                tombstoneIds,
-                TimeSpan.FromMinutes(2)).ConfigureAwait(false);
+                var fileService = new FileService();
+                return await AttachmentStorageService.RecycleUnreferencedManagedCopiesAsync(
+                    store.AttachmentDirectory,
+                    referencedPaths,
+                    path => fileService.DeleteEntryAsync(path, recycle: true),
+                    tombstoneIds,
+                    TimeSpan.FromMinutes(2)).ConfigureAwait(false);
+            }).ConfigureAwait(false);
         }
         catch
         {
