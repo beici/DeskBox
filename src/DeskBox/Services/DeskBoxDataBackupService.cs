@@ -1504,6 +1504,11 @@ public sealed partial class DeskBoxDataBackupService
                     "The restore was cancelled by the user.");
             }
 
+            // The staged permission store is part of the incoming payload, not an
+            // authority for it. Establish local provenance before any directory swap.
+            await PrepareRestoredCustomWidgetTrustAsync(
+                stagedDataDirectory, stagedDataDirectory, resetPermissions: true, cancellationToken);
+
             rollbackRoot = Path.Combine(_rootPath, "restore-rollback", Guid.NewGuid().ToString("N"));
             string rollbackDataDirectory = Path.Combine(rollbackRoot, "data");
             Directory.CreateDirectory(rollbackRoot);
@@ -1516,6 +1521,7 @@ public sealed partial class DeskBoxDataBackupService
             {
                 Directory.Move(stagedDataDirectory, DataDirectory);
                 swapCompleted = true;
+                CustomWidgetTrustStore.Shared.InvalidateCache();
             }
             catch
             {
@@ -1732,6 +1738,12 @@ public sealed partial class DeskBoxDataBackupService
                         .GetRelativePath(stagedDataDirectory, stagedFile)
                         .Replace(Path.DirectorySeparatorChar, '/')),
                     StringComparer.OrdinalIgnoreCase);
+
+                if (domain == CloudBackupDomain.CustomWidgets)
+                {
+                    await PrepareRestoredCustomWidgetTrustAsync(
+                        stagedDataDirectory, DataDirectory, resetPermissions: false, cancellationToken);
+                }
 
                 foreach (string stagedFile in stagedFiles)
                 {
@@ -2178,36 +2190,31 @@ public sealed partial class DeskBoxDataBackupService
             string liveWidgetDir = Path.Combine(liveWidgetsDirectory, widgetId);
             string stagedManifestPath = Path.Combine(stagedWidgetDir, "manifest.json");
             string liveManifestPath = Path.Combine(liveWidgetDir, "manifest.json");
-            bool stagedManifestWon = false;
-
-            if (File.Exists(stagedManifestPath))
-            {
-                Directory.CreateDirectory(liveWidgetDir);
-                if (!File.Exists(liveManifestPath))
-                {
-                    CustomWidgetStorageFileOps.CopyFileOverwrite(stagedManifestPath, liveManifestPath);
-                    stagedManifestWon = true;
-                }
-                else
-                {
-                    string stagedManifestJson = await File.ReadAllTextAsync(stagedManifestPath, cancellationToken);
-                    string liveManifestJson = await File.ReadAllTextAsync(liveManifestPath, cancellationToken);
-                    if (ShouldRemoteCustomManifestWin(stagedManifestJson, liveManifestJson))
-                    {
-                        CustomWidgetStorageFileOps.ReplaceTextFileAtomically(liveManifestPath, stagedManifestJson);
-                        stagedManifestWon = true;
-                    }
-                }
-            }
-
             string stagedLogicPath = Path.Combine(stagedWidgetDir, "logic.js");
             string liveLogicPath = Path.Combine(liveWidgetDir, "logic.js");
-            if (File.Exists(stagedLogicPath) && (stagedManifestWon || !File.Exists(liveLogicPath)))
+            string? stagedManifestJson = await ReadCustomWidgetSurfaceFileAsync(stagedManifestPath, cancellationToken);
+            string? liveManifestJson = await ReadCustomWidgetSurfaceFileAsync(liveManifestPath, cancellationToken);
+            string? stagedLogic = await ReadCustomWidgetSurfaceFileAsync(stagedLogicPath, cancellationToken);
+            string? liveLogic = await ReadCustomWidgetSurfaceFileAsync(liveLogicPath, cancellationToken);
+            bool stagedManifestWon = stagedManifestJson is not null &&
+                (liveManifestJson is null || ShouldRemoteCustomManifestWin(stagedManifestJson, liveManifestJson));
+            bool copyStagedLogic = stagedLogic is not null && (stagedManifestWon || liveLogic is null);
+            string? finalManifest = stagedManifestWon ? stagedManifestJson : liveManifestJson;
+            string? finalLogic = copyStagedLogic ? stagedLogic : stagedManifestWon ? null : liveLogic;
+
+            RecordRestoredCustomWidgetSurface(
+                trustStore, widgetId, finalManifest, finalLogic, liveManifestJson, liveLogic);
+
+            if (stagedManifestWon)
             {
-                Directory.CreateDirectory(liveWidgetDir);
-                CustomWidgetStorageFileOps.CopyFileOverwrite(stagedLogicPath, liveLogicPath);
+                CustomWidgetStorageFileOps.ReplaceTextFileAtomically(liveManifestPath, stagedManifestJson!);
             }
-            else if (!File.Exists(stagedLogicPath) && stagedManifestWon && File.Exists(liveLogicPath))
+
+            if (copyStagedLogic)
+            {
+                CustomWidgetStorageFileOps.ReplaceTextFileAtomically(liveLogicPath, stagedLogic!);
+            }
+            else if (stagedManifestWon && liveLogic is not null)
             {
                 CustomWidgetStorageFileOps.DeleteFileIfExists(liveLogicPath);
             }
@@ -2261,7 +2268,6 @@ public sealed partial class DeskBoxDataBackupService
                 CustomWidgetStorageFileOps.CopyFileOverwrite(stagedRevisionsPath, liveRevisionsPath);
             }
 
-            EnsureRestoredCustomWidgetProvenance(trustStore, widgetId);
             string stagedStorePath = Path.Combine(stagedWidgetDir, "store.json");
             string liveStorePath = Path.Combine(liveWidgetDir, "store.json");
             if (!File.Exists(stagedStorePath))
@@ -2421,7 +2427,6 @@ public sealed partial class DeskBoxDataBackupService
         }
 
         var restoredIds = new List<string>();
-        var trustStore = new CustomWidgetTrustStore(DataDirectory);
         foreach (string stagedWidgetDir in Directory.EnumerateDirectories(stagedWidgetsDirectory))
         {
             string widgetId = Path.GetFileName(stagedWidgetDir);
@@ -2436,7 +2441,6 @@ public sealed partial class DeskBoxDataBackupService
             if (File.Exists(liveManifestPath) || File.Exists(liveStorePath))
             {
                 restoredIds.Add(widgetId);
-                EnsureRestoredCustomWidgetProvenance(trustStore, widgetId);
             }
         }
 
@@ -2586,20 +2590,75 @@ public sealed partial class DeskBoxDataBackupService
         return changed;
     }
 
-    private void EnsureRestoredCustomWidgetProvenance(CustomWidgetTrustStore trustStore, string widgetId)
+    private static async Task PrepareRestoredCustomWidgetTrustAsync(
+        string stagedDataDirectory,
+        string targetDataDirectory,
+        bool resetPermissions,
+        CancellationToken cancellationToken)
     {
-        string path = Path.Combine(DataDirectory, CustomWidgetDataStore.SubdirectoryName, widgetId, "manifest.json");
-        bool isOfficialBuiltIn = !File.Exists(path) && CustomWidgetTemplates.IsKnownBuiltInTemplate(widgetId);
-        if (File.Exists(path))
+        if (resetPermissions)
         {
-            try { string raw = File.ReadAllText(path); isOfficialBuiltIn = CustomWidgetManifestParser.Parse(raw).Manifest is { } m && CustomWidgetTemplates.IsKnownBuiltInTemplate(m.Id) && CustomWidgetManifestMetadataStamper.ShouldAllowAutomaticOfficialUpgrade(raw); }
-            catch { }
+            // Even a matching self-reported surface hash in an incoming permission
+            // file cannot authorize incoming code. Deletion errors must abort the swap.
+            File.Delete(Path.Combine(targetDataDirectory, "widget-permissions.json"));
         }
-        if (!isOfficialBuiltIn)
+
+        string[] stagedWidgetDirectories;
+        try
         {
-            trustStore.RegisterWidgetProvenance(widgetId, trustedLocalAuthoring: false);
-            CustomWidgetTrustStore.Shared.InvalidateCache();
+            stagedWidgetDirectories = Directory.GetDirectories(
+                Path.Combine(stagedDataDirectory, CustomWidgetDataStore.SubdirectoryName));
         }
+        catch (DirectoryNotFoundException)
+        {
+            return;
+        }
+
+        var trustStore = new CustomWidgetTrustStore(targetDataDirectory);
+        foreach (string stagedWidgetDirectory in stagedWidgetDirectories)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            string widgetId = Path.GetFileName(stagedWidgetDirectory);
+            string targetWidgetDirectory = Path.Combine(
+                targetDataDirectory, CustomWidgetDataStore.SubdirectoryName, widgetId);
+            string? manifest = await ReadCustomWidgetSurfaceFileAsync(
+                Path.Combine(stagedWidgetDirectory, "manifest.json"), cancellationToken);
+            string? logic = await ReadCustomWidgetSurfaceFileAsync(
+                Path.Combine(stagedWidgetDirectory, "logic.js"), cancellationToken);
+            string? previousManifest = resetPermissions ? null : await ReadCustomWidgetSurfaceFileAsync(
+                Path.Combine(targetWidgetDirectory, "manifest.json"), cancellationToken);
+            string? previousLogic = resetPermissions ? null : await ReadCustomWidgetSurfaceFileAsync(
+                Path.Combine(targetWidgetDirectory, "logic.js"), cancellationToken);
+            RecordRestoredCustomWidgetSurface(
+                trustStore, widgetId, manifest, logic, previousManifest, previousLogic);
+        }
+    }
+
+    private static void RecordRestoredCustomWidgetSurface(
+        CustomWidgetTrustStore trustStore, string widgetId,
+        string? manifest, string? logic, string? previousManifest, string? previousLogic)
+    {
+        // Compare the actual payload too: a prior attempt may have persisted the
+        // final hash and crashed before replacing both executable files.
+        bool executableFilesChanged = !string.Equals(
+            CustomWidgetTrustStore.ComputeExecutableSurfaceHash(previousManifest, previousLogic),
+            CustomWidgetTrustStore.ComputeExecutableSurfaceHash(manifest, logic),
+            StringComparison.Ordinal);
+        trustStore.RecordExecutableSurfaceAfterWrite(
+            widgetId, manifest, logic, trustedLocalAuthoring: false,
+            requirePersistence: true, revokePrivilegedOverrides: executableFilesChanged);
+        CustomWidgetTrustStore.Shared.InvalidateCache();
+    }
+
+    private static async Task<string?> ReadCustomWidgetSurfaceFileAsync(
+        string path, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await File.ReadAllTextAsync(path, cancellationToken);
+        }
+        catch (FileNotFoundException) { return null; }
+        catch (DirectoryNotFoundException) { return null; }
     }
 
     private WidgetConfig BuildRestoredCustomWidgetConfig(string widgetId, int cascadeIndex)

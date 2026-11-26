@@ -308,10 +308,19 @@ public sealed class CustomWidgetTrustStore
                 new Dictionary<CustomWidgetPermissionKind, bool>());
         }
 
-        string key = widgetId.Trim();
+        string key = CustomWidgetDataStore.GetSafeWidgetFileName(widgetId);
         lock (_sync)
         {
             EnsureLoadedNoLock();
+            if (_transientLoadFailed)
+            {
+                // An unreadable authority must not fall back to a manifest
+                // assertion, or reuse stale grants while revocation is unknown.
+                return new CustomWidgetTrustProfile(
+                    key, TrustedLocalAuthoring: false,
+                    new Dictionary<CustomWidgetPermissionKind, bool>());
+            }
+
             if (_cache!.TryGetValue(key, out StoredTrustEntry? entry))
             {
                 return ToProfile(key, entry);
@@ -339,7 +348,7 @@ public sealed class CustomWidgetTrustStore
             return;
         }
 
-        string key = widgetId.Trim();
+        string key = CustomWidgetDataStore.GetSafeWidgetFileName(widgetId);
         lock (_sync)
         {
             EnsureLoadedNoLock();
@@ -638,55 +647,71 @@ public sealed class CustomWidgetTrustStore
         string? logicJs,
         bool trustedLocalAuthoring,
         bool preserveTrustedAuthoringOnExternalWrite = false,
-        bool preserveExistingTrustedStateOnHostWrite = false)
+        bool preserveExistingTrustedStateOnHostWrite = false,
+        bool requirePersistence = false,
+        bool revokePrivilegedOverrides = false)
     {
         if (string.IsNullOrWhiteSpace(widgetId))
         {
+            if (requirePersistence)
+            {
+                throw new ArgumentException("A widget identity is required before publishing restored code.", nameof(widgetId));
+            }
+
             return;
         }
 
-        string key = widgetId.Trim();
+        string key = CustomWidgetDataStore.GetSafeWidgetFileName(widgetId);
         string hash = ComputeExecutableSurfaceHash(manifestJson, logicJs);
         lock (_sync)
         {
-            EnsureLoadedNoLock();
-            if (!_cache!.TryGetValue(key, out StoredTrustEntry? entry))
+            try
             {
-                _cache[key] = new StoredTrustEntry
+                EnsureLoadedNoLock(requirePersistence);
+                if (!_cache!.TryGetValue(key, out StoredTrustEntry? entry))
                 {
-                    TrustedLocalAuthoring = preserveTrustedAuthoringOnExternalWrite ||
-                        (trustedLocalAuthoring && !preserveExistingTrustedStateOnHostWrite),
-                    ExecutableSurfaceHash = hash
-                };
-                PersistNoLock();
-                return;
-            }
-
-            bool surfaceChanged =
-                string.IsNullOrEmpty(entry.ExecutableSurfaceHash) ||
-                !string.Equals(entry.ExecutableSurfaceHash, hash, StringComparison.Ordinal);
-            if (!trustedLocalAuthoring)
-            {
-                if (!preserveTrustedAuthoringOnExternalWrite)
-                {
-                    entry.TrustedLocalAuthoring = false;
+                    _cache[key] = new StoredTrustEntry
+                    {
+                        TrustedLocalAuthoring = preserveTrustedAuthoringOnExternalWrite ||
+                            (trustedLocalAuthoring && !preserveExistingTrustedStateOnHostWrite),
+                        ExecutableSurfaceHash = hash
+                    };
+                    PersistNoLock(requirePersistence);
+                    return;
                 }
 
-                if (surfaceChanged)
+                bool surfaceChanged =
+                    string.IsNullOrEmpty(entry.ExecutableSurfaceHash) ||
+                    !string.Equals(entry.ExecutableSurfaceHash, hash, StringComparison.Ordinal);
+                if (!trustedLocalAuthoring)
                 {
-                    foreach (CustomWidgetPermissionKind kind in RevocablePrivilegedPermissions)
+                    if (!preserveTrustedAuthoringOnExternalWrite)
                     {
-                        string privilegedKey = ToKey(kind);
-                        if (entry.Overrides.TryGetValue(privilegedKey, out bool enabled) && enabled)
+                        entry.TrustedLocalAuthoring = false;
+                    }
+
+                    if (surfaceChanged || revokePrivilegedOverrides)
+                    {
+                        foreach (CustomWidgetPermissionKind kind in RevocablePrivilegedPermissions)
                         {
-                            entry.Overrides.Remove(privilegedKey);
+                            string privilegedKey = ToKey(kind);
+                            if (entry.Overrides.TryGetValue(privilegedKey, out bool enabled) && enabled)
+                            {
+                                entry.Overrides.Remove(privilegedKey);
+                            }
                         }
                     }
                 }
-            }
 
-            entry.ExecutableSurfaceHash = hash;
-            PersistNoLock();
+                entry.ExecutableSurfaceHash = hash;
+                PersistNoLock(requirePersistence);
+            }
+            catch when (requirePersistence)
+            {
+                // A failed durable write must not become the baseline of a retry.
+                InvalidateCache();
+                throw;
+            }
         }
     }
 
@@ -697,7 +722,7 @@ public sealed class CustomWidgetTrustStore
             return;
         }
 
-        string key = widgetId.Trim();
+        string key = CustomWidgetDataStore.GetSafeWidgetFileName(widgetId);
         lock (_sync)
         {
             EnsureLoadedNoLock();
@@ -725,7 +750,7 @@ public sealed class CustomWidgetTrustStore
             return;
         }
 
-        string key = widgetId.Trim();
+        string key = CustomWidgetDataStore.GetSafeWidgetFileName(widgetId);
         lock (_sync)
         {
             EnsureLoadedNoLock();
@@ -769,7 +794,7 @@ public sealed class CustomWidgetTrustStore
         lock (_sync)
         {
             EnsureLoadedNoLock();
-            if (_cache!.Remove(widgetId.Trim()))
+            if (_cache!.Remove(CustomWidgetDataStore.GetSafeWidgetFileName(widgetId)))
             {
                 PersistNoLock();
             }
@@ -1012,14 +1037,33 @@ public sealed class CustomWidgetTrustStore
 
     private bool _transientLoadFailed;
 
-    private void EnsureLoadedNoLock()
+    private void EnsureLoadedNoLock(bool requirePersistence = false)
     {
-        if (!File.Exists(_filePath))
+        bool fileExists;
+        try
+        {
+            if ((File.GetAttributes(_filePath) & FileAttributes.Directory) != 0)
+            {
+                throw new IOException("The custom widget permission store is not a file.");
+            }
+
+            fileExists = true;
+        }
+        catch (FileNotFoundException) { fileExists = false; }
+        catch (DirectoryNotFoundException) { fileExists = false; }
+        catch (Exception error) when (!requirePersistence && (error is IOException or UnauthorizedAccessException))
+        {
+            _transientLoadFailed = true;
+            _cache ??= new Dictionary<string, StoredTrustEntry>(StringComparer.OrdinalIgnoreCase);
+            return;
+        }
+
+        if (!fileExists)
         {
             _transientLoadFailed = false;
-            if (_cache is null || _lastLoadedWriteUtcTicks != 0)
+            if (requirePersistence || _cache is null || _lastLoadedWriteUtcTicks != 0)
             {
-                _cache = new Dictionary<string, StoredTrustEntry>(StringComparer.Ordinal);
+                _cache = new Dictionary<string, StoredTrustEntry>(StringComparer.OrdinalIgnoreCase);
                 _lastLoadedWriteUtcTicks = 0;
                 _lastLoadedLength = 0;
             }
@@ -1027,7 +1071,7 @@ public sealed class CustomWidgetTrustStore
         }
 
         var info = new FileInfo(_filePath);
-        if (_cache is not null &&
+        if (!requirePersistence && _cache is not null &&
             !_transientLoadFailed &&
             info.LastWriteTimeUtc.Ticks == _lastLoadedWriteUtcTicks &&
             info.Length == _lastLoadedLength)
@@ -1039,18 +1083,40 @@ public sealed class CustomWidgetTrustStore
         if (bytes is null)
         {
             _transientLoadFailed = true;
-            _cache ??= new Dictionary<string, StoredTrustEntry>(StringComparer.Ordinal);
+            if (requirePersistence)
+            {
+                throw new IOException("The custom widget permission store could not be read.");
+            }
+
+            _cache ??= new Dictionary<string, StoredTrustEntry>(StringComparer.OrdinalIgnoreCase);
             return;
         }
 
         _transientLoadFailed = false;
-        var loaded = new Dictionary<string, StoredTrustEntry>(StringComparer.Ordinal);
+        var loaded = new Dictionary<string, StoredTrustEntry>(StringComparer.OrdinalIgnoreCase);
         try
         {
             ReadOnlyMemory<byte> jsonMemory = bytes.AsSpan().StartsWith(Encoding.UTF8.Preamble)
                 ? bytes.AsMemory(Encoding.UTF8.Preamble.Length)
                 : bytes;
             using JsonDocument doc = JsonDocument.Parse(jsonMemory);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object ||
+                !doc.RootElement.TryGetProperty("widgets", out JsonElement storedWidgets) ||
+                storedWidgets.ValueKind != JsonValueKind.Object)
+            {
+                throw new InvalidDataException("The custom widget permission store has an invalid structure.");
+            }
+
+            if (requirePersistence &&
+                (doc.RootElement.ValueKind != JsonValueKind.Object ||
+                 !doc.RootElement.TryGetProperty("version", out JsonElement version) ||
+                 !version.TryGetInt32(out int schemaVersion) || schemaVersion != 1 ||
+                 !doc.RootElement.TryGetProperty("widgets", out JsonElement strictWidgets) ||
+                 strictWidgets.ValueKind != JsonValueKind.Object))
+            {
+                throw new InvalidDataException("The custom widget permission store has an unsupported format.");
+            }
+
             if (doc.RootElement.ValueKind == JsonValueKind.Object &&
                 doc.RootElement.TryGetProperty("widgets", out JsonElement widgetsEl) &&
                 widgetsEl.ValueKind == JsonValueKind.Object)
@@ -1059,7 +1125,7 @@ public sealed class CustomWidgetTrustStore
                 {
                     if (prop.Value.ValueKind != JsonValueKind.Object)
                     {
-                        continue;
+                        throw new InvalidDataException("The custom widget permission entry has an invalid structure.");
                     }
 
                     bool trusted = prop.Value.TryGetProperty("trustedLocalAuthoring", out JsonElement tEl) &&
@@ -1082,23 +1148,66 @@ public sealed class CustomWidgetTrustStore
                         ? shEl.GetString()
                         : null;
 
-                    loaded[prop.Name] = new StoredTrustEntry
+                    string key = CustomWidgetDataStore.GetSafeWidgetFileName(prop.Name);
+                    var incoming = new StoredTrustEntry
                     {
                         TrustedLocalAuthoring = trusted,
                         Overrides = overrides,
                         ExecutableSurfaceHash = surfaceHash
                     };
+                    if (loaded.TryGetValue(key, out StoredTrustEntry? existing))
+                    {
+                        MergeAliasedTrustEntries(existing, incoming);
+                    }
+                    else
+                    {
+                        loaded[key] = incoming;
+                    }
                 }
             }
         }
         catch
         {
-            // Corrupted JSON file falls back safely without crashing host.
+            _transientLoadFailed = true;
+            if (requirePersistence)
+            {
+                throw;
+            }
+
+            // Preserve the source and fail closed until a valid read succeeds.
         }
 
         _cache = loaded;
         _lastLoadedWriteUtcTicks = info.LastWriteTimeUtc.Ticks;
         _lastLoadedLength = info.Length;
+    }
+
+    private static void MergeAliasedTrustEntries(StoredTrustEntry existing, StoredTrustEntry incoming)
+    {
+        // Legacy IDs can differ in case or sanitization while pointing at one
+        // Windows directory. A grant must never win over an alias revocation.
+        existing.TrustedLocalAuthoring = false;
+        foreach ((string key, bool enabled) in incoming.Overrides)
+        {
+            if (!existing.Overrides.TryGetValue(key, out bool previous) || previous)
+            {
+                existing.Overrides[key] = enabled;
+            }
+        }
+
+        foreach (CustomWidgetPermissionKind kind in RevocablePrivilegedPermissions)
+        {
+            string key = ToKey(kind);
+            if (existing.Overrides.TryGetValue(key, out bool enabled) && enabled)
+            {
+                existing.Overrides.Remove(key);
+            }
+        }
+
+        if (!string.Equals(existing.ExecutableSurfaceHash, incoming.ExecutableSurfaceHash, StringComparison.Ordinal))
+        {
+            existing.ExecutableSurfaceHash = null;
+        }
     }
 
     private static byte[]? TryReadSharedFileBytesWithRetry(string path)
@@ -1142,15 +1251,24 @@ public sealed class CustomWidgetTrustStore
             {
                 return null;
             }
+            catch (UnauthorizedAccessException)
+            {
+                return null;
+            }
         }
 
         return null;
     }
 
-    private void PersistNoLock()
+    private void PersistNoLock(bool requirePersistence = false)
     {
         if (_cache is null || _transientLoadFailed)
         {
+            if (requirePersistence)
+            {
+                throw new IOException("The custom widget permission store is not writable after a failed load.");
+            }
+
             return;
         }
 
@@ -1196,6 +1314,11 @@ public sealed class CustomWidgetTrustStore
                 }
                 writer.WriteEndObject();
                 writer.WriteEndObject();
+                if (requirePersistence)
+                {
+                    writer.Flush();
+                    fs.Flush(flushToDisk: true);
+                }
             }
 
             DeskBox.Platform.CustomWidgetStorageFileOps.ReplaceJsonFileAtomically(tempPath, _filePath);
@@ -1205,6 +1328,11 @@ public sealed class CustomWidgetTrustStore
         }
         catch
         {
+            if (requirePersistence)
+            {
+                throw;
+            }
+
             // Ignore transient disk write failures.
         }
         finally
