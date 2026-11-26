@@ -40,7 +40,8 @@ public sealed class SearchEngineService : IDisposable
     private Task? _deskBoxContentRefreshTask;
     private long _deskBoxContentLastRefreshMs = long.MinValue;
     private int _deskBoxContentInitialized;
-    private int _deskBoxContentDirty = 1;
+    private long _deskBoxContentInvalidationRevision = 1;
+    private long _deskBoxContentPublishedRevision;
     private int _deskBoxContentCacheGeneration;
     private bool _isDisposed;
 
@@ -74,19 +75,21 @@ public sealed class SearchEngineService : IDisposable
 
     public event Action? ResultsChanged;
 
-    private void OnQuickCaptureChanged() => Interlocked.Exchange(ref _deskBoxContentDirty, 1);
+    internal Func<CancellationToken, Task>? BeforeDeskBoxContentSnapshotPublishAsync { get; set; }
+
+    private void OnQuickCaptureChanged() => Interlocked.Increment(ref _deskBoxContentInvalidationRevision);
 
     private void OnSettingsChanged()
     {
         InvalidateFileWidgetShortcutCache();
-        Interlocked.Exchange(ref _deskBoxContentDirty, 1);
+        Interlocked.Increment(ref _deskBoxContentInvalidationRevision);
     }
 
     private void OnTodoStoreChanged(string storePath, string widgetId) =>
-        Interlocked.Exchange(ref _deskBoxContentDirty, 1);
+        Interlocked.Increment(ref _deskBoxContentInvalidationRevision);
 
     private void OnCustomWidgetStoreChanged(string storePath, string widgetId) =>
-        Interlocked.Exchange(ref _deskBoxContentDirty, 1);
+        Interlocked.Increment(ref _deskBoxContentInvalidationRevision);
 
     private void OnLanguageChanged()
     {
@@ -95,14 +98,14 @@ public sealed class SearchEngineService : IDisposable
             _cachedSettingsCatalog = null;
             _cachedSettingsCatalogCulture = null;
         }
-        Interlocked.Exchange(ref _deskBoxContentDirty, 1);
+        Interlocked.Increment(ref _deskBoxContentInvalidationRevision);
     }
 
     public void InvalidateDeskBoxContentSnapshot()
     {
         if (!_isDisposed)
         {
-            Interlocked.Exchange(ref _deskBoxContentDirty, 1);
+            Interlocked.Increment(ref _deskBoxContentInvalidationRevision);
         }
     }
 
@@ -115,7 +118,7 @@ public sealed class SearchEngineService : IDisposable
 
         if (enabled)
         {
-            Interlocked.Exchange(ref _deskBoxContentDirty, 1);
+            Interlocked.Increment(ref _deskBoxContentInvalidationRevision);
             return;
         }
 
@@ -132,7 +135,7 @@ public sealed class SearchEngineService : IDisposable
         Interlocked.Increment(ref _deskBoxContentCacheGeneration);
         Volatile.Write(ref _deskBoxContentSnapshot, []);
         Volatile.Write(ref _deskBoxContentInitialized, 0);
-        Volatile.Write(ref _deskBoxContentDirty, 1);
+        Interlocked.Increment(ref _deskBoxContentInvalidationRevision);
         Interlocked.Exchange(ref _deskBoxContentLastRefreshMs, long.MinValue);
         lock (_settingsCatalogLock)
         {
@@ -1016,7 +1019,9 @@ public sealed class SearchEngineService : IDisposable
             parsed.Scope is SearchInlineScope.None or SearchInlineScope.Todos or SearchInlineScope.Notes or SearchInlineScope.Widgets)
         {
             bool initialized = Volatile.Read(ref _deskBoxContentInitialized) != 0;
-            if (!initialized || Volatile.Read(ref _deskBoxContentDirty) != 0)
+            if (!initialized ||
+                Volatile.Read(ref _deskBoxContentPublishedRevision) !=
+                Volatile.Read(ref _deskBoxContentInvalidationRevision))
             {
                 await EnsureDeskBoxContentSnapshotAsync(
                         forceRefresh: true,
@@ -1676,11 +1681,17 @@ public sealed class SearchEngineService : IDisposable
         bool ignoreMasterToggle = false)
     {
         int generation = Volatile.Read(ref _deskBoxContentCacheGeneration);
+        long revision = Volatile.Read(ref _deskBoxContentInvalidationRevision);
         try
         {
             DeskBoxSearchDocument[] next = await BuildDeskBoxContentSnapshotAsync(
                     cancellationToken)
                 .ConfigureAwait(false);
+            if (BeforeDeskBoxContentSnapshotPublishAsync is { } beforePublish)
+            {
+                await beforePublish(cancellationToken).ConfigureAwait(false);
+            }
+
             if (_isDisposed ||
                 cancellationToken.IsCancellationRequested ||
                 (!ignoreMasterToggle && !_settingsService.Settings.Search.SearchIncludeDeskBoxContent) ||
@@ -1694,7 +1705,9 @@ public sealed class SearchEngineService : IDisposable
             bool changed = !previous.SequenceEqual(next);
             Volatile.Write(ref _deskBoxContentSnapshot, next);
             Volatile.Write(ref _deskBoxContentInitialized, 1);
-            Volatile.Write(ref _deskBoxContentDirty, 0);
+            // Only acknowledge invalidations observed before this build. Any store
+            // changes made while it was reading remain pending for the next query.
+            Volatile.Write(ref _deskBoxContentPublishedRevision, revision);
             Interlocked.Exchange(
                 ref _deskBoxContentLastRefreshMs,
                 Environment.TickCount64);
