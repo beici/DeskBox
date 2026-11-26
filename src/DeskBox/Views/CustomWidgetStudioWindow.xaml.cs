@@ -997,6 +997,12 @@ public sealed partial class CustomWidgetStudioWindow : Window
             }
         }
 
+        if (outcome.Settings.Count > 0 || outcome.Secrets.Count > 0)
+        {
+            _session.HasDirtySettingOverrides = true;
+            _session.Committed = false;
+        }
+
         await _commitAndWorkspace.DrainDeferredExternalUpsertIfIdleAsync();
 
         if (_pageInfoBar is not null)
@@ -1783,7 +1789,7 @@ public sealed partial class CustomWidgetStudioWindow : Window
             return;
         }
 
-        if (_session.IsCommitting || _session.IsSettingsMutationInProgress)
+        if (_session.IsCommitting || _session.IsSettingsMutationInProgress || _commitAndWorkspace.IsPackageImportInProgress)
         {
             args.Cancel = true;
             return;
@@ -1803,7 +1809,7 @@ public sealed partial class CustomWidgetStudioWindow : Window
         catch (Exception ex)
         {
             _hostBridge.Log($"[CustomWidgetStudio] AppWindow_Closing failed: {ex.Message}");
-            if (_session.IsCommitting || _session.IsSettingsMutationInProgress)
+            if (_session.IsCommitting || _session.IsSettingsMutationInProgress || _commitAndWorkspace.IsPackageImportInProgress)
             {
                 return;
             }
@@ -1817,7 +1823,7 @@ public sealed partial class CustomWidgetStudioWindow : Window
     private async Task HandleAppWindowClosingAfterCancelAsync()
     {
         DiscardDecision decision = await AskDiscardOrSaveDraftAsync();
-        if (_session.IsCommitting || _session.IsSettingsMutationInProgress || _isClosed)
+        if (_session.IsCommitting || _session.IsSettingsMutationInProgress || _commitAndWorkspace.IsPackageImportInProgress || _isClosed)
         {
             return;
         }

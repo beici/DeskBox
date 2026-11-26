@@ -100,6 +100,7 @@ internal sealed class StudioCommitAndWorkspaceCoordinator : IDisposable
     }
 
     internal string? LastSelfCopiedText { get => _lastSelfCopiedText; set => _lastSelfCopiedText = value; }
+    internal bool IsPackageImportInProgress => Volatile.Read(ref _activePackageImports) != 0;
 
     internal void OnStudioRootDragOver(object sender, DragEventArgs e)
     {

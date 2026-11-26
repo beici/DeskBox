@@ -143,6 +143,62 @@ public sealed class CustomWidgetStudioArchitectureTests
     }
 
     [Fact]
+    public void CustomWidgetStudioWindow_ClosingDefersWhilePackageImportIsActive()
+    {
+        (string MethodName, int ExpectedGuardCount)[] asyncCloseMethods =
+        [
+            ("AppWindow_Closing", 2),
+            ("HandleAppWindowClosingAfterCancelAsync", 1)
+        ];
+
+        foreach ((string methodName, int expectedGuardCount) in asyncCloseMethods)
+        {
+            Type? stateMachineType = typeof(CustomWidgetStudioWindow)
+                .GetNestedTypes(BindingFlags.NonPublic)
+                .FirstOrDefault(type => type.Name.Contains($"<{methodName}>", StringComparison.Ordinal));
+            Assert.NotNull(stateMachineType);
+
+            MethodInfo? moveNext = stateMachineType!.GetMethod(
+                "MoveNext",
+                BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+            Assert.NotNull(moveNext);
+
+            List<MethodBase> calls = ReadCalledMethods(moveNext!);
+            Assert.Equal(
+                expectedGuardCount,
+                calls.Count(called =>
+                    called.DeclaringType == typeof(StudioCommitAndWorkspaceCoordinator) &&
+                    string.Equals(called.Name, "get_IsPackageImportInProgress", StringComparison.Ordinal)));
+        }
+    }
+
+    [Fact]
+    public void CustomWidgetStudioWindow_FirstRunSetupMarksAppliedOverridesDirty()
+    {
+        Type? stateMachineType = typeof(CustomWidgetStudioWindow)
+            .GetNestedTypes(BindingFlags.NonPublic)
+            .FirstOrDefault(type => type.Name.Contains(
+                "<PromptAndApplyFirstRunSetupInStudioAsync>",
+                StringComparison.Ordinal));
+        Assert.NotNull(stateMachineType);
+
+        MethodInfo? moveNext = stateMachineType!.GetMethod(
+            "MoveNext",
+            BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+        Assert.NotNull(moveNext);
+
+        List<MethodBase> calls = ReadCalledMethods(moveNext!);
+        Assert.Contains(
+            calls,
+            called => called.DeclaringType == typeof(StudioSessionController) &&
+                     string.Equals(called.Name, "set_HasDirtySettingOverrides", StringComparison.Ordinal));
+        Assert.Contains(
+            calls,
+            called => called.DeclaringType == typeof(StudioSessionController) &&
+                     string.Equals(called.Name, "set_Committed", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public void CustomWidgetStudioWindow_AndStudioModules_HonorFieldCapAndGlobalIsolationBoundaries()
     {
         FieldInfo[] uiFields = typeof(CustomWidgetStudioWindow)
