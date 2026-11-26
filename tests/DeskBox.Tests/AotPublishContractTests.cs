@@ -112,6 +112,45 @@ public sealed class AotPublishContractTests
     }
 
     [Fact]
+    public void ProjectReferences_BuildSharedContractsForStoreAndKeepUpdaterInDirectJitOnly()
+    {
+        XDocument project = XDocument.Load(TestPaths.FromRepository("src/DeskBox/DeskBox.csproj"));
+
+        // A clean Store publish must build the shared contract project. Disabling
+        // all project references would instead reuse a stale or missing assembly.
+        Assert.Empty(project.Descendants("BuildProjectReferences")
+            .Where(element => string.Equals(element.Value.Trim(), "false", StringComparison.OrdinalIgnoreCase)));
+
+        XElement contractsRef = project.Descendants("ProjectReference").Single(
+            element => ((string?)element.Attribute("Include"))?.Contains(
+                "DeskBox.Abstractions.csproj", StringComparison.Ordinal) == true);
+        Assert.Null(contractsRef.Attribute("Condition"));
+        Assert.Null(contractsRef.Parent?.Attribute("Condition"));
+        Assert.NotEqual("false", (string?)contractsRef.Attribute("ReferenceOutputAssembly"));
+        Assert.NotEqual("false", (string?)contractsRef.Attribute("BuildReference"));
+
+        XElement updaterRef = project.Descendants("ProjectReference").Single(
+            element => ((string?)element.Attribute("Include"))?.Contains(
+                "DeskBox.Updater.csproj", StringComparison.Ordinal) == true);
+        Assert.Equal(
+            "'$(PublishAot)' != 'true' and '$(DeskBoxDistribution)' != 'Store'",
+            (string?)updaterRef.Parent?.Attribute("Condition"));
+        Assert.Equal("false", (string?)updaterRef.Attribute("ReferenceOutputAssembly"));
+
+        // Direct AOT publishes its updater separately. Neither Store profile may
+        // copy or publish that Direct-only helper into the package.
+        foreach (string targetName in new[] { "CopyDeskBoxUpdater", "PublishDeskBoxUpdater" })
+        {
+            XElement target = project.Descendants("Target").Single(
+                element => (string?)element.Attribute("Name") == targetName);
+            Assert.Contains(
+                "'$(DeskBoxDistribution)' != 'Store'",
+                (string?)target.Attribute("Condition"),
+                StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
     public async Task NativeAotConfigurationValidation_AllowsCompleteX64AndArm64Combinations()
     {
         ProcessResult ordinaryJit = await RunAotConfigurationValidationAsync(

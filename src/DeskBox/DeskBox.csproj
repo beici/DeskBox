@@ -233,7 +233,6 @@
     <WindowsPackageType>MSIX</WindowsPackageType>
     <TargetPlatformMinVersion>10.0.19041.0</TargetPlatformMinVersion>
     <DefaultLanguage>zh-CN</DefaultLanguage>
-    <BuildProjectReferences>false</BuildProjectReferences>
     <AppxPackageSigningEnabled Condition="'$(AppxPackageSigningEnabled)' == ''">false</AppxPackageSigningEnabled>
     <UapAppxPackageBuildMode Condition="'$(UapAppxPackageBuildMode)' == ''">SideloadOnly</UapAppxPackageBuildMode>
     <AppxPackage Condition="'$(DeskBoxCreateMsixPackage)' == 'true'">true</AppxPackage>
@@ -241,7 +240,8 @@
     <AppxBundle Condition="'$(DeskBoxCreateMsixPackage)' == 'true' and '$(AppxBundle)' == ''">Never</AppxBundle>
   </PropertyGroup>
 
-  <ItemGroup Condition="'$(PublishAot)' != 'true'">
+  <!-- Store still builds shared contracts; only Direct JIT builds need the updater. -->
+  <ItemGroup Condition="'$(PublishAot)' != 'true' and '$(DeskBoxDistribution)' != 'Store'">
     <ProjectReference
       Include="..\DeskBox.Updater\DeskBox.Updater.csproj"
       ReferenceOutputAssembly="false"
