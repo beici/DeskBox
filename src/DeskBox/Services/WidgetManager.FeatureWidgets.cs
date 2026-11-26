@@ -1806,7 +1806,11 @@ public sealed partial class WidgetManager
             return;
         }
 
-        foreach (ContentWidgetWindow window in _contentWidgets.Values.Distinct())
+        // Refresh awaits content I/O. Snapshot both mutable collections before
+        // the first await so a window closing during refresh cannot invalidate
+        // an active dictionary/enumerable iterator.
+        ContentWidgetWindow[] windows = _contentWidgets.Values.Distinct().ToArray();
+        foreach (ContentWidgetWindow window in windows)
         {
             if (window.CurrentContent is TodoWidgetContentAdapter activeTodo &&
                 string.Equals(activeTodo.WidgetId, widgetId, StringComparison.Ordinal))
@@ -1814,7 +1818,8 @@ public sealed partial class WidgetManager
                 await activeTodo.RefreshAsync();
             }
 
-            foreach (Contracts.IWidgetContent cached in window.CachedGroupContents)
+            Contracts.IWidgetContent[] cachedContents = window.CachedGroupContents.ToArray();
+            foreach (Contracts.IWidgetContent cached in cachedContents)
             {
                 if (cached is TodoWidgetContentAdapter cachedTodo &&
                     string.Equals(cachedTodo.WidgetId, widgetId, StringComparison.Ordinal))

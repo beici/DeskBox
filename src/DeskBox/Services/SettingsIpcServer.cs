@@ -271,7 +271,8 @@ public sealed class SettingsIpcServer : IAsyncDisposable
     {
         while (!_cts.IsCancellationRequested)
         {
-            NamedPipeServerStream stream;
+            NamedPipeServerStream? stream = null;
+            Microsoft.Win32.SafeHandles.SafePipeHandle? pendingHandle = null;
             try
             {
                 // Creation-time security descriptor (deep review R13, R12
@@ -282,10 +283,10 @@ public sealed class SettingsIpcServer : IAsyncDisposable
                 // replaces NamedPipeServerStreamAcl because the managed
                 // creator cannot carry SACL labels, and post-creation
                 // labeling needs WRITE_OWNER the handle never had.
-                Microsoft.Win32.SafeHandles.SafePipeHandle? handle = Win32Helper.TryCreateSettingsIpcPipe(
+                pendingHandle = Win32Helper.TryCreateSettingsIpcPipe(
                     @"\\.\pipe\" + _pipeName,
                     bufferSize: 64 * 1024);
-                if (handle is null)
+                if (pendingHandle is null)
                 {
                     throw new InvalidOperationException("CreateNamedPipeW failed");
                 }
@@ -294,17 +295,25 @@ public sealed class SettingsIpcServer : IAsyncDisposable
                     PipeDirection.InOut,
                     true,
                     false,
-                    handle);
+                    pendingHandle);
+                pendingHandle = null; // Ownership transferred to the stream.
                 await stream.WaitForConnectionAsync(_cts.Token);
             }
             catch (OperationCanceledException)
             {
+                await DisposePendingPipeAsync(stream, pendingHandle);
                 return;
             }
             catch (Exception ex)
             {
                 App.Log($"[SettingsIpc] Accept failed: {ex.Message}");
+                await DisposePendingPipeAsync(stream, pendingHandle);
                 await Task.Delay(TimeSpan.FromMilliseconds(300), _cts.Token).ContinueWith(_ => { });
+                continue;
+            }
+
+            if (stream is null)
+            {
                 continue;
             }
 
@@ -346,6 +355,27 @@ public sealed class SettingsIpcServer : IAsyncDisposable
                 }
                 await stream.DisposeAsync();
             }
+        }
+    }
+
+    private static async Task DisposePendingPipeAsync(
+        NamedPipeServerStream? stream,
+        Microsoft.Win32.SafeHandles.SafePipeHandle? pendingHandle)
+    {
+        try
+        {
+            if (stream is not null)
+            {
+                await stream.DisposeAsync();
+            }
+            else
+            {
+                pendingHandle?.Dispose();
+            }
+        }
+        catch (Exception ex)
+        {
+            App.Log($"[SettingsIpc] Failed to release pending pipe: {ex.Message}");
         }
     }
 
