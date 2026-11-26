@@ -1149,7 +1149,7 @@ public sealed partial class WidgetManager
             {
                 if (!string.IsNullOrWhiteSpace(secKey))
                 {
-                    CustomWidgetSecretStore.Shared.SetSecret(config.Id, secKey.Trim(), secVal);
+                    CustomWidgetSecretStore.Shared.SetSecretStrict(config.Id, secKey.Trim(), secVal);
                 }
             }
         }
@@ -1500,7 +1500,7 @@ public sealed partial class WidgetManager
             {
                 if (!string.IsNullOrWhiteSpace(secKey))
                 {
-                    CustomWidgetSecretStore.Shared.SetSecret(widgetId, secKey.Trim(), secVal);
+                    CustomWidgetSecretStore.Shared.SetSecretStrict(widgetId, secKey.Trim(), secVal);
                 }
             }
         }

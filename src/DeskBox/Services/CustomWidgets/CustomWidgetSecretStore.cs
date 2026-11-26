@@ -18,19 +18,29 @@ public sealed class CustomWidgetSecretStore
 
     private readonly object _sync = new();
     private readonly string _filePath;
+    private readonly Func<string, string> _protectSecret;
     private Dictionary<string, Dictionary<string, string>>? _cache;
     private Dictionary<string, Dictionary<string, string>>? _cipherCache;
     private long _lastLoadedWriteUtcTicks = -1;
     private long _lastLoadedLength = -1;
     private bool _transientLoadFailed;
+    private bool _invalidLoadFailed;
 
     public CustomWidgetSecretStore(string? rootDataDirectory = null)
+        : this(rootDataDirectory, protectSecret: null)
+    {
+    }
+
+    internal CustomWidgetSecretStore(
+        string? rootDataDirectory,
+        Func<string, string>? protectSecret)
     {
         string baseDir = string.IsNullOrWhiteSpace(rootDataDirectory)
             ? DeskBoxDataPathService.Current.DataDirectory
             : rootDataDirectory;
         Directory.CreateDirectory(baseDir);
         _filePath = Path.Combine(baseDir, "widget-secrets.json");
+        _protectSecret = protectSecret ?? DpapiSecretProtector.ProtectUtf8ToBase64;
     }
 
     public static CustomWidgetSecretStore Shared => SharedInstance.Value;
@@ -76,10 +86,21 @@ public sealed class CustomWidgetSecretStore
         }
     }
 
-    public void SetSecret(string widgetId, string key, string? plaintext)
+    public void SetSecret(string widgetId, string key, string? plaintext) =>
+        SetSecretCore(widgetId, key, plaintext, strict: false);
+
+    internal void SetSecretStrict(string widgetId, string key, string? plaintext) =>
+        SetSecretCore(widgetId, key, plaintext, strict: true);
+
+    private void SetSecretCore(string widgetId, string key, string? plaintext, bool strict)
     {
         if (string.IsNullOrWhiteSpace(widgetId) || string.IsNullOrWhiteSpace(key))
         {
+            if (strict)
+            {
+                ArgumentException.ThrowIfNullOrWhiteSpace(widgetId);
+                ArgumentException.ThrowIfNullOrWhiteSpace(key);
+            }
             return;
         }
 
@@ -89,68 +110,97 @@ public sealed class CustomWidgetSecretStore
 
         lock (_sync)
         {
-            EnsureLoadedNoLock();
+            EnsureLoadedNoLock(strict);
+            if (_transientLoadFailed)
+            {
+                if (strict)
+                {
+                    throw new IOException("The widget secret vault could not be read; refusing to overwrite it.");
+                }
+                return;
+            }
+
+            string? cipher = null;
+            if (!string.IsNullOrEmpty(normVal))
+            {
+                try
+                {
+                    cipher = _protectSecret(normVal);
+                }
+                catch when (!strict)
+                {
+                    return;
+                }
+
+                if (string.IsNullOrWhiteSpace(cipher))
+                {
+                    if (strict)
+                    {
+                        throw new InvalidOperationException("Secret protection produced no ciphertext.");
+                    }
+                    return;
+                }
+            }
+
+            // Keep the committed view intact until the replacement vault is saved.
+            var nextCache = CloneCache(_cache!);
+            var nextCipherCache = CloneCache(_cipherCache!);
             if (string.IsNullOrEmpty(normVal))
             {
                 bool removed = false;
-                if (_cache!.TryGetValue(normWidget, out Dictionary<string, string>? existing))
+                if (nextCache.TryGetValue(normWidget, out Dictionary<string, string>? existing))
                 {
                     removed |= existing.Remove(normKey);
                     if (existing.Count == 0)
                     {
-                        _cache.Remove(normWidget);
+                        nextCache.Remove(normWidget);
                     }
                 }
 
-                if (_cipherCache!.TryGetValue(normWidget, out Dictionary<string, string>? existingCipher))
+                if (nextCipherCache.TryGetValue(normWidget, out Dictionary<string, string>? existingCipher))
                 {
                     removed |= existingCipher.Remove(normKey);
                     if (existingCipher.Count == 0)
                     {
-                        _cipherCache.Remove(normWidget);
+                        nextCipherCache.Remove(normWidget);
                     }
                 }
 
-                if (removed)
+                if (!removed)
                 {
-                    SaveNoLock();
+                    return;
+                }
+            }
+            else
+            {
+                if (!nextCache.TryGetValue(normWidget, out Dictionary<string, string>? map))
+                {
+                    map = new Dictionary<string, string>(StringComparer.Ordinal);
+                    nextCache[normWidget] = map;
                 }
 
-                return;
+                if (!nextCipherCache.TryGetValue(normWidget, out Dictionary<string, string>? cipherMap))
+                {
+                    cipherMap = new Dictionary<string, string>(StringComparer.Ordinal);
+                    nextCipherCache[normWidget] = cipherMap;
+                }
+
+                map[normKey] = normVal;
+                cipherMap[normKey] = cipher!;
             }
 
-            string cipher;
-            try
-            {
-                cipher = DpapiSecretProtector.ProtectUtf8ToBase64(normVal);
-            }
-            catch
-            {
-                return;
-            }
-
-            if (string.IsNullOrWhiteSpace(cipher))
-            {
-                return;
-            }
-
-            if (!_cache!.TryGetValue(normWidget, out Dictionary<string, string>? map))
-            {
-                map = new Dictionary<string, string>(StringComparer.Ordinal);
-                _cache[normWidget] = map;
-            }
-
-            if (!_cipherCache!.TryGetValue(normWidget, out Dictionary<string, string>? cipherMap))
-            {
-                cipherMap = new Dictionary<string, string>(StringComparer.Ordinal);
-                _cipherCache[normWidget] = cipherMap;
-            }
-
-            map[normKey] = normVal;
-            cipherMap[normKey] = cipher;
-            SaveNoLock();
+            SaveNoLock(nextCache, nextCipherCache);
+            _cache = nextCache;
+            _cipherCache = nextCipherCache;
         }
     }
+
+    private static Dictionary<string, Dictionary<string, string>> CloneCache(
+        Dictionary<string, Dictionary<string, string>> cache) =>
+        cache.ToDictionary(
+            static pair => pair.Key,
+            static pair => new Dictionary<string, string>(pair.Value, StringComparer.Ordinal),
+            StringComparer.OrdinalIgnoreCase);
 
     public void DeleteWidgetSecrets(string? widgetId) =>
         RemoveAllForWidget(widgetId);
@@ -189,11 +239,30 @@ public sealed class CustomWidgetSecretStore
     public static string MaskSecret(string? raw) =>
         CustomWidgetAiCredentialStore.MaskApiKey(raw);
 
-    private void EnsureLoadedNoLock()
+    private void EnsureLoadedNoLock(bool strict = false)
     {
         long currentTicks = 0;
         long currentLength = 0;
-        if (File.Exists(_filePath))
+        bool fileExists = File.Exists(_filePath);
+        if (strict && !fileExists)
+        {
+            try
+            {
+                FileAttributes attributes = File.GetAttributes(_filePath);
+                if ((attributes & FileAttributes.Directory) != 0)
+                {
+                    throw new IOException("The widget secret vault path is a directory.");
+                }
+                fileExists = true;
+            }
+            catch (FileNotFoundException)
+            {
+            }
+            catch (DirectoryNotFoundException)
+            {
+            }
+        }
+        if (fileExists)
         {
             var info = new FileInfo(_filePath);
             currentTicks = info.LastWriteTimeUtc.Ticks;
@@ -203,6 +272,7 @@ public sealed class CustomWidgetSecretStore
         if (_cache is not null &&
             _cipherCache is not null &&
             !_transientLoadFailed &&
+            !(strict && _invalidLoadFailed) &&
             _lastLoadedWriteUtcTicks == currentTicks &&
             _lastLoadedLength == currentLength)
         {
@@ -212,6 +282,7 @@ public sealed class CustomWidgetSecretStore
         if (currentTicks == 0)
         {
             _transientLoadFailed = false;
+            _invalidLoadFailed = false;
             _lastLoadedWriteUtcTicks = 0;
             _lastLoadedLength = 0;
             _cache = new Dictionary<string, Dictionary<string, string>>(StringComparer.OrdinalIgnoreCase);
@@ -256,27 +327,25 @@ public sealed class CustomWidgetSecretStore
             }
         }
 
-        _transientLoadFailed = false;
-        _lastLoadedWriteUtcTicks = currentTicks;
-        _lastLoadedLength = currentLength;
         var nextCache = new Dictionary<string, Dictionary<string, string>>(StringComparer.OrdinalIgnoreCase);
         var nextCipherCache = new Dictionary<string, Dictionary<string, string>>(StringComparer.OrdinalIgnoreCase);
+        bool invalidDocument = false;
 
         try
         {
             using JsonDocument doc = JsonDocument.Parse(raw ?? string.Empty);
-            if (!doc.RootElement.TryGetProperty("widgets", out JsonElement widgetsObj) ||
+            if (doc.RootElement.ValueKind != JsonValueKind.Object ||
+                !doc.RootElement.TryGetProperty("widgets", out JsonElement widgetsObj) ||
                 widgetsObj.ValueKind != JsonValueKind.Object)
             {
-                _cache = nextCache;
-                _cipherCache = nextCipherCache;
-                return;
+                throw new InvalidDataException("The widget secret vault has an invalid document structure.");
             }
 
             foreach (JsonProperty widgetProp in widgetsObj.EnumerateObject())
             {
                 if (widgetProp.Value.ValueKind != JsonValueKind.Object)
                 {
+                    invalidDocument = true;
                     continue;
                 }
 
@@ -286,6 +355,7 @@ public sealed class CustomWidgetSecretStore
                 {
                     if (keyProp.Value.ValueKind != JsonValueKind.String)
                     {
+                        invalidDocument = true;
                         continue;
                     }
 
@@ -318,19 +388,34 @@ public sealed class CustomWidgetSecretStore
         }
         catch
         {
-            // Corrupted file falls back cleanly to empty vault.
+            // Legacy reads retain their fallback; strict writes must never
+            // mistake unreadable structure for an empty, safe-to-replace vault.
+            invalidDocument = true;
         }
 
+        _invalidLoadFailed = invalidDocument;
+        if (strict && invalidDocument)
+        {
+            throw new InvalidDataException("The widget secret vault could not be parsed; refusing to overwrite it.");
+        }
+
+        _transientLoadFailed = false;
+        _lastLoadedWriteUtcTicks = currentTicks;
+        _lastLoadedLength = currentLength;
         _cache = nextCache;
         _cipherCache = nextCipherCache;
     }
 
-    private void SaveNoLock()
+    private void SaveNoLock(
+        Dictionary<string, Dictionary<string, string>>? plaintextCache = null,
+        Dictionary<string, Dictionary<string, string>>? cipherCache = null)
     {
         if (_transientLoadFailed)
         {
             return;
         }
+        plaintextCache ??= _cache;
+        cipherCache ??= _cipherCache;
 
         using var ms = new MemoryStream();
         using (var writer = new Utf8JsonWriter(
@@ -344,22 +429,22 @@ public sealed class CustomWidgetSecretStore
             writer.WriteStartObject();
             writer.WriteNumber("version", 1);
             writer.WriteStartObject("widgets");
-            if (_cipherCache is not null)
+            if (cipherCache is not null)
             {
-                foreach ((string widgetId, Dictionary<string, string> ciphers) in _cipherCache)
+                foreach ((string widgetId, Dictionary<string, string> ciphers) in cipherCache)
                 {
                     var validEntries = new List<(string Key, string Cipher)>(ciphers.Count);
                     foreach ((string k, string existingCipher) in ciphers)
                     {
                         string cipherToWrite = existingCipher;
-                        if (_cache is not null &&
-                            _cache.TryGetValue(widgetId, out Dictionary<string, string>? plainMap) &&
+                        if (plaintextCache is not null &&
+                            plaintextCache.TryGetValue(widgetId, out Dictionary<string, string>? plainMap) &&
                             plainMap.TryGetValue(k, out string? plain) &&
                             !string.IsNullOrEmpty(plain))
                         {
                             try
                             {
-                                string freshCipher = DpapiSecretProtector.ProtectUtf8ToBase64(plain);
+                                string freshCipher = _protectSecret(plain);
                                 if (!string.IsNullOrWhiteSpace(freshCipher))
                                 {
                                     cipherToWrite = freshCipher;
