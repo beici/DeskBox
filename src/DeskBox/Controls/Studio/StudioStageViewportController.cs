@@ -698,7 +698,18 @@ internal sealed partial class StudioStageViewportController : IDisposable
         {
             return;
         }
-        _session.SessionSettingOverrides[key] = value ?? string.Empty;
+
+        {
+            using IDisposable? mutation = _session.TryBeginSettingsMutation();
+            if (mutation is null)
+            {
+                return;
+            }
+
+            _session.SessionSettingOverrides[key] = value ?? string.Empty;
+        }
+
+        _ = _shell.CommitAndWorkspace.DrainDeferredExternalUpsertIfIdleAsync();
     }
 
     private void OnPreviewVmSecretChanged(string key, string value)
@@ -707,14 +718,25 @@ internal sealed partial class StudioStageViewportController : IDisposable
         {
             return;
         }
-        if (string.IsNullOrEmpty(value))
+
         {
-            _session.SessionSecretOverrides.Remove(key);
+            using IDisposable? mutation = _session.TryBeginSettingsMutation();
+            if (mutation is null)
+            {
+                return;
+            }
+
+            if (string.IsNullOrEmpty(value))
+            {
+                _session.SessionSecretOverrides.Remove(key);
+            }
+            else
+            {
+                _session.SessionSecretOverrides[key] = value;
+            }
         }
-        else
-        {
-            _session.SessionSecretOverrides[key] = value;
-        }
+
+        _ = _shell.CommitAndWorkspace.DrainDeferredExternalUpsertIfIdleAsync();
     }
 
     internal void ReapplySessionSettingOverridesToPreviewVm()

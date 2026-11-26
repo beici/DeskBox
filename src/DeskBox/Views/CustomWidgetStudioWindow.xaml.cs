@@ -903,14 +903,33 @@ public sealed partial class CustomWidgetStudioWindow : Window
         }
     }
 
-    internal async Task PromptAndApplyFirstRunSetupInStudioAsync()
+    internal async Task PromptAndApplyFirstRunSetupInStudioAsync(bool allowDuringCommit = false)
     {
-        if (_isDialogOpen || _isClosed || RootGrid.XamlRoot is null || string.IsNullOrWhiteSpace(_session.CurrentManifestJson))
+        bool commitWasActive = _session.IsCommitting;
+        if (_isDialogOpen || _isClosed || (commitWasActive && !allowDuringCommit) ||
+            RootGrid.XamlRoot is null || string.IsNullOrWhiteSpace(_session.CurrentManifestJson))
         {
             return;
         }
 
-        CustomWidgetManifest? manifest = CustomWidgetManifestParser.Parse(_session.CurrentManifestJson!).Manifest;
+        string manifestJsonForSetup = _session.CurrentManifestJson!;
+        string? targetWidgetIdForSetup = _session.TargetWidgetId;
+        string? revisionIdForSetup = _session.RevisionIndex >= 0 && _session.RevisionIndex < _session.Revisions.Count
+            ? _session.Revisions[_session.RevisionIndex].RevisionId
+            : null;
+        long commitEpoch = _session.CommitEpoch;
+
+        bool IsSetupTargetCurrent() =>
+            !_isClosed &&
+            _session.CommitEpoch == commitEpoch &&
+            _session.IsCommitting == commitWasActive &&
+            string.Equals(_session.TargetWidgetId, targetWidgetIdForSetup, StringComparison.Ordinal) &&
+            string.Equals(_session.CurrentManifestJson, manifestJsonForSetup, StringComparison.Ordinal) &&
+            (_session.RevisionIndex >= 0 && _session.RevisionIndex < _session.Revisions.Count
+                ? string.Equals(_session.Revisions[_session.RevisionIndex].RevisionId, revisionIdForSetup, StringComparison.Ordinal)
+                : revisionIdForSetup is null);
+
+        CustomWidgetManifest? manifest = CustomWidgetManifestParser.Parse(manifestJsonForSetup).Manifest;
         if (manifest is null)
         {
             return;
@@ -937,28 +956,48 @@ public sealed partial class CustomWidgetStudioWindow : Window
             inspection,
             _session.EffectivePreviewCultureName);
 
-        if (outcome is not { Applied: true })
+        if (outcome is not { Applied: true } || !IsSetupTargetCurrent())
         {
             return;
         }
 
-        foreach ((string key, string val) in outcome.Settings)
         {
-            _session.SessionSettingOverrides[key] = val;
-            if (_stageViewport.PreviewVm is not null)
+            using IDisposable? settingsMutation = commitWasActive ? null : _session.TryBeginSettingsMutation();
+            if (!commitWasActive && settingsMutation is null)
             {
-                await _stageViewport.PreviewVm.SetSettingValueAsync(key, val);
+                return;
+            }
+
+            foreach ((string key, string val) in outcome.Settings)
+            {
+                if (!IsSetupTargetCurrent())
+                {
+                    return;
+                }
+
+                _session.SessionSettingOverrides[key] = val;
+                if (_stageViewport.PreviewVm is not null)
+                {
+                    await _stageViewport.PreviewVm.SetSettingValueAsync(key, val);
+                }
+            }
+
+            foreach ((string secKey, string secVal) in outcome.Secrets)
+            {
+                if (!IsSetupTargetCurrent())
+                {
+                    return;
+                }
+
+                _session.SessionSecretOverrides[secKey] = secVal;
+                if (_stageViewport.PreviewVm is not null)
+                {
+                    await _stageViewport.PreviewVm.SetSecretValueAsync(secKey, secVal);
+                }
             }
         }
 
-        foreach ((string secKey, string secVal) in outcome.Secrets)
-        {
-            _session.SessionSecretOverrides[secKey] = secVal;
-            if (_stageViewport.PreviewVm is not null)
-            {
-                await _stageViewport.PreviewVm.SetSecretValueAsync(secKey, secVal);
-            }
-        }
+        await _commitAndWorkspace.DrainDeferredExternalUpsertIfIdleAsync();
 
         if (_pageInfoBar is not null)
         {
@@ -1744,6 +1783,12 @@ public sealed partial class CustomWidgetStudioWindow : Window
             return;
         }
 
+        if (_session.IsCommitting || _session.IsSettingsMutationInProgress)
+        {
+            args.Cancel = true;
+            return;
+        }
+
         if (!_session.HasUnsavedWork)
         {
             _allowClose = true;
@@ -1758,6 +1803,12 @@ public sealed partial class CustomWidgetStudioWindow : Window
         catch (Exception ex)
         {
             _hostBridge.Log($"[CustomWidgetStudio] AppWindow_Closing failed: {ex.Message}");
+            if (_session.IsCommitting || _session.IsSettingsMutationInProgress)
+            {
+                return;
+            }
+
+            _session.InvalidateCommitLifetime();
             _allowClose = true;
             Close();
         }
@@ -1766,6 +1817,11 @@ public sealed partial class CustomWidgetStudioWindow : Window
     private async Task HandleAppWindowClosingAfterCancelAsync()
     {
         DiscardDecision decision = await AskDiscardOrSaveDraftAsync();
+        if (_session.IsCommitting || _session.IsSettingsMutationInProgress || _isClosed)
+        {
+            return;
+        }
+
         if (decision == DiscardDecision.DiscardCleanly)
         {
             _localeCenter.CancelI18nQueue();
@@ -2136,6 +2192,7 @@ public sealed partial class CustomWidgetStudioWindow : Window
     private void CustomWidgetStudioWindow_Closed(object sender, WindowEventArgs args)
     {
         _isClosed = true;
+        _session.InvalidateCommitLifetime();
         Activated -= CustomWidgetStudioWindow_Activated;
         _loc.LanguageChanged -= OnLocalizationLanguageChanged;
         CustomWidgetRemoteCatalogService.Shared.CatalogUpdated -= OnRemoteCatalogUpdated;

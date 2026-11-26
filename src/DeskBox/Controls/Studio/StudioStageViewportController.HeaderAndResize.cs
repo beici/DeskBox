@@ -833,12 +833,22 @@ internal sealed partial class StudioStageViewportController
             mode => mode == _session.StageChromeMode,
             nextMode =>
             {
-                if (nextMode != _session.StageChromeMode)
                 {
-                    _session.StageChromeMode = nextMode;
-                    _session.HasDirtyChromeModeOverride = true;
-                    _shell.PreviewTheme.ApplyStageBackdropVisuals();
+                    using IDisposable? mutation = _session.TryBeginSettingsMutation();
+                    if (mutation is null)
+                    {
+                        return;
+                    }
+
+                    if (nextMode != _session.StageChromeMode)
+                    {
+                        _session.StageChromeMode = nextMode;
+                        _session.HasDirtyChromeModeOverride = true;
+                        _shell.PreviewTheme.ApplyStageBackdropVisuals();
+                    }
                 }
+
+                _ = _shell.CommitAndWorkspace.DrainDeferredExternalUpsertIfIdleAsync();
             });
         return _stageChromeModeSegmented;
     }

@@ -21,6 +21,22 @@ internal sealed class StudioSessionController
     private readonly IStudioHostBridge _hostBridge;
     private readonly CustomWidgetStudioPreferencesStore _prefs;
     private readonly CustomWidgetStudioSessionStore _sessionStore;
+    private readonly object _commitStateGate = new();
+    private long _commitEpoch = 1;
+    private StudioCommitLease? _activeCommit;
+    private int _activeSettingsMutations;
+    private int _activePackageImports;
+    private long _settingsMutationVersion;
+
+    private sealed class SessionOperationLease(Action release) : IDisposable
+    {
+        private Action? _release = release;
+
+        public void Dispose()
+        {
+            Interlocked.Exchange(ref _release, null)?.Invoke();
+        }
+    }
 
     private long _lastDraftWriteTick;
 
@@ -234,7 +250,596 @@ internal sealed class StudioSessionController
             ? Revisions[RevisionIndex].Locales
             : null;
 
-    internal bool IsAnyStudioJobRunning => IsInPlaceGenerating || IsI18nQueueRunning;
+    internal long CommitEpoch
+    {
+        get
+        {
+            lock (_commitStateGate)
+            {
+                return _commitEpoch;
+            }
+        }
+    }
+
+    internal bool IsCommitting
+    {
+        get
+        {
+            lock (_commitStateGate)
+            {
+                return _activeCommit is not null;
+            }
+        }
+    }
+
+    internal bool IsSettingsMutationInProgress
+    {
+        get
+        {
+            lock (_commitStateGate)
+            {
+                return _activeSettingsMutations > 0;
+            }
+        }
+    }
+
+    internal long SettingsMutationVersion
+    {
+        get
+        {
+            lock (_commitStateGate)
+            {
+                return _settingsMutationVersion;
+            }
+        }
+    }
+
+    internal bool IsPackageImportInProgress
+    {
+        get
+        {
+            lock (_commitStateGate)
+            {
+                return _activePackageImports > 0;
+            }
+        }
+    }
+
+    internal bool IsAnyStudioJobRunning =>
+        IsInPlaceGenerating || IsI18nQueueRunning || IsCommitting ||
+        IsSettingsMutationInProgress || IsPackageImportInProgress;
+
+    internal StudioCommitLease? TryBeginCommit()
+    {
+        lock (_commitStateGate)
+        {
+            bool isBlockedGeneration = IsInPlaceGenerating && WaitingKind != WaitingKind.AgentMcp;
+            if (_activeCommit is not null || _activeSettingsMutations > 0 || _activePackageImports > 0 ||
+                isBlockedGeneration || IsI18nQueueRunning)
+            {
+                return null;
+            }
+
+            StudioCommitLease? lease = null;
+            lease = new StudioCommitLease(
+                _commitEpoch,
+                () => lease is not null && IsCommitLeaseCurrent(lease),
+                () =>
+                {
+                    if (lease is not null)
+                    {
+                        ReleaseCommitLease(lease);
+                    }
+                });
+            _activeCommit = lease;
+            return lease;
+        }
+    }
+
+    internal IDisposable? TryBeginSettingsMutation()
+    {
+        lock (_commitStateGate)
+        {
+            if (_activeCommit is not null || _activePackageImports > 0)
+            {
+                return null;
+            }
+
+            _activeSettingsMutations++;
+            return new SessionOperationLease(ReleaseSettingsMutation);
+        }
+    }
+
+    internal IDisposable? TryBeginPackageImport(long expectedSettingsMutationVersion)
+    {
+        lock (_commitStateGate)
+        {
+            if (expectedSettingsMutationVersion != _settingsMutationVersion ||
+                _activeCommit is not null || _activeSettingsMutations > 0 || _activePackageImports > 0)
+            {
+                return null;
+            }
+
+            _activePackageImports++;
+            return new SessionOperationLease(ReleasePackageImport);
+        }
+    }
+
+    internal StudioCommitSnapshot CaptureCommitSnapshot(StudioCommitLease lease)
+    {
+        ArgumentNullException.ThrowIfNull(lease);
+        lock (_commitStateGate)
+        {
+            if (!ReferenceEquals(_activeCommit, lease) || lease.Epoch != _commitEpoch)
+            {
+                throw new InvalidOperationException("The Studio commit lease is no longer current.");
+            }
+
+            if (RevisionIndex < 0 || RevisionIndex >= Revisions.Count)
+            {
+                throw new InvalidOperationException("The Studio session has no selected revision to commit.");
+            }
+
+            StudioPersistedRevision current = Revisions[RevisionIndex];
+            (Dictionary<string, string>? settings, Dictionary<string, string>? secrets) =
+                ExtractValidPreviewSettingOverrides(current.ManifestJson);
+            bool syncChromeMode = HasDirtyChromeModeOverride || StageChromeMode != WidgetChromeMode.System;
+
+            return new StudioCommitSnapshot(
+                Epoch: _commitEpoch,
+                TargetWidgetId: TargetWidgetId,
+                RevisionId: current.RevisionId,
+                BundleSha256: CustomWidgetStudioSessionStore.ComputeManifestSha256(
+                    current.ManifestJson,
+                    current.LogicJs,
+                    current.Locales),
+                ManifestJson: current.ManifestJson,
+                LogicJs: current.LogicJs,
+                Locales: CloneLocaleCatalog(current.Locales),
+                Settings: settings is null ? null : new Dictionary<string, string>(settings, StringComparer.Ordinal),
+                Secrets: secrets is null ? null : new Dictionary<string, string>(secrets, StringComparer.Ordinal),
+                ChromeMode: StageChromeMode,
+                SyncChromeMode: syncChromeMode,
+                PendingAgentStageId: PendingAgentStageId,
+                BriefMarkdown: BriefMarkdown,
+                Revisions: Revisions.Select(CloneRevision).ToArray(),
+                ChatMessages: ChatMessages.Select(CloneChatMessage).ToArray(),
+                AiRevisionCount: AiRevisionCount);
+        }
+    }
+
+    internal bool IsCommitSnapshotCurrent(StudioCommitSnapshot snapshot, string? resolvedWidgetId)
+    {
+        ArgumentNullException.ThrowIfNull(snapshot);
+        lock (_commitStateGate)
+        {
+            return IsCommitSnapshotCurrentNoLock(snapshot, resolvedWidgetId);
+        }
+    }
+
+    internal bool TryAcknowledgeCommit(
+        StudioCommitSnapshot snapshot,
+        string? resolvedWidgetId,
+        string? committedManifestJson)
+    {
+        ArgumentNullException.ThrowIfNull(snapshot);
+        lock (_commitStateGate)
+        {
+            if (_activeCommit is null || snapshot.Epoch != _commitEpoch ||
+                !IsCommitSnapshotCurrentNoLock(snapshot, resolvedWidgetId) ||
+                string.IsNullOrWhiteSpace(committedManifestJson))
+            {
+                return false;
+            }
+
+            string committedBundleSha = CustomWidgetStudioSessionStore.ComputeManifestSha256(
+                committedManifestJson,
+                snapshot.LogicJs,
+                snapshot.Locales);
+            if (!string.Equals(committedBundleSha, snapshot.BundleSha256, StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            for (int i = 0; i < Revisions.Count; i++)
+            {
+                StudioPersistedRevision revision = Revisions[i];
+                if (string.Equals(revision.RevisionId, snapshot.RevisionId, StringComparison.Ordinal) &&
+                    string.Equals(revision.ManifestSha256, snapshot.BundleSha256, StringComparison.Ordinal) &&
+                    string.Equals(revision.ManifestJson, snapshot.ManifestJson, StringComparison.Ordinal) &&
+                    string.Equals(revision.LogicJs, snapshot.LogicJs, StringComparison.Ordinal) &&
+                    AreLocaleCatalogsEqual(revision.Locales, snapshot.Locales))
+                {
+                    Revisions[i] = revision with { IsCommitted = true };
+                    return true;
+                }
+            }
+
+            return false;
+        }
+    }
+
+    internal void InvalidateCommitLifetime()
+    {
+        lock (_commitStateGate)
+        {
+            unchecked
+            {
+                _commitEpoch++;
+            }
+
+            _activeCommit = null;
+        }
+    }
+
+    internal async Task PersistCommitOverridesAsync(
+        string widgetId,
+        StudioCommitSnapshot snapshot,
+        object? saveOrigin = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(widgetId);
+        ArgumentNullException.ThrowIfNull(snapshot);
+
+        IReadOnlyDictionary<string, string>? settings = snapshot.Settings;
+        IReadOnlyDictionary<string, string>? secrets = snapshot.Secrets;
+        if ((settings is null || settings.Count == 0) &&
+            (secrets is null || secrets.Count == 0) &&
+            !snapshot.SyncChromeMode)
+        {
+            return;
+        }
+
+        if (_hostBridge.HasWidgetManager)
+        {
+            await _hostBridge.ApplyCustomWidgetMutationAsync(
+                new CustomWidgetSettingsMutation(
+                    widgetId,
+                    Settings: settings is null
+                        ? null
+                        : new Dictionary<string, string>(settings, StringComparer.Ordinal),
+                    Secrets: secrets is null
+                        ? null
+                        : new Dictionary<string, string>(secrets, StringComparer.Ordinal),
+                    ChromeModeOverride: snapshot.SyncChromeMode
+                        ? WidgetChromeModeNames.ToSettingValue(snapshot.ChromeMode)
+                        : null,
+                    UpdateChromeMode: snapshot.SyncChromeMode));
+            return;
+        }
+
+        if (secrets is not null)
+        {
+            foreach ((string secretKey, string secretValue) in secrets)
+            {
+                CustomWidgetSecretStore.Shared.SetSecretStrict(widgetId, secretKey, secretValue);
+            }
+        }
+
+        if (settings is not null)
+        {
+            CustomWidgetDataStore store = CustomWidgetDataStore.ForWidget(widgetId);
+            CustomWidgetStorePayload latest = await store.ReloadFromDiskAsync();
+            foreach ((string key, string value) in settings)
+            {
+                latest.Settings[key] = value;
+            }
+
+            await store.SaveAsync(latest, origin: saveOrigin ?? this);
+        }
+    }
+
+    private bool IsCommitLeaseCurrent(StudioCommitLease lease)
+    {
+        lock (_commitStateGate)
+        {
+            return ReferenceEquals(_activeCommit, lease) && lease.Epoch == _commitEpoch;
+        }
+    }
+
+    private void ReleaseCommitLease(StudioCommitLease lease)
+    {
+        lock (_commitStateGate)
+        {
+            if (ReferenceEquals(_activeCommit, lease))
+            {
+                _activeCommit = null;
+            }
+        }
+    }
+
+    private void ReleaseSettingsMutation()
+    {
+        lock (_commitStateGate)
+        {
+            if (_activeSettingsMutations > 0)
+            {
+                _activeSettingsMutations--;
+                if (_activeSettingsMutations == 0)
+                {
+                    unchecked
+                    {
+                        _settingsMutationVersion++;
+                    }
+                }
+            }
+        }
+    }
+
+    private void ReleasePackageImport()
+    {
+        lock (_commitStateGate)
+        {
+            if (_activePackageImports > 0)
+            {
+                _activePackageImports--;
+            }
+        }
+    }
+
+    private bool IsCommitSnapshotCurrentNoLock(StudioCommitSnapshot snapshot, string? resolvedWidgetId)
+    {
+        (Dictionary<string, string>? currentSettings, Dictionary<string, string>? currentSecrets) =
+            ExtractValidPreviewSettingOverrides(CurrentManifestJson ?? string.Empty);
+        if (_activeCommit is null || snapshot.Epoch != _commitEpoch ||
+            !IsTargetCurrentNoLock(snapshot.TargetWidgetId, resolvedWidgetId) ||
+            !string.Equals(snapshot.PendingAgentStageId, PendingAgentStageId, StringComparison.Ordinal) ||
+            !string.Equals(snapshot.BriefMarkdown, BriefMarkdown, StringComparison.Ordinal) ||
+            snapshot.AiRevisionCount != AiRevisionCount ||
+            !AreDictionariesEqual(snapshot.Settings, currentSettings) ||
+            !AreDictionariesEqual(snapshot.Secrets, currentSecrets) ||
+            snapshot.SyncChromeMode != (HasDirtyChromeModeOverride || StageChromeMode != WidgetChromeMode.System) ||
+            snapshot.ChromeMode != StageChromeMode ||
+            !AreRevisionListsEqual(snapshot.Revisions, Revisions) ||
+            !AreChatListsEqual(snapshot.ChatMessages, ChatMessages))
+        {
+            return false;
+        }
+
+        if (RevisionIndex < 0 || RevisionIndex >= Revisions.Count)
+        {
+            return false;
+        }
+
+        StudioPersistedRevision current = Revisions[RevisionIndex];
+        return string.Equals(current.RevisionId, snapshot.RevisionId, StringComparison.Ordinal) &&
+               string.Equals(current.ManifestSha256, snapshot.BundleSha256, StringComparison.Ordinal) &&
+               string.Equals(current.ManifestJson, snapshot.ManifestJson, StringComparison.Ordinal) &&
+               string.Equals(current.LogicJs, snapshot.LogicJs, StringComparison.Ordinal) &&
+               AreLocaleCatalogsEqual(current.Locales, snapshot.Locales);
+    }
+
+    private bool IsTargetCurrentNoLock(string? snapshotTargetId, string? resolvedWidgetId)
+    {
+        string? resolved = string.IsNullOrWhiteSpace(resolvedWidgetId) ? null : resolvedWidgetId;
+        if (snapshotTargetId is null)
+        {
+            return TargetWidgetId is null || string.Equals(TargetWidgetId, resolved, StringComparison.Ordinal);
+        }
+
+        return string.Equals(snapshotTargetId, TargetWidgetId ?? resolved, StringComparison.Ordinal) &&
+               (resolved is null || string.Equals(snapshotTargetId, resolved, StringComparison.Ordinal));
+    }
+
+    private static StudioPersistedRevision CloneRevision(StudioPersistedRevision revision) =>
+        revision with { Locales = CloneLocaleCatalog(revision.Locales) };
+
+    private static StudioChatMessage CloneChatMessage(StudioChatMessage message) =>
+        message with
+        {
+            ExecutionSteps = message.ExecutionSteps.Select(static step => step with { }).ToArray(),
+            DiffPills = message.DiffPills.ToArray(),
+            Suggestions = message.Suggestions.ToArray(),
+            ActionChips = message.ActionChips.Select(static chip => chip with { }).ToArray(),
+            ClarifyQuestions = message.ClarifyQuestions
+                .Select(static question => question with
+                {
+                    Options = question.Options.Select(static option => option with { }).ToArray()
+                })
+                .ToArray()
+        };
+
+    private static CustomWidgetLocaleCatalog? CloneLocaleCatalog(CustomWidgetLocaleCatalog? catalog)
+    {
+        if (catalog is null)
+        {
+            return null;
+        }
+
+        var locales = new Dictionary<string, IReadOnlyDictionary<string, string>>(StringComparer.OrdinalIgnoreCase);
+        foreach ((string culture, IReadOnlyDictionary<string, string> entries) in catalog.Locales)
+        {
+            locales[culture] = new Dictionary<string, string>(entries, StringComparer.Ordinal);
+        }
+
+        CustomWidgetLocaleMeta? meta = catalog.Meta is { } sourceMeta
+            ? new CustomWidgetLocaleMeta(
+                sourceMeta.SchemaVersion,
+                sourceMeta.BaseLocale,
+                new Dictionary<string, string>(sourceMeta.Hashes, StringComparer.Ordinal))
+            : null;
+        return new CustomWidgetLocaleCatalog(meta, locales);
+    }
+
+    private static bool AreDictionariesEqual(
+        IReadOnlyDictionary<string, string>? left,
+        IReadOnlyDictionary<string, string>? right)
+    {
+        if (left is null || left.Count == 0)
+        {
+            return right is null || right.Count == 0;
+        }
+
+        if (right is null || left.Count != right.Count)
+        {
+            return false;
+        }
+
+        foreach ((string key, string value) in left)
+        {
+            if (!right.TryGetValue(key, out string? other) ||
+                !string.Equals(value, other, StringComparison.Ordinal))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool AreLocaleCatalogsEqual(
+        CustomWidgetLocaleCatalog? left,
+        CustomWidgetLocaleCatalog? right)
+    {
+        if (left is null || !left.HasAnyLocale)
+        {
+            return right is null || !right.HasAnyLocale;
+        }
+
+        if (right is null || left.Locales.Count != right.Locales.Count)
+        {
+            return false;
+        }
+
+        if (left.Meta?.SchemaVersion != right.Meta?.SchemaVersion ||
+            !string.Equals(left.Meta?.BaseLocale, right.Meta?.BaseLocale, StringComparison.Ordinal) ||
+            !AreDictionariesEqual(left.Meta?.Hashes, right.Meta?.Hashes))
+        {
+            return false;
+        }
+
+        foreach ((string culture, IReadOnlyDictionary<string, string> entries) in left.Locales)
+        {
+            if (!right.Locales.TryGetValue(culture, out IReadOnlyDictionary<string, string>? other) ||
+                !AreDictionariesEqual(entries, other))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool AreRevisionListsEqual(
+        IReadOnlyList<StudioPersistedRevision> left,
+        IReadOnlyList<StudioPersistedRevision> right)
+    {
+        if (left.Count != right.Count)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < left.Count; i++)
+        {
+            StudioPersistedRevision a = left[i];
+            StudioPersistedRevision b = right[i];
+            if (!string.Equals(a.RevisionId, b.RevisionId, StringComparison.Ordinal) ||
+                a.CreatedAtUtcTicks != b.CreatedAtUtcTicks ||
+                !string.Equals(a.Source, b.Source, StringComparison.Ordinal) ||
+                !string.Equals(a.ChangeSummary, b.ChangeSummary, StringComparison.Ordinal) ||
+                !string.Equals(a.ManifestSha256, b.ManifestSha256, StringComparison.Ordinal) ||
+                a.IsCommitted != b.IsCommitted ||
+                !string.Equals(a.ManifestJson, b.ManifestJson, StringComparison.Ordinal) ||
+                !string.Equals(a.LogicJs, b.LogicJs, StringComparison.Ordinal) ||
+                !AreLocaleCatalogsEqual(a.Locales, b.Locales) ||
+                !string.Equals(a.CoalesceGroupKey, b.CoalesceGroupKey, StringComparison.Ordinal) ||
+                !string.Equals(a.BriefMarkdown, b.BriefMarkdown, StringComparison.Ordinal))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool AreChatListsEqual(
+        IReadOnlyList<StudioChatMessage> left,
+        IReadOnlyList<StudioChatMessage> right)
+    {
+        if (left.Count != right.Count)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < left.Count; i++)
+        {
+            StudioChatMessage a = left[i];
+            StudioChatMessage b = right[i];
+            if (!string.Equals(a.Id, b.Id, StringComparison.Ordinal) ||
+                a.CreatedAtUtcTicks != b.CreatedAtUtcTicks ||
+                !string.Equals(a.Role, b.Role, StringComparison.Ordinal) ||
+                !string.Equals(a.Kind, b.Kind, StringComparison.Ordinal) ||
+                !string.Equals(a.Text, b.Text, StringComparison.Ordinal) ||
+                !string.Equals(a.LinkedRevisionId, b.LinkedRevisionId, StringComparison.Ordinal) ||
+                a.IsSuperseded != b.IsSuperseded ||
+                !string.Equals(a.TargetNodePath, b.TargetNodePath, StringComparison.Ordinal) ||
+                !string.Equals(a.TargetNodeLabel, b.TargetNodeLabel, StringComparison.Ordinal) ||
+                !string.Equals(a.ExecutionSummary, b.ExecutionSummary, StringComparison.Ordinal) ||
+                !string.Equals(a.ThinkingText, b.ThinkingText, StringComparison.Ordinal) ||
+                !a.ExecutionSteps.SequenceEqual(b.ExecutionSteps) ||
+                !a.DiffPills.SequenceEqual(b.DiffPills, StringComparer.Ordinal) ||
+                !a.Suggestions.SequenceEqual(b.Suggestions, StringComparer.Ordinal) ||
+                !a.ActionChips.SequenceEqual(b.ActionChips) ||
+                !AreClarifyQuestionsEqual(a.ClarifyQuestions, b.ClarifyQuestions) ||
+                !string.Equals(a.SubmittedSummary, b.SubmittedSummary, StringComparison.Ordinal) ||
+                !string.Equals(a.LimitationNote, b.LimitationNote, StringComparison.Ordinal))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool AreClarifyQuestionsEqual(
+        IReadOnlyList<StudioClarifyQuestionSpec> left,
+        IReadOnlyList<StudioClarifyQuestionSpec> right)
+    {
+        if (left.Count != right.Count)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < left.Count; i++)
+        {
+            StudioClarifyQuestionSpec a = left[i];
+            StudioClarifyQuestionSpec b = right[i];
+            if (!string.Equals(a.Id, b.Id, StringComparison.Ordinal) ||
+                !string.Equals(a.Header, b.Header, StringComparison.Ordinal) ||
+                a.MultiSelect != b.MultiSelect ||
+                a.AllowCustomInput != b.AllowCustomInput ||
+                !string.Equals(a.Placeholder, b.Placeholder, StringComparison.Ordinal) ||
+                !AreClarifyOptionsEqual(a.Options, b.Options))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool AreClarifyOptionsEqual(
+        IReadOnlyList<StudioClarifyOptionSpec> left,
+        IReadOnlyList<StudioClarifyOptionSpec> right)
+    {
+        if (left.Count != right.Count)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < left.Count; i++)
+        {
+            StudioClarifyOptionSpec a = left[i];
+            StudioClarifyOptionSpec b = right[i];
+            if (!string.Equals(a.Value, b.Value, StringComparison.Ordinal) ||
+                !string.Equals(a.Label, b.Label, StringComparison.Ordinal) ||
+                a.Recommended != b.Recommended)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
 
     internal string EffectivePreviewCultureName =>
         !string.IsNullOrWhiteSpace(ActivePreviewCultureOverride)
@@ -1224,6 +1829,7 @@ internal sealed class StudioSessionController
 
     internal void ResetState()
     {
+        InvalidateCommitLifetime();
         _suppressDraftPersistOnExit = false;
         TargetWidgetId = null;
         WaitingKind = WaitingKind.None;

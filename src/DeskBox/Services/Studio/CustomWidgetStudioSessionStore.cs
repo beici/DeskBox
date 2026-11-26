@@ -746,7 +746,8 @@ public sealed class CustomWidgetStudioSessionStore
         string widgetId,
         string? briefMarkdown,
         IReadOnlyList<StudioPersistedRevision> revisions,
-        IReadOnlyList<StudioChatMessage> chatMessages)
+        IReadOnlyList<StudioChatMessage> chatMessages,
+        bool preserveDraft = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(widgetId);
         ArgumentNullException.ThrowIfNull(revisions);
@@ -783,18 +784,25 @@ public sealed class CustomWidgetStudioSessionStore
             CustomWidgetStorageFileOps.DeleteFileIfExists(Path.Combine(dir, ChatFileName));
         }
 
-        // Committed session supersedes any uncommitted recovery draft
-        CustomWidgetStorageFileOps.DeleteFileIfExists(Path.Combine(dir, DraftFileName));
+        // A stale receipt may save an older history while a newer draft is still active.
+        if (!preserveDraft)
+        {
+            CustomWidgetStorageFileOps.DeleteFileIfExists(Path.Combine(dir, DraftFileName));
+        }
     }
 
     public void PromoteCreateSessionToWidget(
         string newWidgetId,
         string? briefMarkdown,
         IReadOnlyList<StudioPersistedRevision> revisions,
-        IReadOnlyList<StudioChatMessage> chatMessages)
+        IReadOnlyList<StudioChatMessage> chatMessages,
+        bool preserveDraft = false)
     {
-        SaveCommittedWidgetSession(newWidgetId, briefMarkdown, revisions, chatMessages);
-        DiscardCreateDraft();
+        SaveCommittedWidgetSession(newWidgetId, briefMarkdown, revisions, chatMessages, preserveDraft);
+        if (!preserveDraft)
+        {
+            DiscardCreateDraft();
+        }
     }
 
     public void SaveWidgetDraft(string widgetId, StudioDraftSnapshot draft)

@@ -522,23 +522,47 @@ internal sealed class StudioStageDialogsAndFlyouts
             };
             resetBtn.Click += (_, _) => _ = StudioUiPrimitives.SafeInvokeAsync(_shell, "StageSettingsResetDefaults", async () =>
             {
-                _session.SessionSettingOverrides.Clear();
-                _session.SessionSecretOverrides.Clear();
-                _session.HasDirtySettingOverrides = true;
-                _session.Committed = false;
-                foreach (CustomWidgetSettingDefinition def in localizedSettings)
+                if (_session.IsCommitting || _shell.IsClosed)
                 {
-                    if (string.Equals(def.Type, "secret", StringComparison.OrdinalIgnoreCase))
-                    {
-                        await vm.SetSecretValueAsync(def.Key, string.Empty);
-                    }
-                    else
-                    {
-                        await vm.SetSettingValueAsync(def.Key, def.DefaultValue);
-                    }
+                    return;
                 }
 
-                RebuildControls();
+                try
+                {
+                    using IDisposable? mutation = _session.TryBeginSettingsMutation();
+                    if (mutation is null)
+                    {
+                        return;
+                    }
+
+                    long commitEpoch = _session.CommitEpoch;
+                    _session.SessionSettingOverrides.Clear();
+                    _session.SessionSecretOverrides.Clear();
+                    _session.HasDirtySettingOverrides = true;
+                    _session.Committed = false;
+                    foreach (CustomWidgetSettingDefinition def in localizedSettings)
+                    {
+                        if (string.Equals(def.Type, "secret", StringComparison.OrdinalIgnoreCase))
+                        {
+                            await vm.SetSecretValueAsync(def.Key, string.Empty);
+                        }
+                        else
+                        {
+                            await vm.SetSettingValueAsync(def.Key, def.DefaultValue);
+                        }
+
+                        if (_session.IsCommitting || _session.CommitEpoch != commitEpoch || _shell.IsClosed)
+                        {
+                            return;
+                        }
+                    }
+
+                    RebuildControls();
+                }
+                finally
+                {
+                    await _shell.CommitAndWorkspace.DrainDeferredExternalUpsertIfIdleAsync();
+                }
             });
             Grid.SetColumn(resetBtn, 1);
             headerGrid.Children.Add(resetBtn);
@@ -558,18 +582,38 @@ internal sealed class StudioStageDialogsAndFlyouts
                 ThemeScope = rootStack,
                 CommitSettingAsync = async (key, nextVal) =>
                 {
-                    _session.SessionSettingOverrides[key] = nextVal;
-                    _session.HasDirtySettingOverrides = true;
-                    _session.Committed = false;
-                    await vm.SetSettingValueAsync(key, nextVal);
+                    {
+                        using IDisposable? mutation = _session.TryBeginSettingsMutation();
+                        if (mutation is null || _shell.IsClosed)
+                        {
+                            return;
+                        }
+
+                        _session.SessionSettingOverrides[key] = nextVal;
+                        _session.HasDirtySettingOverrides = true;
+                        _session.Committed = false;
+                        await vm.SetSettingValueAsync(key, nextVal);
+                    }
+
+                    await _shell.CommitAndWorkspace.DrainDeferredExternalUpsertIfIdleAsync();
                 },
                 ReadSecret = key => vm.Secrets.TryGetValue(key, out string? sVal) ? sVal : string.Empty,
                 CommitSecretAsync = async (key, nextSecret) =>
                 {
-                    _session.SessionSecretOverrides[key] = nextSecret;
-                    _session.HasDirtySettingOverrides = true;
-                    _session.Committed = false;
-                    await vm.SetSecretValueAsync(key, nextSecret);
+                    {
+                        using IDisposable? mutation = _session.TryBeginSettingsMutation();
+                        if (mutation is null || _shell.IsClosed)
+                        {
+                            return;
+                        }
+
+                        _session.SessionSecretOverrides[key] = nextSecret;
+                        _session.HasDirtySettingOverrides = true;
+                        _session.Committed = false;
+                        await vm.SetSecretValueAsync(key, nextSecret);
+                    }
+
+                    await _shell.CommitAndWorkspace.DrainDeferredExternalUpsertIfIdleAsync();
                 }
             };
 

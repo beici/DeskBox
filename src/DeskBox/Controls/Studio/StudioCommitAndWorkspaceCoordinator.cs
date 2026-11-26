@@ -46,9 +46,58 @@ internal sealed class StudioCommitAndWorkspaceCoordinator : IDisposable
         _shell = shell;
     }
     private readonly object _codeToolWatcherLock = new();
+    private readonly object _studioOperationGate = new();
+    private readonly object _deferredUpsertGate = new();
     private string? _lastSelfCopiedText;
+    private string? _codeToolWatcherWorkspace;
+    private long _codeToolWatcherGeneration;
+    private volatile bool _isCodeToolResyncPending;
     private FileSystemWatcher? _codeToolWatcher;
     private CancellationTokenSource? _codeToolDebounceCts;
+    private PendingStudioCommit? _pendingCommit;
+    private readonly Dictionary<string, DeferredExternalUpsert> _deferredExternalUpsertWidgetEpochs = new(StringComparer.OrdinalIgnoreCase);
+    private long _commitSequence;
+    private int _activePackageImports;
+
+    private sealed record PendingStudioCommit(
+        StudioCommitSnapshot Snapshot,
+        string? ResolvedWidgetId,
+        bool WasEdit,
+        string CommitSource,
+        string? AgentStageId = null,
+        bool WasParkedOrHidden = false,
+        bool ResizeToDefault = false,
+        CustomWidgetStorePayload? UserSeedPayload = null,
+        Dictionary<string, List<CustomWidgetRecord>>? PreviewSampleCollections = null,
+        string? SampleDataJson = null);
+
+    private sealed record DeferredExternalUpsert(long Epoch, bool HasLogicJs, bool HasLocales);
+
+    private sealed class PackageImportLease(IDisposable sessionLease, Action release) : IDisposable
+    {
+        private IDisposable? _sessionLease = sessionLease;
+        private Action? _release = release;
+
+        public void Dispose()
+        {
+            IDisposable? sessionLease = Interlocked.Exchange(ref _sessionLease, null);
+            if (sessionLease is not null)
+            {
+                try
+                {
+                    _release?.Invoke();
+                }
+                finally
+                {
+                    Interlocked.Exchange(ref _release, null);
+                    sessionLease.Dispose();
+                }
+                return;
+            }
+
+            Interlocked.Exchange(ref _release, null);
+        }
+    }
 
     internal string? LastSelfCopiedText { get => _lastSelfCopiedText; set => _lastSelfCopiedText = value; }
 
@@ -83,11 +132,19 @@ internal sealed class StudioCommitAndWorkspaceCoordinator : IDisposable
             return;
         }
 
+        long expectedCommitSequence = Interlocked.Read(ref _commitSequence);
+        long expectedCommitEpoch = _session.CommitEpoch;
+        long expectedSettingsMutationVersion = _session.SettingsMutationVersion;
         DataPackageOperation allowedOperations = e.AllowedOperations;
         DragOperationDeferral deferral = e.GetDeferral();
         try
         {
             using DroppedFileBatch batch = await DeskBoxDragData.TryGetDroppedFilesAsync(e.DataView);
+            if (!CanContinuePackageImport(expectedCommitSequence, expectedCommitEpoch, expectedSettingsMutationVersion))
+            {
+                return;
+            }
+
             foreach (DroppedFilePath file in batch.Files)
             {
                 if (!string.IsNullOrWhiteSpace(file.Path))
@@ -100,7 +157,12 @@ internal sealed class StudioCommitAndWorkspaceCoordinator : IDisposable
                         e.AcceptedOperation = DeskBoxDragData.GetFileAssociationOperation(
                             e.DataView,
                             allowedOperations);
-                        await ImportPackageFilePathInStudioAsync(file.Path);
+                        await ImportPackageFilePathInStudioAsync(
+                            file.Path,
+                            alreadyConfirmedDiscard: true,
+                            expectedCommitSequence: expectedCommitSequence,
+                            expectedCommitEpoch: expectedCommitEpoch,
+                            expectedSettingsMutationVersion: expectedSettingsMutationVersion);
                         return;
                     }
                 }
@@ -118,12 +180,19 @@ internal sealed class StudioCommitAndWorkspaceCoordinator : IDisposable
 
     internal async Task ImportPackageFromDiskInStudioAsync()
     {
-        if (_shell.IsDialogOpen || _shell.IsClosed || _shell.WindowHandle == IntPtr.Zero)
+        if (_shell.IsDialogOpen || _shell.IsClosed || _session.IsCommitting || _shell.WindowHandle == IntPtr.Zero)
         {
             return;
         }
+        long expectedCommitSequence = Interlocked.Read(ref _commitSequence);
+        long expectedCommitEpoch = _session.CommitEpoch;
+        long expectedSettingsMutationVersion = _session.SettingsMutationVersion;
 
         if (_session.Page != StudioPage.Start && _session.HasUnsavedWork && !await _shell.ConfirmDiscardCleanlyAsync())
+        {
+            return;
+        }
+        if (!CanContinuePackageImport(expectedCommitSequence, expectedCommitEpoch, expectedSettingsMutationVersion))
         {
             return;
         }
@@ -138,8 +207,17 @@ internal sealed class StudioCommitAndWorkspaceCoordinator : IDisposable
             {
                 return;
             }
+            if (!CanContinuePackageImport(expectedCommitSequence, expectedCommitEpoch, expectedSettingsMutationVersion))
+            {
+                return;
+            }
 
-            await ImportPackageFilePathInStudioAsync(pickedPath, alreadyConfirmedDiscard: true);
+            await ImportPackageFilePathInStudioAsync(
+                pickedPath,
+                alreadyConfirmedDiscard: true,
+                expectedCommitSequence,
+                expectedCommitEpoch,
+                expectedSettingsMutationVersion);
         }
         catch (CustomWidgetIncompatibleVersionException verEx)
         {
@@ -156,9 +234,35 @@ internal sealed class StudioCommitAndWorkspaceCoordinator : IDisposable
         }
     }
 
-    private async Task ImportPackageFilePathInStudioAsync(string packagePath, bool alreadyConfirmedDiscard = false)
+    private async Task ImportPackageFilePathInStudioAsync(
+        string packagePath,
+        bool alreadyConfirmedDiscard = false,
+        long? expectedCommitSequence = null,
+        long? expectedCommitEpoch = null,
+        long? expectedSettingsMutationVersion = null)
     {
+        expectedCommitSequence ??= Interlocked.Read(ref _commitSequence);
+        expectedCommitEpoch ??= _session.CommitEpoch;
+        expectedSettingsMutationVersion ??= _session.SettingsMutationVersion;
+        if (_shell.IsClosed || _session.IsCommitting || _session.IsSettingsMutationInProgress || Volatile.Read(ref _activePackageImports) != 0)
+        {
+            return;
+        }
+
         if (!alreadyConfirmedDiscard && _session.Page != StudioPage.Start && _session.HasUnsavedWork && !await _shell.ConfirmDiscardCleanlyAsync())
+        {
+            return;
+        }
+        if (!CanContinuePackageImport(expectedCommitSequence.Value, expectedCommitEpoch.Value, expectedSettingsMutationVersion.Value))
+        {
+            return;
+        }
+
+        PackageImportLease? packageLease = TryBeginPackageImport(
+            expectedCommitSequence.Value,
+            expectedCommitEpoch.Value,
+            expectedSettingsMutationVersion.Value);
+        if (packageLease is null)
         {
             return;
         }
@@ -166,6 +270,14 @@ internal sealed class StudioCommitAndWorkspaceCoordinator : IDisposable
         try
         {
             CustomWidgetImportedBundle imported = await CustomWidgetPackageService.ReadPackageBundleAsync(packagePath);
+            if (!CanContinuePackageImport(
+                    expectedCommitSequence.Value,
+                    expectedCommitEpoch.Value,
+                    expectedSettingsMutationVersion.Value))
+            {
+                return;
+            }
+
             string displayLabel = Path.GetFileNameWithoutExtension(packagePath);
             _shell.OpenExternalManifestPreviewCore(
                 imported.RawJson,
@@ -187,7 +299,89 @@ internal sealed class StudioCommitAndWorkspaceCoordinator : IDisposable
                 _loc.Format("CustomWidget.Studio.Status.ImportFailed", ex.Message),
                 null);
         }
+        finally
+        {
+            packageLease.Dispose();
+            await DrainDeferredExternalUpsertAsync();
+        }
     }
+
+    private PackageImportLease? TryBeginPackageImport(
+        long expectedCommitSequence,
+        long expectedCommitEpoch,
+        long expectedSettingsMutationVersion)
+    {
+        lock (_studioOperationGate)
+        {
+            if (_shell.IsClosed || _session.IsCommitting || _session.IsSettingsMutationInProgress || _activePackageImports != 0 ||
+                _session.CommitEpoch != expectedCommitEpoch ||
+                Interlocked.Read(ref _commitSequence) != expectedCommitSequence ||
+                _session.SettingsMutationVersion != expectedSettingsMutationVersion)
+            {
+                return null;
+            }
+
+            IDisposable? sessionLease = _session.TryBeginPackageImport(expectedSettingsMutationVersion);
+            if (sessionLease is null)
+            {
+                return null;
+            }
+
+            _activePackageImports++;
+            return new PackageImportLease(
+                sessionLease,
+                () =>
+                {
+                    lock (_studioOperationGate)
+                    {
+                        if (_activePackageImports > 0)
+                        {
+                            _activePackageImports--;
+                        }
+                    }
+                });
+        }
+    }
+
+    private StudioCommitLease? TryBeginCoordinatedCommit()
+    {
+        StudioCommitLease? lease;
+        lock (_studioOperationGate)
+        {
+            if (_activePackageImports != 0 || _isCodeToolResyncPending)
+            {
+                return null;
+            }
+
+            if (_pendingCommit is not null && _pendingCommit.Snapshot.Epoch != _session.CommitEpoch)
+            {
+                _pendingCommit = null;
+            }
+
+            lease = _session.TryBeginCommit();
+            if (lease is not null)
+            {
+                Interlocked.Increment(ref _commitSequence);
+            }
+        }
+
+        if (lease is not null)
+        {
+            PauseCodeToolWatcherForCommit();
+        }
+        return lease;
+    }
+
+    private bool CanContinuePackageImport(
+        long expectedCommitSequence,
+        long expectedCommitEpoch,
+        long expectedSettingsMutationVersion) =>
+        !_shell.IsClosed &&
+        !_session.IsCommitting &&
+        !_session.IsSettingsMutationInProgress &&
+        _session.CommitEpoch == expectedCommitEpoch &&
+        _session.SettingsMutationVersion == expectedSettingsMutationVersion &&
+        Interlocked.Read(ref _commitSequence) == expectedCommitSequence;
 
     internal async Task ExportWidgetBundleInteractiveAsync(
         string? manifestJson,
@@ -373,67 +567,18 @@ internal sealed class StudioCommitAndWorkspaceCoordinator : IDisposable
         string? logicJs,
         bool hasLogicJs,
         CustomWidgetLocaleCatalog? locales,
-        bool hasLocales)
+        bool hasLocales,
+        long? sourceCommitEpoch = null)
     {
         if (_shell.IsClosed || string.IsNullOrWhiteSpace(manifestJson))
         {
             return;
         }
 
-        // P2：工坊自己点击「放到桌面」调用 stage_commit 时，Bridge 仍会广播一次「外部已落盘」。
-        // 这条通知属于同一次提交，由 CommitPendingAgentStageAsync 自行完成会话落盘，不重复灌回修订历史。
-        if (_session.IsCommittingPendingAgentStage)
+        long notificationEpoch = sourceCommitEpoch ?? _session.CommitEpoch;
+        if (notificationEpoch != _session.CommitEpoch)
         {
             return;
-        }
-
-        // 若当前预览舞台正打开着这份待确认暂存，而用户在外部 Agent 对话中回复确认触发了 commit=true：
-        // 此时无需再叠加一条重复修订，直接把当前修订标记为已提交并持久化共创会话。
-        if (!string.IsNullOrWhiteSpace(_session.PendingAgentStageId))
-        {
-            _session.PendingAgentStageId = null;
-            _session.PendingAgentStageManifest = null;
-
-            if (_session.Revisions.Count > 0 &&
-                string.Equals(
-                    CustomWidgetAgentStageStore.ComputeManifestHash(_session.CurrentManifestJson ?? string.Empty),
-                    CustomWidgetAgentStageStore.ComputeManifestHash(manifestJson),
-                    StringComparison.Ordinal))
-            {
-                _shell.Generation.StopWaitingElapsedTimer();
-
-                bool wasCreate = string.IsNullOrWhiteSpace(_session.TargetWidgetId);
-                _session.TargetWidgetId = widgetId;
-                if (!string.IsNullOrWhiteSpace(widgetName))
-                {
-                    _session.TargetWidgetName = widgetName;
-                }
-
-                int lastIdx = _session.Revisions.Count - 1;
-                _session.Revisions[lastIdx] = _session.Revisions[lastIdx] with { IsCommitted = true };
-                if (wasCreate)
-                {
-                    _sessionStore.PromoteCreateSessionToWidget(
-                        widgetId,
-                        _session.BriefMarkdown,
-                        _session.Revisions,
-                        _session.ChatMessages);
-                }
-                else
-                {
-                    _sessionStore.SaveCommittedWidgetSession(
-                        widgetId,
-                        _session.BriefMarkdown,
-                        _session.Revisions,
-                        _session.ChatMessages);
-                }
-
-                _session.UncommittedEditCount = 0;
-                _session.Committed = true;
-                DisposeCodeToolWatcher();
-                _ = FinalizeExternalAgentCommitAndCloseAsync(widgetId, manifestJson, wasEdit: !wasCreate);
-                return;
-            }
         }
 
         bool isWaitingMcp = _session.IsInPlaceGenerating && _session.WaitingKind == WaitingKind.AgentMcp;
@@ -447,107 +592,361 @@ internal sealed class StudioCommitAndWorkspaceCoordinator : IDisposable
             return;
         }
 
-        _shell.Generation.StopWaitingElapsedTimer();
-
-        bool wasCreateMode = string.IsNullOrWhiteSpace(_session.TargetWidgetId);
-        _session.TargetWidgetId = widgetId;
-        if (!string.IsNullOrWhiteSpace(widgetName))
+        StudioCommitLease? lease = TryBeginCoordinatedCommit();
+        if (lease is null)
         {
-            _session.TargetWidgetName = widgetName;
-        }
-
-        string promptForHistory = _session.PendingPrompt;
-        bool applied = _shell.Generation.HandleManifestCandidate(
-            manifestJson,
-            promptForHistory,
-            _loc.T("CustomWidget.Workshop.History.AgentMcp"),
-            source: "ai",
-            fencedLogicJs: hasLogicJs ? logicJs : null,
-            externalLocales: hasLocales ? locales : null,
-            hasExplicitExternalFiles: hasLogicJs && hasLocales,
-            hasExplicitLogicJsOverride: hasLogicJs,
-            hasExplicitLocalesOverride: hasLocales);
-
-        if (!applied)
-        {
+            // Keep only identity while another commit is active. The payload is reread
+            // after the lease is released so a stale notification cannot overwrite newer work.
+            lock (_deferredUpsertGate)
+            {
+                if (_deferredExternalUpsertWidgetEpochs.TryGetValue(widgetId, out DeferredExternalUpsert? existing) &&
+                    existing.Epoch == notificationEpoch)
+                {
+                    _deferredExternalUpsertWidgetEpochs[widgetId] = existing with
+                    {
+                        HasLogicJs = existing.HasLogicJs || hasLogicJs,
+                        HasLocales = existing.HasLocales || hasLocales
+                    };
+                }
+                else
+                {
+                    _deferredExternalUpsertWidgetEpochs[widgetId] = new DeferredExternalUpsert(
+                        notificationEpoch,
+                        hasLogicJs,
+                        hasLocales);
+                }
+            }
             return;
         }
 
-        if (_session.Revisions.Count > 0)
+        _ = HandleExternalAgentWidgetUpsertedAsync(
+            lease,
+            widgetId,
+            widgetName,
+            matchesCurrentTarget,
+            manifestJson,
+            logicJs,
+            hasLogicJs,
+            locales,
+            hasLocales,
+            notificationEpoch);
+    }
+
+    private async Task HandleExternalAgentWidgetUpsertedAsync(
+        StudioCommitLease lease,
+        string widgetId,
+        string widgetName,
+        bool matchesCurrentTarget,
+        string manifestJson,
+        string? logicJs,
+        bool hasLogicJs,
+        CustomWidgetLocaleCatalog? locales,
+        bool hasLocales,
+        long sourceCommitEpoch)
+    {
+        bool commitAcknowledged = false;
+        bool wasCreateMode = string.IsNullOrWhiteSpace(_session.TargetWidgetId);
+        try
         {
-            int lastIdx = _session.Revisions.Count - 1;
-            _session.Revisions[lastIdx] = _session.Revisions[lastIdx] with { IsCommitted = true };
+            if (sourceCommitEpoch != _session.CommitEpoch)
+            {
+                return;
+            }
+
+            if (_session.IsCommittingPendingAgentStage &&
+                _pendingCommit is not null &&
+                string.Equals(_pendingCommit.ResolvedWidgetId, widgetId, StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+
+            _shell.Generation.StopWaitingElapsedTimer();
+            _session.TargetWidgetId = widgetId;
+            if (!string.IsNullOrWhiteSpace(widgetName))
+            {
+                _session.TargetWidgetName = widgetName;
+            }
+
+            bool bundleChanged =
+                !string.Equals(
+                    CustomWidgetAgentStageStore.ComputeManifestHash(_session.CurrentManifestJson ?? string.Empty),
+                    CustomWidgetAgentStageStore.ComputeManifestHash(manifestJson),
+                    StringComparison.Ordinal) ||
+                !string.Equals(_session.CurrentLogicJs ?? string.Empty, hasLogicJs ? logicJs ?? string.Empty : _session.CurrentLogicJs ?? string.Empty, StringComparison.Ordinal) ||
+                !string.Equals(
+                    _session.CurrentLocales?.ComputeSha256() ?? string.Empty,
+                    hasLocales ? locales?.ComputeSha256() ?? string.Empty : _session.CurrentLocales?.ComputeSha256() ?? string.Empty,
+                    StringComparison.Ordinal);
+            if (matchesCurrentTarget && !bundleChanged)
+            {
+                return;
+            }
+
+            if (bundleChanged)
+            {
+                bool applied = _shell.Generation.HandleManifestCandidate(
+                    manifestJson,
+                    _session.PendingPrompt,
+                    _loc.T("CustomWidget.Workshop.History.AgentMcp"),
+                    source: "ai",
+                    fencedLogicJs: hasLogicJs ? logicJs : null,
+                    externalLocales: hasLocales ? locales : null,
+                    hasExplicitExternalFiles: hasLogicJs && hasLocales,
+                    hasExplicitLogicJsOverride: hasLogicJs,
+                    hasExplicitLocalesOverride: hasLocales);
+                if (!applied)
+                {
+                    return;
+                }
+            }
+
+            StudioCommitSnapshot snapshot = _session.CaptureCommitSnapshot(lease);
+            _pendingCommit = new PendingStudioCommit(snapshot, widgetId, wasCreateMode, "agent-external");
+            await _session.PersistCommitOverridesAsync(widgetId, snapshot, _shell);
+            await CompleteAcknowledgedCommitAsync(
+                lease,
+                _pendingCommit,
+                snapshot.ManifestJson,
+                closeAfterCommit: true,
+                onAcknowledged: () => commitAcknowledged = true);
+        }
+        catch (Exception ex)
+        {
+            _hostBridge.Log($"[CustomWidgetStudio] External Agent commit failed: {ex.Message}");
+            _shell.ShowFailureMessage(
+                "CustomWidget.Workshop.Failure.SaveTitle",
+                "CustomWidget.Workshop.Failure.SaveBody",
+                ex);
+        }
+        finally
+        {
+            lease.Dispose();
+            if (!commitAcknowledged)
+            {
+                ResumeCodeToolWatcherAfterCommitFailure();
+            }
+            await DrainDeferredExternalUpsertAsync();
+        }
+    }
+
+    private async Task CompleteAcknowledgedCommitAsync(
+        StudioCommitLease lease,
+        PendingStudioCommit receipt,
+        string committedManifestJson,
+        bool closeAfterCommit,
+        string? commitSuccessTitleKey = null,
+        Action? onAcknowledged = null)
+    {
+        if (!lease.IsCurrent || !ReferenceEquals(_pendingCommit, receipt))
+        {
+            throw new InvalidOperationException("The Studio commit receipt is no longer current.");
         }
 
-        if (wasCreateMode)
+        if (!_session.IsCommitSnapshotCurrent(receipt.Snapshot, receipt.ResolvedWidgetId))
         {
-            _sessionStore.PromoteCreateSessionToWidget(
-                widgetId,
-                _session.BriefMarkdown,
-                _session.Revisions,
-                _session.ChatMessages);
+            throw new InvalidOperationException("The Studio commit input changed before persistence.");
+        }
+
+        IReadOnlyList<StudioPersistedRevision> committedRevisions =
+            BuildCommittedRevisions(receipt.Snapshot, committedManifestJson, receipt.CommitSource);
+        if (receipt.WasEdit)
+        {
+            _sessionStore.SaveCommittedWidgetSession(
+                receipt.ResolvedWidgetId,
+                receipt.Snapshot.BriefMarkdown,
+                committedRevisions,
+                receipt.Snapshot.ChatMessages,
+                preserveDraft: true);
         }
         else
         {
-            _sessionStore.SaveCommittedWidgetSession(
-                widgetId,
-                _session.BriefMarkdown,
-                _session.Revisions,
-                _session.ChatMessages);
+            _sessionStore.PromoteCreateSessionToWidget(
+                receipt.ResolvedWidgetId,
+                receipt.Snapshot.BriefMarkdown,
+                committedRevisions,
+                receipt.Snapshot.ChatMessages,
+                preserveDraft: true);
         }
 
-        _session.UncommittedEditCount = 0;
-        _session.Committed = true;
-        DisposeCodeToolWatcher();
-        _ = FinalizeExternalAgentCommitAndCloseAsync(widgetId, manifestJson, wasEdit: !wasCreateMode);
-    }
+        if (!_session.TryAcknowledgeCommit(receipt.Snapshot, receipt.ResolvedWidgetId, committedManifestJson))
+        {
+            throw new InvalidOperationException("The Studio commit input changed before acknowledgement.");
+        }
+        onAcknowledged?.Invoke();
 
-    private async Task FinalizeExternalAgentCommitAndCloseAsync(string widgetId, string committedManifestJson, bool wasEdit)
-    {
         try
         {
-            await _session.PersistPreviewSettingOverridesToWidgetAsync(widgetId, committedManifestJson, _shell);
-            if (_prefs.LocateOnDesktopAfterCommit && _hostBridge.HasWidgetManager)
+            _sessionStore.DiscardWidgetDraft(receipt.ResolvedWidgetId);
+            if (!receipt.WasEdit)
             {
-                await _hostBridge.LocateCustomWidgetAsync(widgetId);
+                _sessionStore.DiscardCreateDraft();
             }
         }
         catch (Exception ex)
         {
-            _hostBridge.Log($"[CustomWidgetStudio] Finalize external Agent commit failed: {ex.Message}");
+            _hostBridge.Log($"[CustomWidgetStudio] Committed session draft cleanup failed: {ex.Message}");
         }
 
-        if (_shell.IsClosed)
+        if (!string.Equals(_session.TargetWidgetId, receipt.ResolvedWidgetId, StringComparison.OrdinalIgnoreCase))
         {
-            return;
+            _session.TargetWidgetId = receipt.ResolvedWidgetId;
         }
-
-        _hostBridge.ShowNotification(
-            _loc.T(wasEdit ? "CustomWidget.Workshop.Saved.Title" : "CustomWidget.Workshop.Placed.Title"),
-            _loc.T("CustomWidget.Workshop.Placed.Body"));
-
-        if (_session.Page == StudioPage.Preview)
+        if (!receipt.WasEdit)
         {
-            _session.Committed = false;
-            if (!string.IsNullOrWhiteSpace(widgetId))
-            {
-                _shell.BeginHydrateEditBaselineStorePayload(widgetId);
-            }
+            _session.IsExternalImportSession = false;
+            _session.TargetWidgetName = _session.TargetWidgetName ?? _loc.T("CustomWidget.Title");
             _shell.UpdateWindowTitle();
-            _shell.StageViewport.SyncHeaderCommitActionsForCurrentMode();
-            _shell.ShowPageMessage(
-                InfoBarSeverity.Success,
-                string.Empty,
-                _loc.T(wasEdit ? "CustomWidget.Workshop.Saved.Title" : "CustomWidget.Workshop.Placed.Title"),
-                null);
-            _shell.ChatPanel.RefreshInPlaceGenerationChrome(refreshStream: false);
-            _shell.ChatPanel.RefreshRevisionChrome();
+        }
+
+        _session.PendingAgentStageId = null;
+        _session.PendingAgentStageManifest = null;
+        _session.UncommittedEditCount = 0;
+        _session.HasDirtySettingOverrides = false;
+        _session.HasDirtyChromeModeOverride = false;
+        _session.Committed = closeAfterCommit;
+        DisposeCodeToolWatcher();
+        _pendingCommit = null;
+
+        _shell.RecordStudioCommitDiagnostic(
+            commitSource: receipt.CommitSource,
+            widgetId: receipt.ResolvedWidgetId,
+            wasEdit: receipt.WasEdit,
+            manifestJson: committedManifestJson,
+            logicJs: receipt.Snapshot.LogicJs);
+
+        try
+        {
+            if ((receipt.WasParkedOrHidden || _prefs.LocateOnDesktopAfterCommit) && _hostBridge.HasWidgetManager)
+            {
+                await _hostBridge.LocateCustomWidgetAsync(receipt.ResolvedWidgetId);
+            }
+        }
+        catch (Exception ex)
+        {
+            _hostBridge.Log($"[CustomWidgetStudio] Locate committed widget failed: {ex.Message}");
+        }
+
+        string titleKey = commitSuccessTitleKey ?? (!receipt.WasEdit || receipt.WasParkedOrHidden
+            ? "CustomWidget.Workshop.Placed.Title"
+            : "CustomWidget.Workshop.Saved.Title");
+        if (closeAfterCommit)
+        {
+            _hostBridge.ShowNotification(_loc.T(titleKey), _loc.T("CustomWidget.Workshop.Placed.Body"));
+            _shell.AllowClose = true;
+            _shell.Close();
             return;
         }
 
-        _shell.AllowClose = true;
-        _shell.Close();
+        _session.Committed = false;
+        _shell.BeginHydrateEditBaselineStorePayload(receipt.ResolvedWidgetId);
+        _shell.StageViewport.SyncHeaderCommitActionsForCurrentMode();
+        _shell.ShowPageMessage(InfoBarSeverity.Success, string.Empty, _loc.T(titleKey), null);
+        _shell.ChatPanel.RefreshInPlaceGenerationChrome(refreshStream: false);
+        _shell.ChatPanel.RefreshRevisionChrome();
     }
+
+    private IReadOnlyList<StudioPersistedRevision> BuildCommittedRevisions(
+        StudioCommitSnapshot snapshot,
+        string committedManifestJson,
+        string source)
+    {
+        int selectedIndex = -1;
+        for (int i = 0; i < snapshot.Revisions.Count; i++)
+        {
+            if (string.Equals(snapshot.Revisions[i].RevisionId, snapshot.RevisionId, StringComparison.Ordinal))
+            {
+                selectedIndex = i;
+                break;
+            }
+        }
+
+        IReadOnlyList<StudioPersistedRevision> history = selectedIndex >= 0
+            ? snapshot.Revisions.Take(selectedIndex + 1).ToList()
+            : snapshot.Revisions;
+        return CustomWidgetStudioSessionStore.MarkCommittedRevision(
+            history,
+            committedManifestJson,
+            source: source,
+            committedLogicJs: snapshot.LogicJs,
+            committedLocales: snapshot.Locales);
+    }
+
+    private void UpdateCurrentRevisionBundleForCommit(
+        string manifestJson,
+        string? logicJs,
+        CustomWidgetLocaleCatalog? locales)
+    {
+        if (_session.RevisionIndex < 0 || _session.RevisionIndex >= _session.Revisions.Count)
+        {
+            throw new InvalidOperationException("The Studio session has no selected revision to commit.");
+        }
+
+        CustomWidgetLocaleCatalog? normalizedLocales = locales is { HasAnyLocale: true } ? locales : null;
+        StudioPersistedRevision current = _session.Revisions[_session.RevisionIndex];
+        _session.Revisions[_session.RevisionIndex] = current with
+        {
+            ManifestJson = manifestJson,
+            ManifestSha256 = CustomWidgetStudioSessionStore.ComputeManifestSha256(
+                manifestJson,
+                logicJs,
+                normalizedLocales),
+            LogicJs = string.IsNullOrWhiteSpace(logicJs) ? null : logicJs,
+            Locales = normalizedLocales
+        };
+    }
+
+    private async Task DrainDeferredExternalUpsertAsync()
+    {
+        if (_shell.IsClosed || _session.IsCommitting || Volatile.Read(ref _activePackageImports) != 0 || _isCodeToolResyncPending)
+        {
+            return;
+        }
+
+        KeyValuePair<string, DeferredExternalUpsert> deferredItem = default;
+        bool hasDeferredItem = false;
+        lock (_deferredUpsertGate)
+        {
+            if (_deferredExternalUpsertWidgetEpochs.Count > 0)
+            {
+                deferredItem = _deferredExternalUpsertWidgetEpochs.First();
+                _deferredExternalUpsertWidgetEpochs.Remove(deferredItem.Key);
+                hasDeferredItem = true;
+            }
+        }
+        if (!hasDeferredItem) return;
+        string deferredWidgetId = deferredItem.Key;
+        if (deferredItem.Value.Epoch != _session.CommitEpoch)
+        {
+            await DrainDeferredExternalUpsertAsync();
+            return;
+        }
+
+        string? manifestJson = StudioManifestInspector.TryReadWidgetManifest(deferredWidgetId, _hostBridge.Log);
+        if (string.IsNullOrWhiteSpace(manifestJson))
+        {
+            await DrainDeferredExternalUpsertAsync();
+            return;
+        }
+
+        string? logicJs = StudioManifestInspector.TryReadWidgetLogicJs(deferredWidgetId, _hostBridge.Log);
+        CustomWidgetLocaleCatalog? locales = StudioManifestInspector.TryReadWidgetLocales(deferredWidgetId, _hostBridge.Log);
+        string? diskName = CustomWidgetManifestParser.Parse(manifestJson).Manifest?.Name;
+        string widgetName = string.Equals(_session.TargetWidgetId, deferredWidgetId, StringComparison.OrdinalIgnoreCase)
+            ? (_session.TargetWidgetName ?? string.Empty)
+            : (diskName ?? string.Empty);
+        OnExternalAgentWidgetUpserted(
+            widgetId: deferredWidgetId,
+            widgetName: widgetName,
+            manifestJson: manifestJson,
+            logicJs: logicJs,
+            hasLogicJs: deferredItem.Value.HasLogicJs,
+            locales: locales,
+            hasLocales: deferredItem.Value.HasLocales,
+            sourceCommitEpoch: deferredItem.Value.Epoch);
+        await Task.CompletedTask;
+    }
+
+    internal Task DrainDeferredExternalUpsertIfIdleAsync() => DrainDeferredExternalUpsertAsync();
 
     internal async Task OpenInCodeToolAsync(string? idea)
     {
@@ -629,9 +1028,17 @@ internal sealed class StudioCommitAndWorkspaceCoordinator : IDisposable
         await File.WriteAllTextAsync(briefPath, _session.BriefMarkdown.Trim() + Environment.NewLine, Encoding.UTF8);
     }
 
-    private void StartCodeToolWatcher(string workspace)
+    private void StartCodeToolWatcher(string workspace, bool preserveCommitResync = false)
     {
-        DisposeCodeToolWatcher();
+        if (preserveCommitResync)
+        {
+            PauseCodeToolWatcherForCommit();
+        }
+        else
+        {
+            DisposeCodeToolWatcher();
+        }
+        _codeToolWatcherWorkspace = workspace;
         try
         {
             var watcher = new FileSystemWatcher(workspace)
@@ -690,7 +1097,7 @@ internal sealed class StudioCommitAndWorkspaceCoordinator : IDisposable
     private void ScheduleCodeToolReload(string workspace)
     {
         long elapsed = _session.ElapsedSinceLastDraftWriteMs();
-        if (elapsed is >= 0 and < 450)
+        if (!_isCodeToolResyncPending && elapsed is >= 0 and < 450)
         {
             return;
         }
@@ -705,6 +1112,8 @@ internal sealed class StudioCommitAndWorkspaceCoordinator : IDisposable
         }
 
         CancellationToken token = cts.Token;
+        long watcherGeneration = Volatile.Read(ref _codeToolWatcherGeneration);
+        bool resyncApplied = false;
         _ = Task.Run(async () =>
         {
             try
@@ -741,8 +1150,12 @@ internal sealed class StudioCommitAndWorkspaceCoordinator : IDisposable
 
                 _shell.DispatcherQueue.TryEnqueue(() =>
                 {
-                    if (!_shell.IsClosed && !token.IsCancellationRequested)
+                    if (!_shell.IsClosed && !token.IsCancellationRequested &&
+                        watcherGeneration == Volatile.Read(ref _codeToolWatcherGeneration) &&
+                        !_session.IsCommitting)
                     {
+                        bool briefChanged = !string.IsNullOrWhiteSpace(diskBrief) &&
+                            !string.Equals(_session.BriefMarkdown, diskBrief!.Trim(), StringComparison.Ordinal);
                         if (!string.IsNullOrWhiteSpace(diskBrief))
                         {
                             _session.BriefMarkdown = diskBrief!.Trim();
@@ -755,6 +1168,7 @@ internal sealed class StudioCommitAndWorkspaceCoordinator : IDisposable
                                 diskLocales?.ComputeSha256() ?? string.Empty,
                                 _session.CurrentLocales?.ComputeSha256() ?? string.Empty,
                                 StringComparison.Ordinal);
+                        bool bundleApplied = !bundleChanged;
                         if (bundleChanged)
                         {
                             if (_session.Page != StudioPage.Waiting)
@@ -762,7 +1176,7 @@ internal sealed class StudioCommitAndWorkspaceCoordinator : IDisposable
                                 _session.PageBeforeWaiting = _session.Page;
                             }
 
-                            _shell.Generation.HandleManifestCandidate(
+                            bundleApplied = _shell.Generation.HandleManifestCandidate(
                                 text,
                                 null,
                                 _loc.T("CustomWidget.Workshop.History.CodeTool"),
@@ -771,19 +1185,67 @@ internal sealed class StudioCommitAndWorkspaceCoordinator : IDisposable
                                 externalLocales: diskLocales,
                                 hasExplicitExternalFiles: true);
                         }
+
+                        if (bundleApplied)
+                        {
+                            resyncApplied = true;
+                            if (briefChanged || bundleChanged)
+                            {
+                                _pendingCommit = null;
+                            }
+                        }
                     }
                 });
             }
             catch
             {
             }
+            finally
+            {
+                _shell.DispatcherQueue.TryEnqueue(() =>
+                {
+                    bool isCurrentTask = false;
+                    if (!_shell.IsClosed &&
+                        !token.IsCancellationRequested &&
+                        watcherGeneration == Volatile.Read(ref _codeToolWatcherGeneration))
+                    {
+                        lock (_studioOperationGate)
+                        {
+                            if (!_session.IsCommitting &&
+                                watcherGeneration == Volatile.Read(ref _codeToolWatcherGeneration))
+                            {
+                                lock (_codeToolWatcherLock)
+                                {
+                                    isCurrentTask = ReferenceEquals(_codeToolDebounceCts, cts);
+                                    if (isCurrentTask)
+                                    {
+                                        _codeToolDebounceCts = null;
+                                        cts.Dispose();
+                                    }
+                                }
+
+                                if (isCurrentTask && resyncApplied)
+                                {
+                                    _isCodeToolResyncPending = false;
+                                }
+                            }
+                        }
+
+                        if (isCurrentTask && resyncApplied)
+                        {
+                            _ = DrainDeferredExternalUpsertAsync();
+                        }
+                    }
+                });
+            }
         }, token);
     }
 
-    internal void DisposeCodeToolWatcher()
+    private void PauseCodeToolWatcherForCommit()
     {
         lock (_codeToolWatcherLock)
         {
+            Interlocked.Increment(ref _codeToolWatcherGeneration);
             try
             {
                 _codeToolDebounceCts?.Cancel();
@@ -792,7 +1254,6 @@ internal sealed class StudioCommitAndWorkspaceCoordinator : IDisposable
             catch
             {
             }
-
             _codeToolDebounceCts = null;
         }
 
@@ -806,8 +1267,33 @@ internal sealed class StudioCommitAndWorkspaceCoordinator : IDisposable
             catch
             {
             }
-
             _codeToolWatcher = null;
+        }
+    }
+
+    private void ResumeCodeToolWatcherAfterCommitFailure()
+    {
+        string? workspace = _codeToolWatcherWorkspace;
+        if (_shell.IsClosed || string.IsNullOrWhiteSpace(workspace) || !Directory.Exists(workspace))
+        {
+            return;
+        }
+
+        lock (_studioOperationGate)
+        {
+            _isCodeToolResyncPending = true;
+        }
+        StartCodeToolWatcher(workspace, preserveCommitResync: true);
+        ScheduleCodeToolReload(workspace);
+    }
+
+    internal void DisposeCodeToolWatcher()
+    {
+        PauseCodeToolWatcherForCommit();
+        _codeToolWatcherWorkspace = null;
+        lock (_studioOperationGate)
+        {
+            _isCodeToolResyncPending = false;
         }
     }
 
@@ -822,15 +1308,34 @@ internal sealed class StudioCommitAndWorkspaceCoordinator : IDisposable
             return;
         }
 
+        StudioCommitLease? lease = TryBeginCoordinatedCommit();
+        if (lease is null)
+        {
+            return;
+        }
+
+        PendingStudioCommit? retryReceipt = _pendingCommit is { ResolvedWidgetId: not null } pending &&
+            pending.Snapshot.Epoch == _session.CommitEpoch &&
+            (pending.CommitSource is "manual" or "ai") &&
+            _session.IsCommitSnapshotCurrent(pending.Snapshot, pending.ResolvedWidgetId)
+                ? pending
+                : null;
+        if (_pendingCommit is { } previousReceipt && retryReceipt is null &&
+            (previousReceipt.Snapshot.Epoch != _session.CommitEpoch ||
+             previousReceipt.CommitSource is "manual" or "ai"))
+        {
+            _pendingCommit = null;
+        }
+
         // P2：外部 Agent 的待确认暂存必须经 Bridge 的 stage_commit 落盘，
         // 这样校验、stageId 一次性消费与审计都留在同一条写入路径上。
         string? stagedId = _session.PendingAgentStageId;
-        string? abandonedStageId = null;
+        string? abandonedStageId = retryReceipt?.AgentStageId;
         if (!string.IsNullOrWhiteSpace(stagedId))
         {
             if (string.Equals(json, _session.PendingAgentStageManifest, StringComparison.Ordinal))
             {
-                await CommitPendingAgentStageAsync(commitButton, stagedId);
+                await CommitPendingAgentStageAsync(commitButton, stagedId, lease);
                 return;
             }
 
@@ -860,10 +1365,12 @@ internal sealed class StudioCommitAndWorkspaceCoordinator : IDisposable
         {
             _shell.ChatPanel.ApplyInPlaceButton.IsEnabled = false;
         }
+        bool commitAcknowledged = false;
         try
         {
-            bool wasEdit = _session.IsEditMode;
-            if (!wasEdit && _session.IsExternalImportSession && !_session.HasPromptedFirstRunSetupInSession)
+            StudioCommitSnapshot? commitSnapshot = retryReceipt?.Snapshot;
+            bool wasEdit = retryReceipt?.WasEdit ?? _session.IsEditMode;
+            if (retryReceipt is null && !wasEdit && _session.IsExternalImportSession && !_session.HasPromptedFirstRunSetupInSession)
             {
                 CustomWidgetManifest? preCommitManifest = CustomWidgetManifestParser.Parse(json).Manifest;
                 if (preCommitManifest is not null)
@@ -880,12 +1387,12 @@ internal sealed class StudioCommitAndWorkspaceCoordinator : IDisposable
                         _session.SessionSecretOverrides);
                     if (setupCheck.RequiresAttention)
                     {
-                        await _shell.PromptAndApplyFirstRunSetupInStudioAsync();
+                        await _shell.PromptAndApplyFirstRunSetupInStudioAsync(allowDuringCommit: true);
                     }
                 }
             }
 
-            if (wasEdit && !string.IsNullOrWhiteSpace(_session.TargetWidgetId))
+            if (retryReceipt is null && wasEdit && !string.IsNullOrWhiteSpace(_session.TargetWidgetId))
             {
                 bool proceed = await VerifyOrMigrateStoreDataBeforeCommitAsync(_session.TargetWidgetId!, json);
                 if (!proceed)
@@ -896,13 +1403,14 @@ internal sealed class StudioCommitAndWorkspaceCoordinator : IDisposable
                 }
             }
 
-            CustomWidgetViewModel? previewVm = !wasEdit ? _shell.StageViewport.PreviewVm : null;
-            CustomWidgetStorePayload? userSeedPayload = previewVm?.BuildUserEnteredStoreSeedPayload();
-            string? sampleDataJsonForCreate = !wasEdit && !_session.IsSampleDataMutedInPreview
-                ? _session.PreviewSampleDataJson
-                : null;
-            Dictionary<string, List<CustomWidgetRecord>>? previewSampleCollectionsSnapshot = null;
-            if (!wasEdit &&
+            CustomWidgetViewModel? previewVm = !wasEdit && retryReceipt is null ? _shell.StageViewport.PreviewVm : null;
+            CustomWidgetStorePayload? userSeedPayload = retryReceipt?.UserSeedPayload ?? previewVm?.BuildUserEnteredStoreSeedPayload();
+            string? sampleDataJsonForCreate = retryReceipt?.SampleDataJson ??
+                (!wasEdit && retryReceipt is null && !_session.IsSampleDataMutedInPreview
+                    ? _session.PreviewSampleDataJson
+                    : null);
+            Dictionary<string, List<CustomWidgetRecord>>? previewSampleCollectionsSnapshot = retryReceipt?.PreviewSampleCollections;
+            if (previewSampleCollectionsSnapshot is null && !wasEdit && retryReceipt is null &&
                 !_session.IsSampleDataMutedInPreview &&
                 previewVm is not null &&
                 (previewVm.HasPreviewSampleData || !string.IsNullOrWhiteSpace(sampleDataJsonForCreate)) &&
@@ -913,18 +1421,25 @@ internal sealed class StudioCommitAndWorkspaceCoordinator : IDisposable
                 {
                     if (colRecs.Count > 0)
                     {
-                        previewSampleCollectionsSnapshot[colKey] = new List<CustomWidgetRecord>(colRecs);
+                        previewSampleCollectionsSnapshot[colKey] = colRecs
+                            .Select(static record => record.Clone())
+                            .ToList();
                     }
                 }
             }
-            string? logicJsToCommit = _session.CurrentLogicJs;
-            CustomWidgetLocaleCatalog? localesToCommit = _session.CurrentLocales;
-            string jsonToCommit = CustomWidgetTemplates.SyncManifestScriptPropertyJson(json, logicJsToCommit);
-            jsonToCommit = _session.StampManifestProvenanceForCommit(jsonToCommit);
+            string? logicJsToCommit = retryReceipt is null ? _session.CurrentLogicJs : commitSnapshot!.LogicJs;
+            CustomWidgetLocaleCatalog? localesToCommit = retryReceipt is null ? _session.CurrentLocales : commitSnapshot!.Locales;
+            string jsonToCommit = retryReceipt is null
+                ? CustomWidgetTemplates.SyncManifestScriptPropertyJson(json, logicJsToCommit)
+                : commitSnapshot!.ManifestJson;
+            if (retryReceipt is null)
+            {
+                jsonToCommit = _session.StampManifestProvenanceForCommit(jsonToCommit);
+            }
 
             CustomWidgetManifest? prevManifestForMigration = null;
             CustomWidgetManifest? nextManifestForMigration = CustomWidgetManifestParser.Parse(jsonToCommit).Manifest;
-            if (wasEdit && !string.IsNullOrWhiteSpace(_session.TargetWidgetId))
+            if (retryReceipt is null && wasEdit && !string.IsNullOrWhiteSpace(_session.TargetWidgetId))
             {
                 CustomWidgetDataStore targetStore = CustomWidgetDataStore.ForWidget(_session.TargetWidgetId!);
                 string? prevDiskManifestJson = StudioManifestInspector.TryReadWidgetManifest(_session.TargetWidgetId!, _hostBridge.Log);
@@ -940,169 +1455,167 @@ internal sealed class StudioCommitAndWorkspaceCoordinator : IDisposable
                 }
             }
 
-            (Dictionary<string, string>? initialSettings, Dictionary<string, string>? initialSecrets) =
-                _session.ExtractValidPreviewSettingOverrides(jsonToCommit);
-
-            GlanceWidgetInstanceInfo info;
-            bool wasParkedOrHidden = wasEdit && !_shell.StageViewport.IsTargetWidgetVisibleOnDesktop();
-            if (wasEdit && !string.IsNullOrWhiteSpace(_session.TargetWidgetId))
+            if (retryReceipt is null)
             {
-                bool sizeChanged = prevManifestForMigration is not null &&
-                    nextManifestForMigration is not null &&
-                    (prevManifestForMigration.DefaultSize.Width != nextManifestForMigration.DefaultSize.Width ||
-                     prevManifestForMigration.DefaultSize.Height != nextManifestForMigration.DefaultSize.Height);
+                UpdateCurrentRevisionBundleForCommit(jsonToCommit, logicJsToCommit, localesToCommit);
+                commitSnapshot = _session.CaptureCommitSnapshot(lease);
+            }
+            if (commitSnapshot is null || !_session.IsCommitSnapshotCurrent(
+                    commitSnapshot,
+                    retryReceipt?.ResolvedWidgetId ?? commitSnapshot.TargetWidgetId))
+            {
+                throw new InvalidOperationException("The Studio commit input changed before widget persistence.");
+            }
+
+            jsonToCommit = commitSnapshot.ManifestJson;
+            logicJsToCommit = commitSnapshot.LogicJs;
+            localesToCommit = commitSnapshot.Locales;
+
+            GlanceWidgetInstanceInfo? info;
+            bool wasParkedOrHidden = retryReceipt?.WasParkedOrHidden ??
+                (wasEdit && !_shell.StageViewport.IsTargetWidgetVisibleOnDesktop());
+            string? operationWidgetId = retryReceipt?.ResolvedWidgetId ?? commitSnapshot.TargetWidgetId ?? _session.TargetWidgetId;
+            bool updateExistingWidget = wasEdit || retryReceipt is not null;
+            bool sizeChanged = retryReceipt?.ResizeToDefault ??
+                (prevManifestForMigration is not null &&
+                 nextManifestForMigration is not null &&
+                 (prevManifestForMigration.DefaultSize.Width != nextManifestForMigration.DefaultSize.Width ||
+                  prevManifestForMigration.DefaultSize.Height != nextManifestForMigration.DefaultSize.Height));
+            string commitSource = commitSnapshot.AiRevisionCount > 0 ? "ai" : "manual";
+            if (retryReceipt is null)
+            {
+                _pendingCommit = new PendingStudioCommit(
+                    commitSnapshot,
+                    updateExistingWidget ? operationWidgetId : null,
+                    wasEdit,
+                    commitSource,
+                    abandonedStageId,
+                    wasParkedOrHidden,
+                    sizeChanged,
+                    userSeedPayload,
+                    previewSampleCollectionsSnapshot,
+                    sampleDataJsonForCreate);
+            }
+
+            if (updateExistingWidget)
+            {
+                if (string.IsNullOrWhiteSpace(operationWidgetId))
+                {
+                    throw new InvalidOperationException("The retry receipt has no resolved widget id.");
+                }
+
                 bool shouldReveal = ShouldRevealOnEditCommit(wasParkedOrHidden, _prefs.LocateOnDesktopAfterCommit);
-                info = (await _hostBridge.UpdateCustomWidgetManifestAsync(
-                    _session.TargetWidgetId!,
+                info = await _hostBridge.UpdateCustomWidgetManifestAsync(
+                    operationWidgetId!,
                     jsonToCommit,
                     resizeToDefault: sizeChanged,
                     reveal: shouldReveal,
                     logicJs: logicJsToCommit,
                     updateLogicJs: true,
                     locales: localesToCommit,
-                    updateLocales: true))!;
-                if (initialSettings is not null || initialSecrets is not null || _session.HasDirtyChromeModeOverride)
-                {
-                    await _hostBridge.ApplyCustomWidgetMutationAsync(
-                        new DeskBox.Contracts.CustomWidgetSettingsMutation(
-                            _session.TargetWidgetId!,
-                            Settings: initialSettings,
-                            Secrets: initialSecrets,
-                            ChromeModeOverride: _session.HasDirtyChromeModeOverride
-                                ? WidgetChromeModeNames.ToSettingValue(_session.StageChromeMode)
-                                : null,
-                            UpdateChromeMode: _session.HasDirtyChromeModeOverride));
-                }
+                    updateLocales: true);
             }
             else
             {
-                info = (await _hostBridge.CreateCustomWidgetAsync(
+                info = await _hostBridge.CreateCustomWidgetAsync(
                     $"json:{jsonToCommit}",
                     logicJsOverride: logicJsToCommit,
                     hasLogicJsOverride: true,
                     localesOverride: localesToCommit,
                     hasLocalesOverride: true,
-                    initialSettings: initialSettings,
-                    initialSecrets: initialSecrets))!;
-                if (_session.StageChromeMode != WidgetChromeMode.System && !string.IsNullOrWhiteSpace(info.Id))
+                    initialSettings: null,
+                    initialSecrets: null);
+                if (!string.IsNullOrWhiteSpace(info?.Id))
                 {
-                    await _hostBridge.ApplyCustomWidgetMutationAsync(
-                        new DeskBox.Contracts.CustomWidgetSettingsMutation(
-                            info.Id,
-                            ChromeModeOverride: WidgetChromeModeNames.ToSettingValue(_session.StageChromeMode),
-                            UpdateChromeMode: true));
+                    // Record the created target before any follow-up mutation so a failed
+                    // Chrome write can retry as an update instead of creating a duplicate.
+                    _session.TargetWidgetId = info.Id;
+                    _session.TargetWidgetName = info.Name ?? _session.TargetWidgetName ?? _loc.T("CustomWidget.Title");
+                    _session.IsExternalImportSession = false;
+                    _shell.UpdateWindowTitle();
+                    _pendingCommit = new PendingStudioCommit(
+                        commitSnapshot,
+                        info.Id,
+                        wasEdit: false,
+                        commitSource,
+                        abandonedStageId,
+                        wasParkedOrHidden: false,
+                        resizeToDefault: false,
+                        UserSeedPayload: userSeedPayload,
+                        PreviewSampleCollections: previewSampleCollectionsSnapshot,
+                        SampleDataJson: sampleDataJsonForCreate);
                 }
             }
 
+            string resolvedWidgetId = info?.Id ?? retryReceipt?.ResolvedWidgetId ?? operationWidgetId ?? string.Empty;
+            if (string.IsNullOrWhiteSpace(resolvedWidgetId))
+            {
+                throw new InvalidOperationException("The widget host did not return a widget id.");
+            }
+
+            if (!wasEdit && retryReceipt is null)
+            {
+                _session.TargetWidgetId = resolvedWidgetId;
+                _session.TargetWidgetName = info?.Name ?? _session.TargetWidgetName ?? _loc.T("CustomWidget.Title");
+                _session.IsExternalImportSession = false;
+                _shell.UpdateWindowTitle();
+            }
+            else if (!wasEdit && retryReceipt is not null)
+            {
+                _session.TargetWidgetId = resolvedWidgetId;
+            }
+
+            if (_pendingCommit is not null &&
+                _pendingCommit.Snapshot.Epoch == commitSnapshot.Epoch &&
+                string.Equals(_pendingCommit.Snapshot.RevisionId, commitSnapshot.RevisionId, StringComparison.Ordinal))
+            {
+                _pendingCommit = _pendingCommit with { ResolvedWidgetId = resolvedWidgetId };
+            }
+
+            if (!_session.IsCommitSnapshotCurrent(commitSnapshot, resolvedWidgetId))
+            {
+                throw new InvalidOperationException("The Studio commit input changed before session persistence.");
+            }
+
+            await _session.PersistCommitOverridesAsync(resolvedWidgetId, commitSnapshot, _shell);
+
             if (!wasEdit &&
-                !string.IsNullOrWhiteSpace(info.Id) &&
+                !string.IsNullOrWhiteSpace(resolvedWidgetId) &&
                 (userSeedPayload is not null ||
                  previewSampleCollectionsSnapshot is { Count: > 0 } ||
                  !string.IsNullOrWhiteSpace(sampleDataJsonForCreate)))
             {
-                try
-                {
-                    await SeedNewlyCreatedWidgetStoreAsync(
-                        info.Id,
-                        nextManifestForMigration,
-                        userSeedPayload,
-                        previewSampleCollectionsSnapshot,
-                        sampleDataJsonForCreate);
-                }
-                catch (Exception seedEx)
-                {
-                    _hostBridge.Log($"[CustomWidgetStudio] Carry user preview seed data on create failed: {seedEx.Message}");
-                }
+                await SeedNewlyCreatedWidgetStoreAsync(
+                    resolvedWidgetId,
+                    nextManifestForMigration,
+                    userSeedPayload,
+                    previewSampleCollectionsSnapshot,
+                    sampleDataJsonForCreate);
             }
 
-            if (!string.IsNullOrWhiteSpace(info.Id))
+            if (!string.IsNullOrWhiteSpace(resolvedWidgetId))
             {
-                if (!string.IsNullOrWhiteSpace(abandonedStageId))
+                PendingStudioCommit receipt = _pendingCommit ?? throw new InvalidOperationException("The Studio commit receipt is missing.");
+                if (!string.IsNullOrWhiteSpace(receipt.AgentStageId))
                 {
-                    CustomWidgetAgentStageStore.RecordCommitted(abandonedStageId, info.Id);
+                    CustomWidgetAgentStageStore.RecordCommitted(receipt.AgentStageId, resolvedWidgetId);
                 }
 
-                IReadOnlyList<StudioPersistedRevision> committedRevisions =
-                    CustomWidgetStudioSessionStore.MarkCommittedRevision(
-                        _session.Revisions.Take(_session.RevisionIndex + 1).ToList(),
-                        jsonToCommit,
-                        source: _session.AiRevisionCount > 0 ? "ai" : "manual",
-                        committedLogicJs: logicJsToCommit,
-                        committedLocales: localesToCommit);
-                if (wasEdit)
-                {
-                    _sessionStore.SaveCommittedWidgetSession(info.Id, _session.BriefMarkdown, committedRevisions, _session.ChatMessages);
-                }
-                else
-                {
-                    _sessionStore.PromoteCreateSessionToWidget(info.Id, _session.BriefMarkdown, committedRevisions, _session.ChatMessages);
-                }
-
-                if (!closeAfterCommit && _session.RevisionIndex >= 0 && _session.RevisionIndex < _session.Revisions.Count && committedRevisions.Count > 0)
-                {
-                    _session.Revisions[_session.RevisionIndex] = _session.Revisions[_session.RevisionIndex] with
-                    {
-                        IsCommitted = true,
-                        ManifestJson = jsonToCommit,
-                        LogicJs = logicJsToCommit,
-                        Locales = localesToCommit
-                    };
-                }
-
-                if (!wasEdit && !closeAfterCommit)
-                {
-                    _session.TargetWidgetId = info.Id;
-                    _session.TargetWidgetName = info.Name;
-                    _session.IsExternalImportSession = false;
-                    _shell.UpdateWindowTitle();
-                    _shell.StageViewport.SyncHeaderCommitActionsForCurrentMode();
-                }
-
-                _shell.RecordStudioCommitDiagnostic(
-                    commitSource: _session.AiRevisionCount > 0 ? "ai" : "manual",
-                    widgetId: info.Id,
-                    wasEdit: wasEdit,
-                    manifestJson: jsonToCommit,
-                    logicJs: logicJsToCommit);
+                await CompleteAcknowledgedCommitAsync(
+                    lease,
+                    receipt,
+                    jsonToCommit,
+                    closeAfterCommit,
+                    commitSuccessTitleKey: (!wasEdit || wasParkedOrHidden)
+                        ? "CustomWidget.Workshop.Placed.Title"
+                        : "CustomWidget.Workshop.Saved.Title",
+                    onAcknowledged: () => commitAcknowledged = true);
             }
 
-            if ((wasParkedOrHidden || _prefs.LocateOnDesktopAfterCommit) && !string.IsNullOrWhiteSpace(info.Id))
-            {
-                await _hostBridge.LocateCustomWidgetAsync(info.Id);
-            }
-
-            string commitSuccessTitleKey = (!wasEdit || wasParkedOrHidden)
-                ? "CustomWidget.Workshop.Placed.Title"
-                : "CustomWidget.Workshop.Saved.Title";
-
-            _session.UncommittedEditCount = 0;
-            _session.HasDirtySettingOverrides = false;
-            _session.HasDirtyChromeModeOverride = false;
             if (!closeAfterCommit)
             {
-                _session.Committed = false;
-                if (!string.IsNullOrWhiteSpace(_session.TargetWidgetId))
-                {
-                    _shell.BeginHydrateEditBaselineStorePayload(_session.TargetWidgetId!);
-                }
-                _shell.StageViewport.SyncHeaderCommitActionsForCurrentMode();
-                _shell.ShowPageMessage(
-                    InfoBarSeverity.Success,
-                    string.Empty,
-                    _loc.T(commitSuccessTitleKey),
-                    null);
-                _shell.ChatPanel.RefreshInPlaceGenerationChrome(refreshStream: false);
-                _shell.ChatPanel.RefreshRevisionChrome();
                 commitButton.IsEnabled = !_session.IsAnyStudioJobRunning && !string.IsNullOrWhiteSpace(_session.CurrentManifestJson);
-                return;
             }
-
-            _session.Committed = true;
-            _hostBridge.ShowNotification(
-                _loc.T(commitSuccessTitleKey),
-                _loc.T("CustomWidget.Workshop.Placed.Body"));
-            _shell.AllowClose = true;
-            _shell.Close();
         }
         catch (Exception ex)
         {
@@ -1113,44 +1626,67 @@ internal sealed class StudioCommitAndWorkspaceCoordinator : IDisposable
                 "CustomWidget.Workshop.Failure.SaveBody",
                 ex);
         }
+        finally
+        {
+            lease.Dispose();
+            if (!commitAcknowledged)
+            {
+                ResumeCodeToolWatcherAfterCommitFailure();
+            }
+            await DrainDeferredExternalUpsertAsync();
+        }
     }
 
     /// <summary>
     /// 用户确认一份外部暂存：Bridge 会重新校验、消费 stageId 再写入桌面。
     /// 成功后持久化共创修订历史并回到首屏让下一批待确认内容继续出现。
     /// </summary>
-    private async Task CommitPendingAgentStageAsync(Button commitButton, string stageId)
+    private async Task CommitPendingAgentStageAsync(
+        Button commitButton,
+        string stageId,
+        StudioCommitLease lease)
     {
         commitButton.IsEnabled = false;
+        _session.IsCommittingPendingAgentStage = true;
+        bool commitAcknowledged = false;
         try
         {
             bool wasEdit = _session.IsEditMode;
             string? candidateJson = _session.CurrentManifestJson;
-            if (wasEdit && !string.IsNullOrWhiteSpace(_session.TargetWidgetId) && !string.IsNullOrWhiteSpace(candidateJson))
+            if (string.IsNullOrWhiteSpace(candidateJson) ||
+                !string.Equals(candidateJson, _session.PendingAgentStageManifest, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException("The pending Agent stage no longer matches the Studio preview.");
+            }
+
+            if (wasEdit && !string.IsNullOrWhiteSpace(_session.TargetWidgetId))
             {
                 bool proceed = await VerifyOrMigrateStoreDataBeforeCommitAsync(_session.TargetWidgetId!, candidateJson);
                 if (!proceed)
                 {
-                    commitButton.IsEnabled = true;
                     return;
                 }
             }
 
-            string response;
-            _session.IsCommittingPendingAgentStage = true;
-            try
+            StudioCommitSnapshot snapshot = _session.CaptureCommitSnapshot(lease);
+            if (!string.Equals(snapshot.ManifestJson, candidateJson, StringComparison.Ordinal))
             {
-                response = await _hostBridge.CommitAgentStageAsync(stageId);
-            }
-            finally
-            {
-                _session.IsCommittingPendingAgentStage = false;
+                throw new InvalidOperationException("The pending Agent stage changed before commit.");
             }
 
-            (bool ok, bool committed, string? committedWidgetId, string error) = StudioManifestInspector.ParseAgentStageResponse(response);
+            _pendingCommit = new PendingStudioCommit(
+                snapshot,
+                ResolvedWidgetId: null,
+                WasEdit: wasEdit,
+                CommitSource: "agent-stage",
+                AgentStageId: stageId);
+
+            string response = await _hostBridge.CommitAgentStageAsync(stageId);
+            (bool ok, bool committed, string? committedWidgetId, string error) =
+                StudioManifestInspector.ParseAgentStageResponse(response);
             if (!ok || !committed)
             {
-                commitButton.IsEnabled = true;
+                _pendingCommit = null;
                 _shell.ShowPageMessage(
                     InfoBarSeverity.Error,
                     string.Empty,
@@ -1164,76 +1700,34 @@ internal sealed class StudioCommitAndWorkspaceCoordinator : IDisposable
             string resolvedWidgetId = !string.IsNullOrWhiteSpace(committedWidgetId)
                 ? committedWidgetId!
                 : (_session.TargetWidgetId ?? string.Empty);
-            if (!string.IsNullOrWhiteSpace(resolvedWidgetId) && !string.IsNullOrWhiteSpace(candidateJson))
+            if (string.IsNullOrWhiteSpace(resolvedWidgetId))
             {
-                await _session.PersistPreviewSettingOverridesToWidgetAsync(resolvedWidgetId, candidateJson, _shell);
-
-                IReadOnlyList<StudioPersistedRevision> committedRevisions =
-                    CustomWidgetStudioSessionStore.MarkCommittedRevision(
-                        _session.Revisions.Take(_session.RevisionIndex + 1).ToList(),
-                        candidateJson,
-                        source: "ai",
-                        committedLogicJs: _session.CurrentLogicJs,
-                        committedLocales: _session.CurrentLocales);
-                if (wasEdit)
-                {
-                    _sessionStore.SaveCommittedWidgetSession(resolvedWidgetId, _session.BriefMarkdown, committedRevisions, _session.ChatMessages);
-                }
-                else
-                {
-                    _sessionStore.PromoteCreateSessionToWidget(resolvedWidgetId, _session.BriefMarkdown, committedRevisions, _session.ChatMessages);
-                }
-
-                _shell.RecordStudioCommitDiagnostic(
-                    commitSource: "agent-stage",
-                    widgetId: resolvedWidgetId,
-                    wasEdit: wasEdit,
-                    manifestJson: candidateJson,
-                    logicJs: _session.CurrentLogicJs);
-
-                if (_prefs.LocateOnDesktopAfterCommit && _hostBridge.HasWidgetManager)
-                {
-                    await _hostBridge.LocateCustomWidgetAsync(resolvedWidgetId);
-                }
+                throw new InvalidOperationException("The Agent stage commit did not return a widget id.");
             }
 
-            _session.PendingAgentStageId = null;
-            _session.PendingAgentStageManifest = null;
-            _session.UncommittedEditCount = 0;
-            DisposeCodeToolWatcher();
+            _session.TargetWidgetId = resolvedWidgetId;
+            _session.TargetWidgetName = CustomWidgetManifestParser.Parse(candidateJson).Manifest?.Name
+                ?? _session.TargetWidgetName
+                ?? _loc.T("CustomWidget.Title");
+            _session.IsExternalImportSession = false;
+            _shell.UpdateWindowTitle();
 
-            string stageSuccessKey = wasEdit ? "CustomWidget.Workshop.Saved.Title" : "CustomWidget.Workshop.Placed.Title";
+            PendingStudioCommit receipt = _pendingCommit with { ResolvedWidgetId = resolvedWidgetId };
+            _pendingCommit = receipt;
+            await _session.PersistCommitOverridesAsync(resolvedWidgetId, snapshot, _shell);
+            await CompleteAcknowledgedCommitAsync(
+                lease,
+                receipt,
+                snapshot.ManifestJson,
+                closeAfterCommit: _session.Page != StudioPage.Preview,
+                onAcknowledged: () => commitAcknowledged = true);
+
             if (_session.Page == StudioPage.Preview)
             {
-                _session.Committed = false;
-                if (!wasEdit && !string.IsNullOrWhiteSpace(resolvedWidgetId))
-                {
-                    _session.TargetWidgetId = resolvedWidgetId;
-                    _session.IsExternalImportSession = false;
-                    _shell.UpdateWindowTitle();
-                }
-                if (!string.IsNullOrWhiteSpace(resolvedWidgetId))
-                {
-                    _shell.BeginHydrateEditBaselineStorePayload(resolvedWidgetId);
-                }
-                _shell.StageViewport.SyncHeaderCommitActionsForCurrentMode();
-                _shell.ShowPageMessage(
-                    InfoBarSeverity.Success,
-                    string.Empty,
-                    _loc.T(stageSuccessKey),
-                    null);
-                _shell.ChatPanel.RefreshInPlaceGenerationChrome(refreshStream: false);
-                _shell.ChatPanel.RefreshRevisionChrome();
-                commitButton.IsEnabled = !_session.IsAnyStudioJobRunning && !string.IsNullOrWhiteSpace(_session.CurrentManifestJson);
-                return;
+                commitButton.IsEnabled =
+                    !_session.IsAnyStudioJobRunning &&
+                    !string.IsNullOrWhiteSpace(_session.CurrentManifestJson);
             }
-
-            _session.Committed = true;
-            _hostBridge.ShowNotification(
-                _loc.T(stageSuccessKey),
-                _loc.T("CustomWidget.Workshop.Placed.Body"));
-            _shell.AllowClose = true;
-            _shell.Close();
         }
         catch (Exception ex)
         {
@@ -1242,6 +1736,24 @@ internal sealed class StudioCommitAndWorkspaceCoordinator : IDisposable
                 "CustomWidget.Workshop.Failure.SaveTitle",
                 "CustomWidget.Workshop.Failure.SaveBody",
                 ex);
+        }
+        finally
+        {
+            _session.IsCommittingPendingAgentStage = false;
+            lease.Dispose();
+            if (!commitAcknowledged && !_shell.IsClosed)
+            {
+                commitButton.IsEnabled =
+                    !_session.IsAnyStudioJobRunning &&
+                    !string.IsNullOrWhiteSpace(_session.CurrentManifestJson);
+                _shell.ChatPanel.RefreshInPlaceGenerationChrome(refreshStream: false);
+                _shell.StageViewport.SyncHeaderCommitActionsForCurrentMode();
+            }
+            if (!commitAcknowledged)
+            {
+                ResumeCodeToolWatcherAfterCommitFailure();
+            }
+            await DrainDeferredExternalUpsertAsync();
         }
     }
 
