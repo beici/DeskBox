@@ -165,24 +165,24 @@ public sealed class ScreenshotSettingsStore
         chain.GetAwaiter().GetResult();
     }
 
-    public async Task SaveAsync(ScreenshotSettings settings)
+    public async Task<bool> SaveAsync(ScreenshotSettings settings)
     {
         ArgumentNullException.ThrowIfNull(settings);
-        Task link;
+        Task<bool> link;
         lock (s_chainLock)
         {
             _cached = Normalize(Clone(settings));
             link = EnqueuePersistLocked(Clone(_cached));
         }
 
-        await link;
+        return await link;
     }
 
-    private Task EnqueuePersistLocked(ScreenshotSettings snapshot)
+    private Task<bool> EnqueuePersistLocked(ScreenshotSettings snapshot)
     {
         s_pendingSnapshots[_storePath] = snapshot;
         Task predecessor = s_writeChain;
-        return s_writeChain = Task.Run(async () =>
+        Task<bool> link = Task.Run(async () =>
         {
             bool persisted = false;
             try
@@ -217,7 +217,10 @@ public sealed class ScreenshotSettingsStore
             {
                 OnChanged();
             }
+            return persisted;
         });
+        s_writeChain = link;
+        return link;
     }
 
     private async Task PersistAsync(ScreenshotSettings snapshot)

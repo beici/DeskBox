@@ -1,3 +1,4 @@
+using DeskBox.Controls.Todo;
 using DeskBox.Helpers;
 using DeskBox.Models;
 using DeskBox.Platform;
@@ -21,134 +22,146 @@ namespace DeskBox.Views;
 
 public sealed partial class SettingsWindow
 {
-    // Crash guard for async void handlers on this partial (same shape as the
-    // Glance / DesktopOrganization settings sections).
-    private static async Task RunGuardedAsync(string operationName, Func<Task> action)
+    private async void ClearQuickCaptureDataButton_Click(object sender, RoutedEventArgs e)
     {
+        if (SettingsRoot.XamlRoot is null)
+        {
+            return;
+        }
+
         try
         {
-            await action();
+            var (recordCount, _) = await _dataActions.GetQuickCaptureCountsAsync();
+            var dialog = new ContentDialog
+            {
+                XamlRoot = SettingsRoot.XamlRoot,
+                Title = _localizationService.T("QuickCapture.ClearDataTitle"),
+                PrimaryButtonText = _localizationService.T("QuickCapture.ClearData"),
+                CloseButtonText = _localizationService.T("Common.Cancel"),
+                DefaultButton = ContentDialogButton.Close,
+                Content = new TextBlock
+                {
+                    Text = recordCount > 0
+                        ? _localizationService.Format(
+                            "QuickCapture.ClearDataDescriptionWithCount",
+                            recordCount)
+                        : _localizationService.T("QuickCapture.ClearDataDescription"),
+                    TextWrapping = TextWrapping.Wrap
+                }
+            };
+
+            if (await ShowDialogWhenFreeAsync(() => dialog) != ContentDialogResult.Primary)
+            {
+                return;
+            }
+
+            await _dataActions.ClearQuickCaptureDataAsync();
+            await ViewModel.RefreshQuickCaptureImageCacheInfoAsync();
         }
         catch (Exception ex)
         {
-            App.Log($"[SettingsWindow] {operationName} failed: {ex.Message}");
+            App.Log($"[SettingsWindow] ClearQuickCaptureData failed: {ex.Message}");
         }
-    }
-
-    private async void ClearQuickCaptureDataButton_Click(object sender, RoutedEventArgs e)
-    {
-        await RunGuardedAsync("clear-quick-capture-data", async () =>
-        {
-            if (SettingsRoot.XamlRoot is null)
-            {
-                return;
-            }
-
-        var data = await App.Current.QuickCaptureService.GetDataAsync();
-        int recordCount = data.Items.Count(item => !item.IsDeleted);
-        int recentCount = data.RecentItems.Count(item => !item.IsDeleted);
-        var dialog = new ContentDialog
-        {
-            XamlRoot = SettingsRoot.XamlRoot,
-            Title = _localizationService.T("QuickCapture.ClearDataTitle"),
-            PrimaryButtonText = _localizationService.T("QuickCapture.ClearData"),
-            CloseButtonText = _localizationService.T("Common.Cancel"),
-            DefaultButton = ContentDialogButton.Close,
-            Content = new TextBlock
-            {
-                Text = _localizationService.Format(
-                    "QuickCapture.ClearDataDescriptionWithCount",
-                    recordCount,
-                    recentCount),
-                TextWrapping = TextWrapping.Wrap
-            }
-        };
-
-        if (await dialog.ShowAsync() != ContentDialogResult.Primary)
-        {
-            return;
-        }
-
-        await App.Current.QuickCaptureService.ClearAsync();
-        await WidgetFirstRunGuideFactory.EnsureQuickCaptureGuideAsync(
-            App.Current.QuickCaptureService,
-            _localizationService);
-        await ViewModel.RefreshQuickCaptureImageCacheInfoAsync();
-        });
-    }
-
-    private async void ClearQuickCaptureRecentButton_Click(object sender, RoutedEventArgs e)
-    {
-        await RunGuardedAsync("clear-quick-capture-recent", async () =>
-        {
-            if (SettingsRoot.XamlRoot is null)
-            {
-                return;
-            }
-
-        var data = await App.Current.QuickCaptureService.GetDataAsync();
-        int recentCount = data.RecentItems.Count(item => !item.IsDeleted);
-        var dialog = new ContentDialog
-        {
-            XamlRoot = SettingsRoot.XamlRoot,
-            Title = _localizationService.T("QuickCapture.ClearRecentTitle"),
-            PrimaryButtonText = _localizationService.T("QuickCapture.ClearRecent"),
-            CloseButtonText = _localizationService.T("Common.Cancel"),
-            DefaultButton = ContentDialogButton.Close,
-            Content = new TextBlock
-            {
-                Text = _localizationService.Format(
-                    "QuickCapture.ClearRecentDescriptionWithCount",
-                    recentCount),
-                TextWrapping = TextWrapping.Wrap
-            }
-        };
-
-        if (await dialog.ShowAsync() != ContentDialogResult.Primary)
-        {
-            return;
-        }
-
-        await App.Current.QuickCaptureService.ClearRecentAsync();
-        await ViewModel.RefreshQuickCaptureImageCacheInfoAsync();
-        });
     }
 
     private async void CleanupQuickCaptureImageCacheButton_Click(object sender, RoutedEventArgs e)
     {
-        await RunGuardedAsync("cleanup-quick-capture-image-cache", async () =>
+        if (SettingsRoot.XamlRoot is null)
         {
-            if (SettingsRoot.XamlRoot is null)
+            return;
+        }
+
+        try
+        {
+            var result = await _dataActions.ClearUnusedQuickCaptureImageCacheAsync();
+            await ViewModel.RefreshQuickCaptureImageCacheInfoAsync();
+
+            var dialog = new ContentDialog
+            {
+                XamlRoot = SettingsRoot.XamlRoot,
+                Title = _localizationService.T("Settings.QuickCapture.ImageCacheCleanupTitle"),
+                CloseButtonText = _localizationService.T("Common.GotIt"),
+                DefaultButton = ContentDialogButton.Close,
+                Content = new TextBlock
+                {
+                    Text = _localizationService.Format(
+                        "Settings.QuickCapture.ImageCacheCleanupDescription",
+                        result.DeletedFileCount,
+                        ViewModel.FormatBytes(result.DeletedBytes)),
+                    TextWrapping = TextWrapping.Wrap
+                }
+            };
+
+            await ShowDialogWhenFreeAsync(() => dialog);
+        }
+        catch (Exception ex)
+        {
+            App.Log($"[SettingsWindow] CleanupQuickCaptureImageCache failed: {ex.Message}");
+        }
+    }
+
+    private async void QuickCaptureMirrorFolderBrowseButton_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            string? folderPath = await FolderPickerService.PickFolderAsync(_hWnd);
+            if (string.IsNullOrWhiteSpace(folderPath) || _isClosed || SettingsRoot.XamlRoot is null)
             {
                 return;
             }
 
-        var result = await App.Current.QuickCaptureService.CleanupUnusedImageCacheAsync();
-        await ViewModel.RefreshQuickCaptureImageCacheInfoAsync();
-
-        var dialog = new ContentDialog
-        {
-            XamlRoot = SettingsRoot.XamlRoot,
-            Title = _localizationService.T("Settings.QuickCapture.ImageCacheCleanupTitle"),
-            CloseButtonText = _localizationService.T("Common.GotIt"),
-            DefaultButton = ContentDialogButton.Close,
-            Content = new TextBlock
+            if (Services.DragDrop.StoreVirtualizedPathPolicy.IsWriteBlockedDestination(folderPath))
             {
-                Text = _localizationService.Format(
-                    "Settings.QuickCapture.ImageCacheCleanupDescription",
-                    result.DeletedFileCount,
-                    ViewModel.FormatBytes(result.DeletedBytes)),
-                TextWrapping = TextWrapping.Wrap
+                await ShowInfoDialogAsync(
+                    _localizationService.T("Settings.DataBackup.AutomaticBackupDirectory.InvalidTitle"),
+                    _localizationService.T("Widget.DropBlocked.StoreVirtualizedAppData"));
+                return;
             }
-        };
 
-        await dialog.ShowAsync();
-        });
+            await _dataActions.SetQuickCaptureMirrorFolderAsync(folderPath);
+            _quickCaptureSettingsViewModel.UpdateMirrorFolderPresentation(folderPath);
+        }
+        catch (Exception ex)
+        {
+            App.Log($"[QuickCaptureSettings] Failed to pick mirror folder: {ex}");
+        }
+    }
+
+    private void QuickCaptureMirrorFolderOpenButton_Click(object sender, RoutedEventArgs e)
+    {
+        string? folderPath = _quickCaptureSettingsViewModel.MirrorFolderPath;
+        if (string.IsNullOrWhiteSpace(folderPath))
+        {
+            return;
+        }
+
+        try
+        {
+            Directory.CreateDirectory(folderPath);
+            Services.ShellLaunchService.FireAndForgetRevealInExplorer(folderPath);
+        }
+        catch (Exception ex)
+        {
+            App.Log($"[QuickCaptureSettings] Failed to open mirror folder: {ex}");
+        }
+    }
+
+    private async void QuickCaptureMirrorFolderClearButton_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            await _dataActions.SetQuickCaptureMirrorFolderAsync(null);
+            _quickCaptureSettingsViewModel.UpdateMirrorFolderPresentation(null);
+        }
+        catch (Exception ex)
+        {
+            App.Log($"[QuickCaptureSettings] Failed to clear mirror folder: {ex}");
+        }
     }
 
     private void ShowOnboardingButton_Click(object sender, RoutedEventArgs e)
     {
-        App.Current.ShowOnboarding();
+        _appActions.ShowOnboarding();
     }
 
     private async void ShowAboutMeButton_Click(object sender, RoutedEventArgs e)
@@ -158,56 +171,117 @@ public sealed partial class SettingsWindow
             return;
         }
 
-        AboutMeDialog.XamlRoot = SettingsRoot.XamlRoot;
-        AboutMeDialog.CloseButtonText = _localizationService.T("Settings.Dialog.AboutMeClose");
-        await AboutMeDialog.ShowAsync();
-    }
-
-    private void CleanupManagedStorageButton_Click(object sender, RoutedEventArgs e)
-    {
-        NavigateToSettingsSection("ManagedStorage");
-    }
-
-    private void RefreshManagedStorageButton_Click(object sender, RoutedEventArgs e)
-    {
-        RefreshManagedStorageFolderList();
-    }
-
-    private void RefreshManagedStorageFolderList()
-    {
-        ManagedStorageFolderList.Children.Clear();
-
-        if (App.Current.WidgetManager is not { } widgetManager)
+#if !DESKBOX_STORE
+        if (AboutWechatQrContainer.Child is Image aboutQrImage && aboutQrImage.Source is null)
         {
-            ManagedStorageEmptyState.Visibility = Visibility.Visible;
-            ManagedStorageFolderList.Visibility = Visibility.Collapsed;
-            ManagedStorageSummaryText.Text = _localizationService.T("Settings.ManagedStorage.SummaryUnavailable");
+            aboutQrImage.Source = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage(
+                new Uri("ms-appx:///Assets/wechat-qrcode.jpg"));
+        }
+#endif
+
+        AboutMeDialog.XamlRoot = SettingsRoot.XamlRoot;
+        AboutMeDialog.RequestedTheme = NeutralInteractionBrush.ResolveEffectiveElementTheme(SettingsRoot);
+        AboutMeDialog.CloseButtonText = _localizationService.T("Settings.Dialog.AboutMeClose");
+        try
+        {
+            await AboutMeDialog.ShowAsync();
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or System.Runtime.InteropServices.COMException)
+        {
+        }
+    }
+
+    private ContentDialog? _activeOrphanFoldersDialog;
+
+    private async Task<IReadOnlyList<ManagedStorageFolderCleanupCandidate>?> RefreshOrphanFoldersSummaryAsync()
+    {
+        // Deep review R18 (A-#24): run the recursive candidate scan on a pool thread.
+        IReadOnlyList<ManagedStorageFolderCleanupCandidate>? candidates =
+            await Task.Run(() => _widgetActions.GetOrphanManagedStorageFolders());
+
+        if (_isClosed ||
+            !_settingsSectionElements.TryGetValue("AppearanceDetail", out FrameworkElement? el) ||
+            el is not Views.SettingsSections.FileWidgetSettingsSection section)
+        {
+            return candidates;
+        }
+
+        if (candidates is not { } list)
+        {
+            section.SetOrphanFoldersState(
+                0,
+                _localizationService.T("Settings.ManagedStorage.SummaryUnavailable"),
+                _localizationService.T("Common.Manage"));
+            return null;
+        }
+
+        string summary = list.Count > 0
+            ? _localizationService.Format("Settings.ManagedStorage.Summary", list.Count)
+            : _localizationService.T("Settings.ManagedStorage.SummaryEmpty");
+        section.SetOrphanFoldersState(
+            list.Count,
+            summary,
+            _localizationService.T("Common.Manage"));
+        return list;
+    }
+
+    private void ManageOrphanFoldersButton_Click(object? sender, RoutedEventArgs e)
+    {
+        _ = ShowManageOrphanFoldersDialogAsync();
+    }
+
+    private async Task ShowManageOrphanFoldersDialogAsync()
+    {
+        if (SettingsRoot.XamlRoot is null)
+        {
             return;
         }
 
-        var candidates = widgetManager.GetOrphanManagedStorageFolders();
-        bool hasCandidates = candidates.Count > 0;
-        ManagedStorageEmptyState.Visibility = hasCandidates ? Visibility.Collapsed : Visibility.Visible;
-        ManagedStorageFolderList.Visibility = hasCandidates ? Visibility.Visible : Visibility.Collapsed;
-        ManagedStorageSummaryText.Text = hasCandidates
-            ? _localizationService.Format("Settings.ManagedStorage.Summary", candidates.Count)
-            : _localizationService.T("Settings.ManagedStorage.SummaryEmpty");
+        IReadOnlyList<ManagedStorageFolderCleanupCandidate>? list = await RefreshOrphanFoldersSummaryAsync();
+        if (list is not { Count: > 0 } || SettingsRoot.XamlRoot is null)
+        {
+            return;
+        }
 
-        for (int index = 0; index < candidates.Count; index++)
+        var listPanel = new StackPanel { Spacing = 8 };
+        for (int index = 0; index < list.Count; index++)
         {
             if (index > 0)
             {
-                ManagedStorageFolderList.Children.Add(CreateSettingDivider());
+                listPanel.Children.Add(CreateSettingDivider());
             }
 
-            ManagedStorageFolderList.Children.Add(CreateManagedStorageFolderRow(candidates[index]));
+            listPanel.Children.Add(CreateManagedStorageFolderRow(list[index]));
         }
 
-        DispatcherQueue.TryEnqueue(() =>
+        var dialog = new ContentDialog
         {
-            CollectResponsiveRows(SettingsRoot);
-            UpdateResponsiveLayout(GetWindowWidth());
-        });
+            XamlRoot = SettingsRoot.XamlRoot,
+            RequestedTheme = SettingsRoot.ActualTheme,
+            Title = _localizationService.T("Settings.ManagedStorage.OrphanRow.Title"),
+            CloseButtonText = _localizationService.T("Common.Close"),
+            DefaultButton = ContentDialogButton.Close,
+            MinWidth = 540,
+            Content = new ScrollViewer
+            {
+                MaxHeight = 420,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                Content = listPanel
+            }
+        };
+
+        _activeOrphanFoldersDialog = dialog;
+        try
+        {
+            await ShowDialogWhenFreeAsync(() => dialog);
+        }
+        finally
+        {
+            if (ReferenceEquals(_activeOrphanFoldersDialog, dialog))
+            {
+                _activeOrphanFoldersDialog = null;
+            }
+        }
     }
 
     private Grid CreateManagedStorageFolderRow(ManagedStorageFolderCleanupCandidate candidate)
@@ -283,7 +357,17 @@ public sealed partial class SettingsWindow
             Content = _localizationService.T(textKey)
         };
         ToolTipService.SetToolTip(button, _localizationService.T(tooltipKey));
-        button.Click += async (_, _) => await action();
+        button.Click += async (_, _) =>
+        {
+            try
+            {
+                await action();
+            }
+            catch (Exception ex)
+            {
+                App.Log($"[SettingsDataTools] Action '{textKey}' failed: {ex}");
+            }
+        };
         return button;
     }
 
@@ -297,25 +381,35 @@ public sealed partial class SettingsWindow
 
     private async Task RestoreManagedStorageFolderAsync(string folderPath)
     {
-        if (App.Current.WidgetManager is null)
+        if (!_widgetActions.IsHostAvailable)
         {
             return;
         }
 
+        bool reopenDialog = _activeOrphanFoldersDialog is not null;
+        _activeOrphanFoldersDialog?.Hide();
         try
         {
-            int restoredCount = await App.Current.WidgetManager.RestoreOrphanManagedStorageFoldersAsync([folderPath]);
-            RefreshManagedStorageFolderList();
+            int restoredCount = await _widgetActions.RestoreOrphanManagedStorageFoldersAsync([folderPath]);
+            var remaining = await RefreshOrphanFoldersSummaryAsync();
             await ShowInfoDialogAsync(
                 _localizationService.T("Settings.ManagedStorage.RestoreCompleteTitle"),
                 _localizationService.Format("Settings.ManagedStorage.RestoreCompleteBody", restoredCount));
+            if (reopenDialog && remaining is { Count: > 0 })
+            {
+                await ShowManageOrphanFoldersDialogAsync();
+            }
         }
         catch (Exception ex)
         {
-            RefreshManagedStorageFolderList();
+            var remaining = await RefreshOrphanFoldersSummaryAsync();
             await ShowInfoDialogAsync(
                 _localizationService.T("Settings.ManagedStorage.ActionFailedTitle"),
                 _localizationService.Format("Settings.ManagedStorage.ActionFailedBody", ex.Message));
+            if (reopenDialog && remaining is { Count: > 0 })
+            {
+                await ShowManageOrphanFoldersDialogAsync();
+            }
         }
     }
 
@@ -323,71 +417,113 @@ public sealed partial class SettingsWindow
     {
         if (!Directory.Exists(folderPath))
         {
-            RefreshManagedStorageFolderList();
+            bool reopenDialog = _activeOrphanFoldersDialog is not null;
+            _activeOrphanFoldersDialog?.Hide();
+            var remaining = await RefreshOrphanFoldersSummaryAsync();
             await ShowInfoDialogAsync(
                 _localizationService.T("Settings.ManagedStorage.ActionFailedTitle"),
                 _localizationService.T("Settings.ManagedStorage.MissingFolder"));
+            if (reopenDialog && remaining is { Count: > 0 })
+            {
+                await ShowManageOrphanFoldersDialogAsync();
+            }
             return;
         }
 
-        Win32Helper.OpenFile(folderPath);
+        Services.ShellLaunchService.FireAndForgetOpenPath(folderPath);
     }
 
     private async Task MoveManagedStorageFolderToDesktopAsync(string folderPath, string folderName)
     {
-        if (App.Current.WidgetManager is null ||
-            !await ConfirmManagedStorageActionAsync(
+        if (!_widgetActions.IsHostAvailable)
+        {
+            return;
+        }
+
+        bool reopenDialog = _activeOrphanFoldersDialog is not null;
+        _activeOrphanFoldersDialog?.Hide();
+        if (!await ConfirmManagedStorageActionAsync(
                 _localizationService.T("Settings.ManagedStorage.MoveConfirmTitle"),
                 _localizationService.Format("Settings.ManagedStorage.MoveConfirmBody", folderName),
                 _localizationService.T("Common.Move")))
         {
+            if (reopenDialog)
+            {
+                await ShowManageOrphanFoldersDialogAsync();
+            }
             return;
         }
 
         try
         {
-            await App.Current.WidgetManager.MoveOrphanManagedStorageFolderContentsToDesktopAsync(folderPath);
-            RefreshManagedStorageFolderList();
+            await _widgetActions.MoveOrphanManagedStorageFolderContentsToDesktopAsync(folderPath);
+            var remaining = await RefreshOrphanFoldersSummaryAsync();
             await ShowInfoDialogAsync(
                 _localizationService.T("Settings.ManagedStorage.MoveCompleteTitle"),
                 _localizationService.Format("Settings.ManagedStorage.MoveCompleteBody", folderName));
+            if (reopenDialog && remaining is { Count: > 0 })
+            {
+                await ShowManageOrphanFoldersDialogAsync();
+            }
         }
         catch (Exception ex)
         {
-            RefreshManagedStorageFolderList();
+            var remaining = await RefreshOrphanFoldersSummaryAsync();
             await ShowInfoDialogAsync(
                 _localizationService.T("Settings.ManagedStorage.ActionFailedTitle"),
                 _localizationService.Format("Settings.ManagedStorage.ActionFailedBody", ex.Message));
+            if (reopenDialog && remaining is { Count: > 0 })
+            {
+                await ShowManageOrphanFoldersDialogAsync();
+            }
         }
     }
 
     private async Task DeleteManagedStorageFolderAsync(string folderPath, string folderName)
     {
-        if (App.Current.WidgetManager is null ||
-            !await ConfirmManagedStorageActionAsync(
+        if (!_widgetActions.IsHostAvailable)
+        {
+            return;
+        }
+
+        bool reopenDialog = _activeOrphanFoldersDialog is not null;
+        _activeOrphanFoldersDialog?.Hide();
+        if (!await ConfirmManagedStorageActionAsync(
                 _localizationService.T("Settings.ManagedStorage.DeleteConfirmTitle"),
                 _localizationService.Format("Settings.ManagedStorage.DeleteConfirmBody", folderName),
                 _localizationService.T("Common.Delete")))
         {
+            if (reopenDialog)
+            {
+                await ShowManageOrphanFoldersDialogAsync();
+            }
             return;
         }
 
         try
         {
-            await App.Current.WidgetManager.DeleteOrphanManagedStorageFolderAsync(
+            await _widgetActions.DeleteOrphanManagedStorageFolderAsync(
                 folderPath,
                 _hWnd);
-            RefreshManagedStorageFolderList();
+            var remaining = await RefreshOrphanFoldersSummaryAsync();
             await ShowInfoDialogAsync(
                 _localizationService.T("Settings.ManagedStorage.DeleteCompleteTitle"),
                 _localizationService.Format("Settings.ManagedStorage.DeleteCompleteBody", folderName));
+            if (reopenDialog && remaining is { Count: > 0 })
+            {
+                await ShowManageOrphanFoldersDialogAsync();
+            }
         }
         catch (Exception ex)
         {
-            RefreshManagedStorageFolderList();
+            var remaining = await RefreshOrphanFoldersSummaryAsync();
             await ShowInfoDialogAsync(
                 _localizationService.T("Settings.ManagedStorage.ActionFailedTitle"),
                 _localizationService.Format("Settings.ManagedStorage.ActionFailedBody", ex.Message));
+            if (reopenDialog && remaining is { Count: > 0 })
+            {
+                await ShowManageOrphanFoldersDialogAsync();
+            }
         }
     }
 
@@ -401,6 +537,7 @@ public sealed partial class SettingsWindow
         var dialog = new ContentDialog
         {
             XamlRoot = SettingsRoot.XamlRoot,
+            RequestedTheme = NeutralInteractionBrush.ResolveEffectiveElementTheme(SettingsRoot),
             Title = title,
             PrimaryButtonText = primaryButtonText,
             CloseButtonText = _localizationService.T("Common.Cancel"),
@@ -415,26 +552,145 @@ public sealed partial class SettingsWindow
         return await dialog.ShowAsync() == ContentDialogResult.Primary;
     }
 
-    private Task ShowInfoDialogAsync(string title, string message)
+    private async Task ShowInfoDialogAsync(string title, string message)
     {
-        // R20-S3-02: these dialogs are raised from async continuations (backup,
-        // restore, export results). A bare ShowAsync while another dialog owns
-        // the XamlRoot throws InvalidOperationException - and a missing root
-        // throws too - so route through the coordinator instead of losing the
-        // message silently inside the caller's void event handler.
-        return ShowDialogWhenFreeAsync(() => SettingsRoot.XamlRoot is null
-            ? null
-            : new ContentDialog
+        var dialog = new ContentDialog
+        {
+            XamlRoot = SettingsRoot.XamlRoot,
+            Title = title,
+            CloseButtonText = _localizationService.T("Common.GotIt"),
+            DefaultButton = ContentDialogButton.Close,
+            Content = new TextBlock
             {
-                XamlRoot = SettingsRoot.XamlRoot,
-                Title = title,
-                CloseButtonText = _localizationService.T("Common.GotIt"),
-                DefaultButton = ContentDialogButton.Close,
-                Content = new TextBlock
-                {
-                    Text = message,
-                    TextWrapping = TextWrapping.Wrap
-                }
-            });
+                Text = message,
+                TextWrapping = TextWrapping.Wrap
+            }
+        };
+
+        // Coordinator-routed like the update dialogs: this surfaces failure
+        // notices whose triggers can land while another dialog is open.
+        await ShowDialogWhenFreeAsync(() => dialog);
+    }
+
+    private async void ExportTodoDataButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (SettingsRoot.XamlRoot is null)
+        {
+            return;
+        }
+
+        IReadOnlyList<TodoItem> items;
+        try
+        {
+            items = await TodoExportService.LoadPrimaryTodoItemsAsync(
+                DeskBoxDataPathService.Current.DataDirectory);
+        }
+        catch (Exception ex)
+        {
+            App.Log($"[TodoExport] Failed to load primary Todo items in Settings: {ex}");
+            await ShowInfoDialogAsync(
+                _localizationService.T("Todo.Export.DialogTitle"),
+                _localizationService.Format("Todo.Export.Status.Failed", ex.Message));
+            return;
+        }
+
+        if (items.Count == 0)
+        {
+            await ShowInfoDialogAsync(
+                _localizationService.T("Todo.Export.DialogTitle"),
+                _localizationService.T("Todo.Export.NoTasksInStore"));
+            return;
+        }
+
+        var panel = new TodoExportPanel(
+            items,
+            _localizationService,
+            initialScope: TodoExportStatusScope.All,
+            isSelectionSubset: false,
+            showFlyoutChrome: false);
+
+        var configDialog = new ContentDialog
+        {
+            XamlRoot = SettingsRoot.XamlRoot,
+            RequestedTheme = NeutralInteractionBrush.ResolveEffectiveElementTheme(SettingsRoot),
+            Title = _localizationService.T("Todo.Export.DialogTitle"),
+            PrimaryButtonText = _localizationService.T("Todo.Export.ConfirmButton"),
+            CloseButtonText = _localizationService.T("Common.Cancel"),
+            DefaultButton = ContentDialogButton.Primary,
+            IsPrimaryButtonEnabled = panel.CanExport,
+            Content = panel
+        };
+
+        panel.PreviewChanged += (_, _) =>
+        {
+            configDialog.IsPrimaryButtonEnabled = panel.CanExport;
+        };
+
+        if (await configDialog.ShowAsync() != ContentDialogResult.Primary || !panel.CanExport)
+        {
+            return;
+        }
+
+        TodoExportOptions chosenOptions = panel.CurrentOptions;
+        TodoItem[] itemsToExport = panel.CurrentPreview.Items.ToArray();
+
+        string? savedPath;
+        try
+        {
+            savedPath = await TodoExportWorkflow.PickAndExportAsync(
+                _hWnd,
+                itemsToExport,
+                chosenOptions,
+                _localizationService);
+        }
+        catch (Exception ex)
+        {
+            App.Log($"[TodoExport] Export failed in Settings: {ex}");
+            await ShowInfoDialogAsync(
+                _localizationService.T("Todo.Export.DialogTitle"),
+                _localizationService.Format("Todo.Export.Status.Failed", ex.Message));
+            return;
+        }
+
+        if (string.IsNullOrWhiteSpace(savedPath) || SettingsRoot.XamlRoot is null)
+        {
+            return;
+        }
+
+        var doneContent = new StackPanel { Spacing = 6 };
+        doneContent.Children.Add(new TextBlock
+        {
+            Text = _localizationService.Format("Todo.Export.Status.Exported", itemsToExport.Length),
+            TextWrapping = TextWrapping.Wrap
+        });
+        doneContent.Children.Add(new TextBlock
+        {
+            Text = savedPath,
+            FontSize = 12,
+            Opacity = 0.72,
+            TextWrapping = TextWrapping.Wrap
+        });
+
+        var doneDialog = new ContentDialog
+        {
+            XamlRoot = SettingsRoot.XamlRoot,
+            RequestedTheme = NeutralInteractionBrush.ResolveEffectiveElementTheme(SettingsRoot),
+            Title = _localizationService.T("Todo.Export.CompletedDialogTitle"),
+            PrimaryButtonText = _localizationService.T("Todo.Export.Action.OpenFile"),
+            SecondaryButtonText = _localizationService.T("Todo.Export.Action.RevealInFolder"),
+            CloseButtonText = _localizationService.T("Common.GotIt"),
+            DefaultButton = ContentDialogButton.Primary,
+            Content = doneContent
+        };
+
+        ContentDialogResult doneResult = await doneDialog.ShowAsync();
+        if (doneResult == ContentDialogResult.Primary)
+        {
+            TodoExportWorkflow.OpenExportedFile(savedPath);
+        }
+        else if (doneResult == ContentDialogResult.Secondary)
+        {
+            TodoExportWorkflow.RevealExportedFile(savedPath);
+        }
     }
 }

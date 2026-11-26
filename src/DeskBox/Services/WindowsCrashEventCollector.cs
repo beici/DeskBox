@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Xml;
+using DeskBox.Platform;
 
 namespace DeskBox.Services;
 
@@ -298,37 +299,62 @@ internal sealed class WindowsCrashEventCollector
             return await _stdoutOverride();
         }
 
+        if (Win32Helper.IsWindowsInSModeLockdown())
+        {
+            throw new PlatformNotSupportedException("wevtutil is skipped under Windows S Mode lockdown policy.");
+        }
+
         return await RunProcessAsync(startInfo, cancellationToken);
     }
+
+    private static readonly TimeSpan WevtutilTimeout = TimeSpan.FromSeconds(8);
 
     internal static async Task<string> RunProcessAsync(
         ProcessStartInfo startInfo,
         CancellationToken cancellationToken)
     {
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutCts.CancelAfter(WevtutilTimeout);
+        CancellationToken token = timeoutCts.Token;
+
         using var process = new Process { StartInfo = startInfo };
         if (!process.Start())
         {
             throw new InvalidOperationException("wevtutil failed to start.");
         }
 
-        // Both drains must be in flight before either is awaited: a failed
-        // query can emit more than one pipe buffer of diagnostics on stderr,
-        // and a sequential drain leaves the child blocked writing that stream
-        // while this method waits for stdout to close - a deadlock, not a
-        // slow path. Every other process helper in the app already drains
-        // both streams concurrently.
-        Task<string> outputTask = process.StandardOutput.ReadToEndAsync(cancellationToken);
-        Task<string> errorTask = process.StandardError.ReadToEndAsync(cancellationToken);
-        string output = await outputTask.ConfigureAwait(false);
-        _ = await errorTask.ConfigureAwait(false);
-        await process.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
-        if (string.IsNullOrWhiteSpace(output))
+        try
         {
-            throw new InvalidOperationException(
-                $"wevtutil produced no output (exit code {process.ExitCode}).");
-        }
+            Task<string> stdoutTask = process.StandardOutput.ReadToEndAsync(token);
+            Task<string> stderrTask = process.StandardError.ReadToEndAsync(token);
+            await Task.WhenAll(stdoutTask, stderrTask).ConfigureAwait(false);
+            await process.WaitForExitAsync(token).ConfigureAwait(false);
 
-        return output;
+            string output = await stdoutTask.ConfigureAwait(false);
+            if (string.IsNullOrWhiteSpace(output))
+            {
+                throw new InvalidOperationException(
+                    $"wevtutil produced no output (exit code {process.ExitCode}).");
+            }
+
+            return output;
+        }
+        catch (OperationCanceledException)
+        {
+            try
+            {
+                if (!process.HasExited)
+                {
+                    process.Kill(entireProcessTree: true);
+                }
+            }
+            catch
+            {
+                // Best-effort cleanup when EventLog / wevtutil is hung.
+            }
+
+            throw;
+        }
     }
 }
 

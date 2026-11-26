@@ -3,6 +3,7 @@ using System.Collections.ObjectModel;
 using System.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
+using DeskBox.Contracts;
 using DeskBox.Helpers;
 using DeskBox.Models;
 using DeskBox.Services;
@@ -34,7 +35,7 @@ public partial class SettingsViewModel
         // final slider value. Persist without broadcasting the same appearance
         // pass a second time through SettingsChanged.
         _settingsService.SaveDebounced(notifySubscribers: false);
-        App.ScheduleLightMemoryCleanup();
+        _appActions.ScheduleLightMemoryCleanup();
     }
 
     public void SetCustomAccentColor(Color color)
@@ -74,28 +75,43 @@ public partial class SettingsViewModel
         try
         {
             SettingsService.ApplyDefaultPreferences(_settingsService.Settings);
+            DesktopToastHudService.ClearDismissedHints(_settingsService.DataDirectoryPath);
+
+            // The group-level defaults (nav style, title mode, wheel/hover
+            // switch, switch animation, groups master switch) live in the
+            // layout domain, which a snapshot commit strips as main-owned:
+            // reset them through the dedicated command or the restore
+            // silently kept the user's custom group presentation
+            // (batch R9).
+            _ = _widgetActions.ApplyGroupNavigationDefaults(new GroupNavigationDefaultsChange(
+                NavigationStyle: WidgetGroupNavigationStyles.Tabs,
+                TitleDisplayMode: WidgetGroupTitleDisplayModes.IconAndText,
+                WheelSwitchEnabled: true,
+                HoverSwitchEnabled: false,
+                SwitchAnimationStyle: WidgetGroupSwitchAnimationStyles.Auto,
+                GroupsEnabled: true));
             ApplySettingsSnapshot();
             IconHelper.ClearAllThumbnailCaches();
 
-            if (App.Current is { } app)
-            {
-                // ApplySettingsSnapshot above already re-projected the
-                // restored snap state onto the interaction editor.
-                app.ResizeGuideOverlay.IsSnapEnabled = _interactionSettings.SnapEnabled;
-            }
+            // Persist the restored snapshot BEFORE invoking live hotkey/tray
+            // refresh commands so that in out-of-process (--settings) mode the
+            // resident host re-registers hotkeys against the newly committed
+            // defaults rather than stale pre-reset settings.
+            bool saved = await _settingsService.SaveCheckedAsync();
+            if (!saved) return false;
 
-            if (App.Current?.GlobalHotkeyService is { } globalHotkeyService)
-            {
-                // Await the async twin: the reserved-hook handshake blocks
-                // up to ~1.5 s on the synchronous path.
-                await globalHotkeyService.RefreshRegistrationAsync();
-            }
+            // ApplySettingsSnapshot above already re-projected the
+            // restored snap state onto the interaction editor.
+            _appActions.SetSnapEnabled(_interactionSettings.SnapEnabled);
 
-            App.Current?.UpdateTrayIcon();
+            _hotkeyActions.RefreshRegistration();
+            _hotkeyActions.RefreshSearchHotkeyRegistration();
+            _hotkeyActions.RefreshClipboardHotkeyRegistration();
+            _hotkeyActions.RefreshScreenshotRegistration();
+            _appActions.UpdateTrayIcon();
             RefreshGlobalHotkeyState();
             _themeService.RefreshAppearance();
             RefreshAccentPreview();
-            bool saved = await _settingsService.SaveCheckedAsync();
             _quickCaptureSettings.RefreshFromSettings();
             _settingsService.NotifyAppearancePreviewNow();
             return saved;

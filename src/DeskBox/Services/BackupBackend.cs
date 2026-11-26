@@ -46,8 +46,8 @@ internal sealed class BackupBackend(
     public Task<LocalBackupResult> CreateSnapshotAsync(bool force, CancellationToken cancellationToken) =>
         Task.Run(() => local.CreateAutomaticSnapshotResultAsync(force, cancellationToken), cancellationToken);
 
-    public Task<string> ExportAsync(string destinationDirectory, CancellationToken cancellationToken) =>
-        Task.Run(() => local.ExportBackupAsync(destinationDirectory, cancellationToken), cancellationToken);
+    public Task<string> ExportAsync(string destinationDirectory, CancellationToken cancellationToken, bool includeClipboard = false) =>
+        local.ExportBackupAsync(destinationDirectory, cancellationToken, includeClipboard);
 
     public Task<CloudBackupRunResult> UploadAsync(bool scheduled, CancellationToken cancellationToken) =>
         Task.Run(

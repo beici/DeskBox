@@ -48,6 +48,8 @@ public sealed class MusicSettingsStore
     private static readonly Dictionary<string, WeakReference<SharedState>> s_states =
         new(StringComparer.OrdinalIgnoreCase);
 
+    public static event Action? Changed;
+
     private readonly SharedState _state;
     private readonly string _storePath;
 
@@ -198,10 +200,11 @@ public sealed class MusicSettingsStore
         }
     }
 
-    public async Task SaveAsync(MusicWidgetSettings settings)
+    public async Task<bool> SaveAsync(MusicWidgetSettings settings)
     {
         ArgumentNullException.ThrowIfNull(settings);
         Task link;
+        bool persisted = false;
         lock (_state.SyncRoot)
         {
             _state.Cached = Normalize(Clone(settings));
@@ -219,6 +222,7 @@ public sealed class MusicSettingsStore
                 {
                     await predecessor;
                     await PersistAsync(snapshot);
+                    persisted = true;
                 }
                 catch (Exception ex)
                 {
@@ -229,6 +233,7 @@ public sealed class MusicSettingsStore
         }
 
         await link;
+        return persisted;
     }
 
     private async Task PersistAsync(MusicWidgetSettings snapshot)
@@ -239,6 +244,11 @@ public sealed class MusicSettingsStore
                 _storePath,
                 JsonSerializer.Serialize(snapshot, MusicSettingsJsonContext.Default.Settings));
             _state.PersistFailed = false;
+            foreach (Action handler in Changed?.GetInvocationList().Cast<Action>() ?? [])
+            {
+                try { handler(); }
+                catch (Exception ex) { App.Log($"[MusicSettingsStore] Changed handler failed: {ex.Message}"); }
+            }
         }
         catch (Exception ex)
         {

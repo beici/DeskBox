@@ -24,6 +24,7 @@
     </UserControl.Resources>
 
     <StackPanel Style="{StaticResource SectionPanelStyle}">
+        <InfoBar x:Name="PersistenceStatus" IsOpen="False" Severity="Error" />
         <StackPanel Margin="0,8,0,0" Spacing="4">
             <toolkit:SettingsCard
                 ContentAlignment="Vertical"

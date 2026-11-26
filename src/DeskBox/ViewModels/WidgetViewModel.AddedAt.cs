@@ -4,10 +4,33 @@ namespace DeskBox.ViewModels;
 
 public partial class WidgetViewModel
 {
-    private void ApplyPersistedAddedTimes(
-        IReadOnlyList<WidgetItem> items,
-        string enumeratedFolderPath)
+    private string[]? _activeAddedAtDirectories;
+
+    private static string NormalizeAddedAtDirectoryKey(string? directoryPath)
     {
+        if (string.IsNullOrWhiteSpace(directoryPath))
+        {
+            return string.Empty;
+        }
+
+        try
+        {
+            return Path.TrimEndingDirectorySeparator(Path.GetFullPath(directoryPath));
+        }
+        catch
+        {
+            return Path.TrimEndingDirectorySeparator(directoryPath);
+        }
+    }
+
+    private void ApplyPersistedAddedTimes(IReadOnlyList<WidgetItem> items)
+    {
+        HashSet<string>? scopedDirectories = _activeAddedAtDirectories is { Length: > 0 } dirs
+            ? dirs.Where(static dir => dir.Length > 0)
+                  .ToHashSet(StringComparer.OrdinalIgnoreCase)
+            : null;
+        _activeAddedAtDirectories = null;
+
         EnsureAddedAtDictionaryComparer();
         bool isLegacySeed = !Config.FileAddedAtTrackingInitialized;
         bool changed = false;
@@ -32,15 +55,13 @@ public partial class WidgetViewModel
             changed = true;
         }
 
-        // D3-01: the tracked dictionary describes the mapped root. An embedded
-        // navigation enumerates one subfolder, so pruning against that snapshot
-        // deleted every root-level record and reseeded it to "now" on return —
-        // permanently rewriting the user's "added" grouping and sort. Only an
-        // enumeration of the mapped root may prune.
-        if (WidgetAddedAtPruningPolicy.ShouldPruneStaleEntries(
-                enumeratedFolderPath,
-                MappedFolderPath,
-                _mappedFolderTraversalPath))
+        foreach (string stalePath in Config.FileAddedAtByPath.Keys
+                     .Where(path => !currentPaths.Contains(path) &&
+                                    (scopedDirectories is null ||
+                                     scopedDirectories.Contains(
+                                         NormalizeAddedAtDirectoryKey(
+                                             Path.GetDirectoryName(path)))))
+                     .ToArray())
         {
             foreach (string stalePath in Config.FileAddedAtByPath.Keys
                          .Where(path => !currentPaths.Contains(path))
@@ -97,6 +118,30 @@ public partial class WidgetViewModel
             : DateTimeOffset.Now;
         Config.FileAddedAtByPath.Remove(oldPath);
         Config.FileAddedAtByPath[newPath] = addedAt;
+
+        try
+        {
+            string normalizedOldDir = Path.GetFullPath(oldPath)
+                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string normalizedNewDir = Path.GetFullPath(newPath)
+                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string oldPrefix = normalizedOldDir + Path.DirectorySeparatorChar;
+            List<KeyValuePair<string, DateTimeOffset>> descendants = Config.FileAddedAtByPath
+                .Where(entry => entry.Key.StartsWith(oldPrefix, StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            foreach ((string descendantOldPath, DateTimeOffset descendantAddedAt) in descendants)
+            {
+                Config.FileAddedAtByPath.Remove(descendantOldPath);
+                string rebasedDescendant = Path.Combine(
+                    normalizedNewDir,
+                    descendantOldPath[oldPrefix.Length..]);
+                Config.FileAddedAtByPath[rebasedDescendant] = descendantAddedAt;
+            }
+        }
+        catch
+        {
+        }
+
         PersistAddedAtTrackingIfNeeded();
     }
 

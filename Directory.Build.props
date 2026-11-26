@@ -1,11 +1,16 @@
 <Project>
   <PropertyGroup>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <SupportedOSPlatformVersion>10.0.19041.0</SupportedOSPlatformVersion>
+    <Platforms>x64;ARM64</Platforms>
+    <RuntimeIdentifiers>win-x64;win-arm64</RuntimeIdentifiers>
     <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+    <SkipUnchangedFilesOnCopyAlways>true</SkipUnchangedFilesOnCopyAlways>
     <!-- AOT embeds the runtime in the executable. Keep retail and audit builds
-         on the Brotli security fix even when using the pinned 10.0.402 SDK. -->
-    <DeskBoxAotRuntimeVersion>10.0.14</DeskBoxAotRuntimeVersion>
+         on the Brotli security fix even when using the pinned .NET SDK. -->
+    <DeskBoxAotRuntimeVersion>10.0.15</DeskBoxAotRuntimeVersion>
     <PathMap Condition="'$(Configuration)' == 'Release' and '$(PathMap)' == ''">$(MSBuildThisFileDirectory)=/_/DeskBox/</PathMap>
-    <NuGetLockFilePath Condition="'$(PublishAot)' == 'true'">$(MSBuildProjectDirectory)\packages.aot.lock.json</NuGetLockFilePath>
     <DeskBoxDebugOutputDirectory Condition="'$(DeskBoxDebugOutputDirectory)' == ''">$([MSBuild]::NormalizeDirectory('$(MSBuildThisFileDirectory)..\DeskBox-debug'))</DeskBoxDebugOutputDirectory>
   </PropertyGroup>
 

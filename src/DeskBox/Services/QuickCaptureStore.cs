@@ -22,7 +22,7 @@ internal sealed partial class QuickCaptureJsonContext : JsonSerializerContext
 
 public sealed class QuickCaptureStore
 {
-    private const int CurrentVersion = 4;
+    internal const int CurrentVersion = 4;
 
     // DEF-102: quick capture data is written by the widget service (cached
     // document) and by store-level callers (settings maintenance, backup/
@@ -44,20 +44,28 @@ public sealed class QuickCaptureStore
     internal const int MaxPathGateEntries = 64;
 
     private readonly string _storePath;
+    private readonly string _exportDirectory;
 
     public QuickCaptureStore()
-        : this(Path.Combine(
-            DeskBoxDataPathService.Current.DataDirectory,
-            "quick-capture"))
+        : this(
+            Path.Combine(
+                DeskBoxDataPathService.Current.DataDirectory,
+                "quick-capture"),
+            DeskBoxDataPathService.Current.IsDevelopmentRoot
+                ? null
+                : Path.Combine(DeskBox.Platform.DropStagingFileOps.GetStagingRootDirectory(), "QuickCaptureExports"))
     {
     }
 
-    internal QuickCaptureStore(string dataDir)
+    internal QuickCaptureStore(string dataDir, string? exportDirectory = null)
     {
         Directory.CreateDirectory(dataDir);
         _storePath = Path.Combine(dataDir, "quick-capture.json");
         _gate = s_pathGates.GetOrAdd(_storePath, static _ => new SemaphoreSlim(1, 1));
         TrimPathGates();
+        _exportDirectory = string.IsNullOrWhiteSpace(exportDirectory)
+            ? Path.Combine(Path.GetDirectoryName(_storePath)!, "exports")
+            : Path.GetFullPath(exportDirectory);
     }
 
     internal string StorePath => _storePath;
@@ -67,6 +75,8 @@ public sealed class QuickCaptureStore
     internal string ThumbnailDirectory => Path.Combine(Path.GetDirectoryName(_storePath)!, "thumbnails");
 
     internal string AttachmentDirectory => Path.Combine(Path.GetDirectoryName(_storePath)!, "attachments");
+
+    internal string ExportDirectory => _exportDirectory;
 
     private static void TrimPathGates()
     {
@@ -141,25 +151,32 @@ public sealed class QuickCaptureStore
     /// </summary>
     internal ResilientJsonLoadSource LastLoadSource { get; private set; } = ResilientJsonLoadSource.DefaultMissing;
 
+    private bool _hasUnparseableFutureSchema;
+
     public async Task<QuickCaptureStoreData> LoadAsync()
     {
         await _gate.WaitAsync().ConfigureAwait(false);
         try
         {
-            ResilientJsonLoadResult<QuickCaptureStoreData> result = await ResilientJsonStore.LoadWithResultAsync(
+        bool unparseableFuture = false;
+        ResilientJsonLoadResult<QuickCaptureStoreData> result = await ResilientJsonStore.LoadWithResultAsync(
+            _storePath,
+            json => ResilientJsonStore.DeserializeWithFutureSchemaFallback(
                 _storePath,
-                json => Normalize(JsonSerializer.Deserialize(
-                    json,
-                    QuickCaptureJsonContext.Default.StoreData)),
-                () => new QuickCaptureStoreData(),
-                nameof(QuickCaptureStore)).ConfigureAwait(false);
-            LastLoadSource = result.Source;
-            return result.Value;
+                json,
+                CurrentVersion,
+                raw => JsonSerializer.Deserialize(raw, QuickCaptureJsonContext.Default.StoreData),
+                static d => d.Version,
+                Normalize,
+                static ver => new QuickCaptureStoreData { Version = ver },
+                out unparseableFuture),
+            () => new QuickCaptureStoreData(),
+            nameof(QuickCaptureStore));
+        _hasUnparseableFutureSchema = unparseableFuture;
+        LastLoadSource = result.Source;
+        return result.Value;
         }
-        finally
-        {
-            _gate.Release();
-        }
+        finally { _gate.Release(); }
     }
 
     public async Task SaveAsync(QuickCaptureStoreData data)
@@ -171,6 +188,12 @@ public sealed class QuickCaptureStore
         await _gate.WaitAsync().ConfigureAwait(false);
         try
         {
+            if (_hasUnparseableFutureSchema || data.Version > CurrentVersion ||
+                ResilientJsonStore.HasFutureSchemaOnDisk(_storePath, CurrentVersion, out _))
+            {
+                throw new InvalidOperationException("Cannot write a quick capture document created by a newer version.");
+            }
+
             // Stream the UTF-8 directly into the temp file: materializing the
             // whole document as a string first doubles the transient footprint
             // on every save, and quick-capture autosave fires while the user
@@ -205,6 +228,9 @@ public sealed class QuickCaptureStore
         // made a later upgrade unable to re-migrate. Same rule as
         // TodoWidgetStore.Normalize (Math.Max with the current version).
         data.Version = Math.Max(CurrentVersion, data.Version);
+        data.MirrorFolderPath = string.IsNullOrWhiteSpace(data.MirrorFolderPath)
+            ? null
+            : data.MirrorFolderPath.Trim();
         data.Items ??= [];
         data.RecentItems ??= [];
 

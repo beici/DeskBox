@@ -154,30 +154,18 @@ public sealed class RoundTwelveInputSafetyContractTests
     public void ClipboardImages_AreRefusedOnTheirPixelCount()
     {
         string source = StripCommentLines(
-            ReadRepositoryFile("src/DeskBox/Services/IQuickCaptureClipboardReader.cs"));
+            ReadRepositoryFile("src/DeskBox/Services/Clipboard/ClipboardHistoryService.ImageTranscode.cs"));
 
-        Assert.Contains("private const long MaxDecodedPixels = 40_000_000;", source, StringComparison.Ordinal);
-        Assert.Contains(
-            "long pixels = (long)decoder.PixelWidth * decoder.PixelHeight;",
-            source,
-            StringComparison.Ordinal);
-        // Both decode paths — the clipboard stream and the StorageFile fallback
-        // — must check the budget before GetSoftwareBitmapAsync materializes a
-        // frame, not after the encoder produced the bytes.
-        Assert.Equal(2, CountOccurrences(source, "if (!IsWithinDecodeBudget(decoder))"));
-
-        int decodeStart = source.IndexOf(
-            "private static async Task<byte[]?> TryDecodeStreamAsPngAsync",
-            StringComparison.Ordinal);
-        int decodeEnd = source.IndexOf(
-            "private static async Task<byte[]?> TryReadStorageFileAsPngAsync",
-            StringComparison.Ordinal);
-        Assert.True(decodeStart >= 0 && decodeEnd > decodeStart, "clipboard decode methods were not found");
-        string decodeRegion = source[decodeStart..decodeEnd];
-        int budgetCheck = decodeRegion.IndexOf("if (!IsWithinDecodeBudget(decoder))", StringComparison.Ordinal);
-        int frameMaterialization = decodeRegion.IndexOf("await decoder.GetSoftwareBitmapAsync()", StringComparison.Ordinal);
-        Assert.True(budgetCheck >= 0 && frameMaterialization > budgetCheck,
-            "the pixel budget must run before the decoder materializes the frame");
+        Assert.Contains("private const ulong MaxDecodedImagePixels = 40_000_000;", source, StringComparison.Ordinal);
+        int decodeStart = source.IndexOf("DecodeOnceAndEncodeImageWithThumbnailAsync", StringComparison.Ordinal);
+        Assert.True(decodeStart >= 0, "clipboard image transcoder was not found");
+        string decodeRegion = source[decodeStart..];
+        int pixelCount = decodeRegion.IndexOf("(ulong)pixelWidth * pixelHeight", StringComparison.Ordinal);
+        Assert.True(pixelCount >= 0, "decoded dimensions must use an overflow-safe product");
+        int budgetCheck = decodeRegion.IndexOf("MaxDecodedImagePixels", pixelCount, StringComparison.Ordinal);
+        int frameMaterialization = decodeRegion.IndexOf("await decoder.GetSoftwareBitmapAsync(", StringComparison.Ordinal);
+        Assert.True(pixelCount >= 0 && budgetCheck > pixelCount && frameMaterialization > budgetCheck,
+            "the overflow-safe pixel budget must refuse oversized images before allocating the decoded frame");
     }
 
     private static void AssertEscapeGuardPrecedesCancel(

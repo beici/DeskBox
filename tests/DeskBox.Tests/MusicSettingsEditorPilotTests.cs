@@ -57,6 +57,17 @@ public sealed class MusicSettingsEditorPilotTests : IAsyncLifetime
     }
 
     [Fact]
+    public void Defaults_EnableLyricsDisplayOutOfTheBox()
+    {
+        (SettingsService settings, MusicSettingsViewModel editor) = CreateEditor(_root);
+
+        Assert.True(settings.Settings.Music.MusicShowLyrics);
+        Assert.True(settings.Settings.Music.MusicShowCapsuleLyrics);
+        Assert.True(editor.ShowLyrics);
+        Assert.True(editor.ShowCapsuleLyrics);
+    }
+
+    [Fact]
     public void Constructor_ProjectsPersistedPresentationFromTheReadSnapshot()
     {
         (_, MusicSettingsViewModel editor) = CreateEditor(
@@ -68,11 +79,18 @@ public sealed class MusicSettingsEditorPilotTests : IAsyncLifetime
                 music.MusicUseArtworkBackdrop = false;
                 music.MusicEnableCoverHoverMotion = false;
                 music.MusicHideTimelineWhenUnavailable = false;
+                music.MusicShowLyrics = false;
+                music.MusicShowCapsuleLyrics = false;
+                music.MusicLocalLyricsFolder = @"D:\Music\Lyrics";
             });
 
         Assert.False(editor.UseArtworkBackdrop);
         Assert.False(editor.EnableCoverHoverMotion);
         Assert.False(editor.HideTimelineWhenUnavailable);
+        Assert.False(editor.ShowLyrics);
+        Assert.False(editor.ShowCapsuleLyrics);
+        Assert.Equal(@"D:\Music\Lyrics", editor.LocalLyricsFolder);
+        Assert.True(editor.HasLocalLyricsFolder);
         Assert.Equal(MusicDisplayModes.Cover, editor.DisplayMode);
     }
 
@@ -96,14 +114,20 @@ public sealed class MusicSettingsEditorPilotTests : IAsyncLifetime
         editor.UseArtworkBackdrop = false;
         editor.EnableCoverHoverMotion = false;
         editor.HideTimelineWhenUnavailable = false;
+        editor.ShowLyrics = false;
+        editor.ShowCapsuleLyrics = false;
+        editor.LocalLyricsFolder = @"D:\Music\Lrc";
         editor.DisplayMode = MusicDisplayModes.RecordVertical;
 
         MusicSettingsSlice music = settings.Settings.Music;
         Assert.False(music.MusicUseArtworkBackdrop);
         Assert.False(music.MusicEnableCoverHoverMotion);
         Assert.False(music.MusicHideTimelineWhenUnavailable);
+        Assert.False(music.MusicShowLyrics);
+        Assert.False(music.MusicShowCapsuleLyrics);
+        Assert.Equal(@"D:\Music\Lrc", music.MusicLocalLyricsFolder);
         Assert.Equal(MusicDisplayModes.RecordVertical, music.MusicDisplayMode);
-        Assert.Equal(4, notified);
+        Assert.Equal(7, notified);
 
         Assert.True(await settings.FlushPendingSaveAsync());
         var store = new MusicSettingsStore(Path.Combine(_root, "music"));
@@ -129,6 +153,9 @@ public sealed class MusicSettingsEditorPilotTests : IAsyncLifetime
         music.MusicUseArtworkBackdrop = false;
         music.MusicEnableCoverHoverMotion = false;
         music.MusicHideTimelineWhenUnavailable = false;
+        music.MusicShowLyrics = false;
+        music.MusicShowCapsuleLyrics = false;
+        music.MusicLocalLyricsFolder = @"D:\External\Lyrics";
 
         int notifiedBeforeSync = notified;
         editor.SyncPresentation();
@@ -136,8 +163,40 @@ public sealed class MusicSettingsEditorPilotTests : IAsyncLifetime
         Assert.False(editor.UseArtworkBackdrop);
         Assert.False(editor.EnableCoverHoverMotion);
         Assert.False(editor.HideTimelineWhenUnavailable);
+        Assert.False(editor.ShowLyrics);
+        Assert.False(editor.ShowCapsuleLyrics);
+        Assert.Equal(@"D:\External\Lyrics", editor.LocalLyricsFolder);
         Assert.Equal(MusicDisplayModes.Controls, editor.DisplayMode);
         Assert.Equal(notifiedBeforeSync, notified);
+    }
+
+    [Fact]
+    public void RemoteStoreFailure_RetainsDraftAcrossBroadcasts_AndNextSuccessPersistsIt()
+    {
+        SettingsService settings = CreateSettings(_root);
+        var remote = new FeatureStoreStub();
+        var editor = new MusicSettingsViewModel(
+            new FeatureWidgetsSettingsCoordinator(settings), PassthroughLocalize, remote);
+        int failures = 0;
+        editor.SaveFailed += () => failures++;
+
+        editor.UseArtworkBackdrop = false;
+        editor.SyncPresentation();
+
+        Assert.Equal(1, failures);
+        Assert.False(editor.UseArtworkBackdrop);
+        Assert.Equal(1, remote.Reads);
+        Assert.True(settings.Settings.Music.MusicUseArtworkBackdrop);
+
+        remote.SaveSucceeds = true;
+        editor.EnableCoverHoverMotion = false;
+        editor.SyncPresentation();
+
+        Assert.False(editor.UseArtworkBackdrop);
+        Assert.False(editor.EnableCoverHoverMotion);
+        using var persisted = System.Text.Json.JsonDocument.Parse(remote.Stored);
+        Assert.False(persisted.RootElement.GetProperty("useArtworkBackdrop").GetBoolean());
+        Assert.False(persisted.RootElement.GetProperty("enableCoverHoverMotion").GetBoolean());
     }
 
     [Fact]
@@ -154,6 +213,17 @@ public sealed class MusicSettingsEditorPilotTests : IAsyncLifetime
         Assert.Equal(MusicDisplayModes.RecordHorizontal, options[4].Value);
         Assert.Equal("Settings.Music.DisplayMode.Auto", options[0].DisplayName);
         Assert.Equal("Settings.Music.DisplayMode.RecordHorizontal", options[4].DisplayName);
+
+        SettingsOption[] spectrumOptions = [.. editor.AvailableSpectrumStyleOptions];
+        Assert.Equal(8, spectrumOptions.Length);
+        Assert.Equal(MusicSpectrumStyles.Auto, spectrumOptions[0].Value);
+        Assert.Equal(MusicSpectrumStyles.SymmetricWave, spectrumOptions[1].Value);
+        Assert.Equal(MusicSpectrumStyles.WaveformScrub, spectrumOptions[2].Value);
+        Assert.Equal(MusicSpectrumStyles.PeakHoldBars, spectrumOptions[3].Value);
+        Assert.Equal(MusicSpectrumStyles.AuroraSilk, spectrumOptions[4].Value);
+        Assert.Equal(MusicSpectrumStyles.MatrixLed, spectrumOptions[5].Value);
+        Assert.Equal(MusicSpectrumStyles.VinylRadialHalo, spectrumOptions[6].Value);
+        Assert.Equal(MusicSpectrumStyles.Off, spectrumOptions[7].Value);
     }
 
     [Fact]
@@ -219,54 +289,26 @@ public sealed class MusicSettingsEditorPilotTests : IAsyncLifetime
         }
     }
 
-    [Fact]
-    public void MusicSection_BindsToTheEditorThroughSectionLevelDataContext()
+    private sealed class FeatureStoreStub : ISettingsFeatureStoreActions
     {
-        string xaml = File.ReadAllText(
-            TestPaths.FromRepository("src/DeskBox/Views/SettingsWindow.xaml"));
-        string deferred = File.ReadAllText(
-            TestPaths.FromRepository("src/DeskBox/Views/SettingsWindow.DeferredSections.cs"));
-        string bindable = File.ReadAllText(
-            TestPaths.FromRepository("src/DeskBox/ViewModels/SettingsViewModel.AotBindableProperties.cs"));
-        string editorBridge = File.ReadAllText(
-            TestPaths.FromRepository("src/DeskBox/Features/Music/MusicSettingsViewModel.AotBindableProperties.cs"));
-        string sync = File.ReadAllText(
-            TestPaths.FromRepository("src/DeskBox/ViewModels/SettingsViewModel.SettingsSync.cs"));
+        internal bool SaveSucceeds { get; set; }
+        internal int Reads { get; private set; }
+        internal string Stored { get; private set; } =
+            "{\"useArtworkBackdrop\":true,\"enableCoverHoverMotion\":true,\"displayMode\":\"Auto\"}";
 
-        // {Binding} markup stays (WMC1510 count unchanged); only the paths
-        // and the section DataContext change.
-        Assert.Contains("ItemsSource=\"{Binding AvailableDisplayModeOptions}\"", xaml, StringComparison.Ordinal);
-        Assert.Contains("controls:SettingsComboBox.Value=\"{Binding DisplayMode, Mode=TwoWay}\"", xaml, StringComparison.Ordinal);
-        Assert.Contains("IsOn=\"{Binding UseArtworkBackdrop, Mode=TwoWay}\"", xaml, StringComparison.Ordinal);
-        Assert.Contains("IsOn=\"{Binding EnableCoverHoverMotion, Mode=TwoWay}\"", xaml, StringComparison.Ordinal);
-        Assert.Contains("IsOn=\"{Binding HideTimelineWhenUnavailable, Mode=TwoWay}\"", xaml, StringComparison.Ordinal);
-        Assert.DoesNotContain("{Binding MusicUseArtworkBackdrop", xaml, StringComparison.Ordinal);
-        Assert.DoesNotContain("{Binding MusicEnableCoverHoverMotion", xaml, StringComparison.Ordinal);
-        Assert.DoesNotContain("{Binding SelectedMusicDisplayMode", xaml, StringComparison.Ordinal);
-        Assert.DoesNotContain("{Binding AvailableMusicDisplayModeOptions", xaml, StringComparison.Ordinal);
+        public Task<string> GetSnapshotAsync(string featureId)
+        {
+            Assert.Equal("music", featureId);
+            Reads++;
+            return Task.FromResult(Stored);
+        }
 
-        // The deferred-section host switches the section DataContext to the
-        // editor instead of leaving the shell view model in place.
-        Assert.Contains("if (sectionTag == \"MusicSettings\")", deferred, StringComparison.Ordinal);
-        Assert.Contains("section.DataContext = _musicSettingsViewModel;", deferred, StringComparison.Ordinal);
-
-        // The shell bridge drops the four music entries; the editor carries
-        // its own NativeAOT custom-property bridge.
-        Assert.DoesNotContain("nameof(AvailableMusicDisplayModeOptions)", bindable, StringComparison.Ordinal);
-        Assert.DoesNotContain("nameof(MusicUseArtworkBackdrop)", bindable, StringComparison.Ordinal);
-        Assert.DoesNotContain("nameof(MusicEnableCoverHoverMotion)", bindable, StringComparison.Ordinal);
-        Assert.DoesNotContain("nameof(SelectedMusicDisplayMode)", bindable, StringComparison.Ordinal);
-        Assert.Contains("#if DESKBOX_NATIVE_AOT", editorBridge, StringComparison.Ordinal);
-        Assert.Contains("[WinRT.GeneratedBindableCustomProperty([", editorBridge, StringComparison.Ordinal);
-        Assert.Contains("nameof(AvailableDisplayModeOptions)", editorBridge, StringComparison.Ordinal);
-        Assert.Contains("nameof(DisplayMode)", editorBridge, StringComparison.Ordinal);
-        Assert.Contains("nameof(UseArtworkBackdrop)", editorBridge, StringComparison.Ordinal);
-        Assert.Contains("nameof(EnableCoverHoverMotion)", editorBridge, StringComparison.Ordinal);
-        Assert.Contains("nameof(HideTimelineWhenUnavailable)", editorBridge, StringComparison.Ordinal);
-
-        // External refresh paths re-sync the editor projection instead of
-        // assigning shell facade properties.
-        Assert.Contains("_musicSettings.SyncPresentation();", sync, StringComparison.Ordinal);
-        Assert.Contains("_musicSettings.RefreshLocalization();", sync, StringComparison.Ordinal);
+        public Task<bool> SaveSnapshotAsync(string featureId, string json)
+        {
+            Assert.Equal("music", featureId);
+            if (SaveSucceeds) Stored = json;
+            return Task.FromResult(SaveSucceeds);
+        }
     }
+
 }

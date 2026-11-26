@@ -58,23 +58,17 @@ public sealed class AotSmokeGateProfileContractTests
     }
 
     [Fact]
-    public void Runners_Wmc1510BaselineIsSharedAcrossAllGatedRunners()
+    public void Runners_UseTheWarningCeilingPublishedByTheAudit()
     {
-        string? shared = null;
         foreach (string runnerPath in RunnerPaths)
         {
             string runner = Read(runnerPath);
-            if (!runner.Contains("$requiredWmc1510Count", StringComparison.Ordinal))
-            {
-                continue;
-            }
-
-            string baseline = ExtractSingleAssignment(runner, "$requiredWmc1510Count");
-            shared ??= baseline;
-            Assert.Equal(shared, baseline);
+            Assert.Contains(
+                "[int]$auditSummary.warningCodeCounts.WMC1510 -gt [int]$auditSummary.analysisContract.maximumWmc1510Count",
+                runner,
+                StringComparison.Ordinal);
+            Assert.DoesNotContain("$requiredWmc1510Count", runner, StringComparison.Ordinal);
         }
-
-        Assert.NotNull(shared);
     }
 
     /// <summary>

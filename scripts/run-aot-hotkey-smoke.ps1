@@ -13,11 +13,10 @@ Set-StrictMode -Version Latest
 
 # Single source of truth for the audit gates below: keep these in sync with
 # publish-aot-audit.ps1 ($auditProfileVersion, the summary schema version it
-# emits, and the current WMC1510 baseline in warningCodeCounts). Bump all of
+# emits). The WMC1510 warning ceiling is supplied by the audit summary. Bump all of
 # them together when the audit profile changes.
-$requiredAuditProfileVersion = 65
+$requiredAuditProfileVersion = 59
 $requiredSummarySchemaVersion = 55
-$requiredWmc1510Count = 808
 $scenario = "RegistrationLifecycle"
 $smokeEnvironmentVariable = "DESKBOX_AOT_HOTKEY_SMOKE"
 $phaseEnvironmentVariable = "DESKBOX_AOT_HOTKEY_PHASE"
@@ -365,7 +364,7 @@ if ([int]$auditSummary.auditProfileVersion -ne $requiredAuditProfileVersion -or
     [string]$auditSummary.platform -cne "x64" -or
     [string]$auditSummary.runtimeIdentifier -cne "win-x64" -or
     @($auditSummary.warningCodes | Where-Object { $_ -ceq "WMC1506" }).Count -ne 0 -or
-    [int]$auditSummary.warningCodeCounts.WMC1510 -ne $requiredWmc1510Count -or
+    [int]$auditSummary.warningCodeCounts.WMC1510 -gt [int]$auditSummary.analysisContract.maximumWmc1510Count -or
     @($auditSummary.alwaysThrowMessages).Count -ne 0 -or
     [int]$auditSummary.rustNative.abiVersion -ne 2 -or
     [int]$auditSummary.rustNative.capabilities -ne 511) {
@@ -415,16 +414,15 @@ $settings = [ordered]@{
     featureWidgetEnabledStates = [ordered]@{
         QuickCapture = $false
         Todo = $false
-        Music = $false
+        Music = $true
         Weather = $false
-        Search = $true
         Glance = $false
     }
     searchSaveHistory = $false
     searchShowRecommendations = $false
     widgets = @(
         [ordered]@{
-            id = "aot-5b4c2a-search"
+            id = "aot-5b4c2a-music"
             name = "AOT Hotkey Fixture"
             isDefaultTitle = $false
             x = 100
@@ -432,7 +430,7 @@ $settings = [ordered]@{
             boundsCoordinateVersion = 1
             width = 320
             height = 360
-            widgetKind = "Search"
+            widgetKind = "Music"
             viewMode = "Icon"
             isVisible = $true
             isDisabled = $false

@@ -1,5 +1,7 @@
 using System.Globalization;
 using DeskBox.Controls;
+using DeskBox.Contracts;
+using DeskBox.Helpers;
 using DeskBox.Models;
 using DeskBox.Services;
 using Microsoft.UI.Xaml;
@@ -11,7 +13,12 @@ namespace DeskBox.Views.SettingsSections;
 
 public sealed partial class GlanceWidgetSettingsSection : UserControl
 {
-    private static readonly string[] DisplayOptions = ["Time", "Date", "Year", "Weekday", "Calendar"];
+    private static async Task RunGuardedAsync(string operationName, Func<Task> action)
+    {
+        try { await action(); }
+        catch (Exception ex) { global::DeskBox.App.Log($"[GlanceSettings] {operationName} failed: {ex}"); }
+    }
+
     private sealed partial class SelectionItem : ComboBoxItem
     {
         public SelectionItem(string label, object value)
@@ -33,6 +40,7 @@ public sealed partial class GlanceWidgetSettingsSection : UserControl
     private GlanceWidgetData _settings = new();
     private string? _selectedWidgetId;
     private IntPtr _ownerWindow;
+    private ISettingsWidgetActions _widgetActions = null!;
     private bool _isLoading;
     private bool _isSectionLoaded;
     private bool _instanceRefreshQueued;
@@ -51,9 +59,15 @@ public sealed partial class GlanceWidgetSettingsSection : UserControl
         WidgetDangerActionStyle.Apply(DeleteInstanceMenuItem);
     }
 
+    public event EventHandler? ResetGlanceRequested;
+
     private LocalizationService Localization => App.Current.LocalizationService;
 
-    public void SetOwnerWindow(IntPtr ownerWindow) => _ownerWindow = ownerWindow;
+    public void Configure(ISettingsWidgetActions widgetActions, IntPtr ownerWindow)
+    {
+        _widgetActions = widgetActions;
+        _ownerWindow = ownerWindow;
+    }
 
     public void SelectWidget(string widgetId)
     {
@@ -68,45 +82,22 @@ public sealed partial class GlanceWidgetSettingsSection : UserControl
         await RefreshInstancesAsync(_selectedWidgetId);
     }
 
-    // R1-047: every async void event handler in this section routes its body
-    // through this guard so a fault degrades to a log line instead of a
-    // process crash. This is a crash guard only — ordering and serialization
-    // stay the callers' concern (_instanceSelectionGate / FlushPendingSavesAsync).
-    private static async Task RunGuardedAsync(string operationName, Func<Task> action)
-    {
-        try
-        {
-            await action();
-        }
-        catch (Exception ex)
-        {
-            App.Log($"[GlanceSettings] {operationName} failed: {ex}");
-        }
-    }
-
     private async void OnLoaded(object sender, RoutedEventArgs e)
     {
-        _isSectionLoaded = true;
-        App.Current.SettingsService.SettingsChanged -= OnAppSettingsChanged;
-        App.Current.SettingsService.SettingsChanged += OnAppSettingsChanged;
-        await RunGuardedAsync("on-loaded", RefreshFromStoreAsync);
+        await RunGuardedAsync("OnLoaded", async () =>
+        {
+            _isSectionLoaded = true;
+            App.Current.SettingsService.SettingsChanged -= OnAppSettingsChanged;
+            App.Current.SettingsService.SettingsChanged += OnAppSettingsChanged;
+            await RefreshFromStoreAsync();
+        });
     }
 
     private void OnUnloaded(object sender, RoutedEventArgs e)
     {
         _isSectionLoaded = false;
         App.Current.SettingsService.SettingsChanged -= OnAppSettingsChanged;
-
-        // R18-S6-07: the debounce timers are instance fields, so an unloaded
-        // section keeps them (and itself) reachable from the dispatcher queue
-        // and its last pending edit is dropped when the pending tick never
-        // runs. FlushPendingSavesAsync stops all three timers and writes
-        // whatever is still pending. Do NOT unbind Tick: the timer lives on the
-        // instance, and a re-Loaded section would then never debounce again.
-        // R21-V10-02: the flush runs inside the guarded helper instead of a
-        // void-returning async event handler, so a failed write is logged rather
-        // than thrown out of the event handler.
-        _ = RunGuardedAsync("on-unloaded", FlushPendingSavesAsync);
+        _ = RunGuardedAsync("unload-flush", FlushPendingSavesAsync);
     }
 
     private void OnAppSettingsChanged()
@@ -123,16 +114,16 @@ public sealed partial class GlanceWidgetSettingsSection : UserControl
                 try
                 {
                     if (!_isSectionLoaded ||
-                        App.Current.WidgetManager is not { } manager)
+                        !_widgetActions.IsHostAvailable)
                     {
                         return;
                     }
 
                     IReadOnlyList<GlanceWidgetInstanceInfo> instances =
-                        manager.GetGlanceWidgetInstances();
+                        _widgetActions.GetGlanceWidgetInstances();
                     if (!string.Equals(
                             _instanceStateSignature,
-                            CreateInstanceStateSignature(manager, instances),
+                            CreateInstanceStateSignature(_widgetActions, instances),
                             StringComparison.Ordinal))
                     {
                         await RefreshInstancesAsync(_selectedWidgetId);
@@ -168,18 +159,15 @@ public sealed partial class GlanceWidgetSettingsSection : UserControl
     private async Task RefreshInstancesCoreAsync(string? preferredWidgetId)
     {
         UpdateInstanceLocalization();
-        // A pending debounced slider save still targets the store this
-        // refresh is about to swap out; flush it first (same as the combo
-        // switch path) or the last adjustment is lost with the old _store.
         await FlushPendingSavesAsync();
-        if (App.Current.WidgetManager is not { } manager)
+        if (!_widgetActions.IsHostAvailable)
         {
             ApplyEmptyInstanceState();
             return;
         }
 
-        IReadOnlyList<GlanceWidgetInstanceInfo> instances = manager.GetGlanceWidgetInstances();
-        _instanceStateSignature = CreateInstanceStateSignature(manager, instances);
+        IReadOnlyList<GlanceWidgetInstanceInfo> instances = _widgetActions.GetGlanceWidgetInstances();
+        _instanceStateSignature = CreateInstanceStateSignature(_widgetActions, instances);
         GlanceWidgetInstanceInfo? selected = instances.FirstOrDefault(instance =>
             string.Equals(instance.Id, preferredWidgetId, StringComparison.Ordinal)) ??
             instances.FirstOrDefault();
@@ -191,7 +179,7 @@ public sealed partial class GlanceWidgetSettingsSection : UserControl
             InstanceComboBox.SelectedItem = SynchronizeInstanceOptions(
                 instances,
                 selected?.Id);
-            ApplyInstanceManagerState(manager, instances, selected);
+            ApplyInstanceManagerState(_widgetActions, instances, selected);
             EnsureOptionsPopulated();
 
             if (selected is null)
@@ -213,10 +201,10 @@ public sealed partial class GlanceWidgetSettingsSection : UserControl
     }
 
     private static string CreateInstanceStateSignature(
-        WidgetManager manager,
+        ISettingsWidgetActions widgetActions,
         IEnumerable<GlanceWidgetInstanceInfo> instances)
     {
-        return $"{manager.IsGlanceFeatureEnabled}:" + string.Join(
+        return $"{widgetActions.IsGlanceFeatureEnabled}:" + string.Join(
             "|",
             instances.Select(instance =>
                 $"{instance.Id.Length}:{instance.Id}" +
@@ -229,11 +217,17 @@ public sealed partial class GlanceWidgetSettingsSection : UserControl
         _isLoading = true;
         try
         {
+            bool hostAvailable = _widgetActions is { IsHostAvailable: true };
+            bool masterEnabled = hostAvailable && _widgetActions!.IsGlanceFeatureEnabled;
             _selectedWidgetId = null;
             _instanceStateSignature = string.Empty;
             _store = null;
             _settings = new GlanceWidgetData();
             InstanceComboBox.Items.Clear();
+            GlanceMasterEnableToggle.IsEnabled = hostAvailable;
+            GlanceMasterEnableToggle.IsOn = masterEnabled;
+            InstanceManagerCard.IsEnabled = masterEnabled;
+            InstanceManagerCard.Opacity = masterEnabled ? 1.0 : 0.55;
             InstanceSettingsPanel.Visibility = Visibility.Collapsed;
             InstanceEnabledToggle.IsOn = false;
             InstanceEnabledToggle.IsEnabled = false;
@@ -242,9 +236,11 @@ public sealed partial class GlanceWidgetSettingsSection : UserControl
             DuplicateInstanceMenuItem.IsEnabled = false;
             RenameInstanceMenuItem.IsEnabled = false;
             DeleteInstanceMenuItem.IsEnabled = false;
+            ResetGlanceButton.IsEnabled = hostAvailable;
             InstanceManagerCard.Description = Localization.Format(
                 "Glance.Instances.Description",
                 0);
+            UpdateCacheSize();
         }
         finally
         {
@@ -263,12 +259,11 @@ public sealed partial class GlanceWidgetSettingsSection : UserControl
 
     private void PopulateOptions()
     {
+        PopulateStyleGallery();
         SetOptions(
-            LayoutComboBox,
-            (Localization.T("Glance.Layout.Immersive"), GlanceLayoutMode.Immersive),
-            (Localization.T("Glance.Layout.Centered"), GlanceLayoutMode.Centered),
-            (Localization.T("Glance.Layout.Editorial"), GlanceLayoutMode.Editorial),
-            (Localization.T("Glance.Layout.Calendar"), GlanceLayoutMode.Calendar));
+            PhotoClockAlignmentComboBox,
+            (Localization.T("Glance.Style.Alignment.Center"), GlancePhotoClockAlignment.Center),
+            (Localization.T("Glance.Style.Alignment.BottomLeft"), GlancePhotoClockAlignment.BottomLeft));
         SetOptions(
             BackgroundSourceComboBox,
             (Localization.T("Glance.Background.Files"), GlanceBackgroundSource.LocalFiles),
@@ -360,7 +355,8 @@ public sealed partial class GlanceWidgetSettingsSection : UserControl
         string localizationSignature =
             $"{Localization.CurrentCultureName}|{CultureInfo.CurrentCulture.Name}";
         bool optionsArePopulated =
-            LayoutComboBox.Items.Count > 0 &&
+            StyleGallery.Items.Count > 0 &&
+            PhotoClockAlignmentComboBox.Items.Count > 0 &&
             BackgroundSourceComboBox.Items.Count > 0 &&
             OnlineImageCategoryComboBox.Items.Count > 0 &&
             RotationComboBox.Items.Count > 0 &&
@@ -399,13 +395,13 @@ public sealed partial class GlanceWidgetSettingsSection : UserControl
         string selectedWidgetId,
         long selectionVersion)
     {
-        if (App.Current.WidgetManager is not { } manager)
+        if (!_widgetActions.IsHostAvailable)
         {
             await RefreshInstancesCoreAsync(null);
             return;
         }
 
-        IReadOnlyList<GlanceWidgetInstanceInfo> instances = manager.GetGlanceWidgetInstances();
+        IReadOnlyList<GlanceWidgetInstanceInfo> instances = _widgetActions.GetGlanceWidgetInstances();
         GlanceWidgetInstanceInfo? selected = instances.FirstOrDefault(instance =>
             string.Equals(instance.Id, selectedWidgetId, StringComparison.Ordinal));
         if (selected is null)
@@ -426,9 +422,9 @@ public sealed partial class GlanceWidgetSettingsSection : UserControl
         _isLoading = true;
         try
         {
-            _instanceStateSignature = CreateInstanceStateSignature(manager, instances);
+            _instanceStateSignature = CreateInstanceStateSignature(_widgetActions, instances);
             _selectedWidgetId = selected.Id;
-            ApplyInstanceManagerState(manager, instances, selected);
+            ApplyInstanceManagerState(_widgetActions, instances, selected);
             EnsureOptionsPopulated();
             _store = store;
             _settings = settings;
@@ -442,27 +438,53 @@ public sealed partial class GlanceWidgetSettingsSection : UserControl
     }
 
     private void ApplyInstanceManagerState(
-        WidgetManager manager,
+        ISettingsWidgetActions widgetActions,
         IReadOnlyCollection<GlanceWidgetInstanceInfo> instances,
         GlanceWidgetInstanceInfo? selected)
     {
+        bool masterEnabled = widgetActions.IsGlanceFeatureEnabled;
         bool hasSelection = selected is not null;
+        GlanceMasterEnableToggle.IsEnabled = widgetActions.IsHostAvailable;
+        GlanceMasterEnableToggle.IsOn = masterEnabled;
+        InstanceManagerCard.IsEnabled = masterEnabled;
+        InstanceManagerCard.Opacity = masterEnabled ? 1.0 : 0.55;
         InstanceSettingsPanel.Visibility = hasSelection ? Visibility.Visible : Visibility.Collapsed;
-        InstanceMoreButton.IsEnabled = hasSelection;
-        LocateInstanceMenuItem.IsEnabled = selected?.IsEnabled == true;
-        DuplicateInstanceMenuItem.IsEnabled = hasSelection;
-        RenameInstanceMenuItem.IsEnabled = hasSelection;
-        DeleteInstanceMenuItem.IsEnabled = hasSelection;
-        InstanceEnabledToggle.IsEnabled = hasSelection && manager.IsGlanceFeatureEnabled;
+        InstanceSettingsPanel.IsHitTestVisible = masterEnabled;
+        InstanceSettingsPanel.Opacity = masterEnabled ? 1.0 : 0.55;
+        InstanceMoreButton.IsEnabled = hasSelection && masterEnabled;
+        LocateInstanceMenuItem.IsEnabled = masterEnabled && selected?.IsEnabled == true;
+        DuplicateInstanceMenuItem.IsEnabled = hasSelection && masterEnabled;
+        RenameInstanceMenuItem.IsEnabled = hasSelection && masterEnabled;
+        DeleteInstanceMenuItem.IsEnabled = hasSelection && masterEnabled;
+        InstanceEnabledToggle.IsEnabled = hasSelection && masterEnabled;
         InstanceEnabledToggle.IsOn = selected?.IsEnabled == true;
+        ResetGlanceButton.IsEnabled = widgetActions.IsHostAvailable;
         InstanceManagerCard.Description = Localization.Format(
             "Glance.Instances.Description",
             instances.Count);
-        if (!manager.IsGlanceFeatureEnabled)
+    }
+
+    private async void GlanceMasterEnableToggle_Toggled(object sender, RoutedEventArgs e)
+    {
+        await RunGuardedAsync("GlanceMasterEnableToggle_Toggled", async () =>
         {
-            InstanceManagerCard.Description =
-                $"{InstanceManagerCard.Description} {Localization.T("Glance.Instances.MasterOff")}";
-        }
+            if (_isLoading || _widgetActions is null || !_widgetActions.IsHostAvailable)
+            {
+                return;
+            }
+    
+            try
+            {
+                await FlushPendingSavesAsync();
+                await _widgetActions.SetFeatureWidgetEnabled(WidgetKind.Glance, GlanceMasterEnableToggle.IsOn);
+                await RefreshInstancesAsync(_selectedWidgetId);
+            }
+            catch (Exception ex)
+            {
+                App.Log($"[GlanceSettings] Toggle glance master state failed: {ex.Message}");
+                await RefreshInstancesAsync(_selectedWidgetId);
+            }
+        });
     }
 
     private SelectionItem? SynchronizeInstanceOptions(
@@ -502,7 +524,8 @@ public sealed partial class GlanceWidgetSettingsSection : UserControl
         _isLoading = true;
         try
         {
-            SelectOption(LayoutComboBox, _settings.Layout);
+            SelectStyle(_settings.Style);
+            SelectOption(PhotoClockAlignmentComboBox, _settings.PhotoClockAlignment);
             SelectOption(BackgroundSourceComboBox, _settings.BackgroundSource);
             SelectOption(OnlineImageCategoryComboBox, _settings.OnlineImageCategory);
             SelectOption(RotationComboBox, _settings.RotationIntervalMinutes);
@@ -518,10 +541,13 @@ public sealed partial class GlanceWidgetSettingsSection : UserControl
             BackgroundImageTransparencySlider.Value = _settings.BackgroundImageTransparency;
             CalendarImageTransparencySlider.Value = _settings.CalendarImageMaterialTransparency;
             ShowChineseFestivalsToggle.IsOn = _settings.ShowChineseFestivals;
+            ShowStatutoryHolidaysToggle.IsOn = _settings.ShowStatutoryHolidays;
+            ShowTodoAgendaToggle.IsOn = _settings.ShowTodoAgenda;
             ShowPhotoControlsToggle.IsOn = _settings.ShowPhotoControls;
             UpdateDisplaySelectionSummary();
             UpdateLocalSourceState();
             UpdateBackgroundImageTransparencyState();
+            UpdateTimeScaleState();
             UpdateCalendarMaterialState();
         }
         finally
@@ -546,7 +572,27 @@ public sealed partial class GlanceWidgetSettingsSection : UserControl
         }
 
         update(_settings);
-        await store.SaveAsync(_settings);
+        await SaveSettingsToStoreAsync(store);
+    }
+
+    /// <summary>
+    /// Persists the in-memory settings through the store. A failed save
+    /// (locked data file, refused relay) must not escape into the async void
+    /// event handlers that reach this — that path crash-killed the settings
+    /// host with no log. The in-memory state stays applied; the UI keeps
+    /// reflecting what the user chose while the failure is logged for
+    /// diagnosis.
+    /// </summary>
+    private async Task SaveSettingsToStoreAsync(GlanceWidgetStore store)
+    {
+        try
+        {
+            await store.SaveAsync(_settings);
+        }
+        catch (Exception ex)
+        {
+            App.Log($"[GlanceSettings] Save failed instance={_selectedWidgetId}: {ex}");
+        }
     }
 
     private async Task FlushPendingSavesAsync()
@@ -559,25 +605,25 @@ public sealed partial class GlanceWidgetSettingsSection : UserControl
         _calendarTransparencySaveTimer.Stop();
         if (hasPendingSave && _store is { } store)
         {
-            await store.SaveAsync(_settings);
+            await SaveSettingsToStoreAsync(store);
         }
     }
 
     private async void InstanceComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        await RunGuardedAsync("instance-selection-changed", async () =>
+        await RunGuardedAsync("InstanceComboBox_SelectionChanged", async () =>
         {
             if (InstanceComboBox.SelectedItem is not SelectionItem { Value: string selectedWidgetId })
             {
                 return;
             }
-
+    
             long selectionVersion = ++_instanceSelectionVersion;
             if (string.Equals(_selectedWidgetId, selectedWidgetId, StringComparison.Ordinal))
             {
                 return;
             }
-
+    
             await _instanceSelectionGate.WaitAsync();
             try
             {
@@ -585,14 +631,18 @@ public sealed partial class GlanceWidgetSettingsSection : UserControl
                 {
                     return;
                 }
-
+    
                 await FlushPendingSavesAsync();
                 if (selectionVersion != _instanceSelectionVersion)
                 {
                     return;
                 }
-
+    
                 await LoadSelectedInstanceAsync(selectedWidgetId, selectionVersion);
+            }
+            catch (Exception ex)
+            {
+                App.Log($"[GlanceSettings] Instance selection failed: {ex}");
             }
             finally
             {
@@ -603,84 +653,112 @@ public sealed partial class GlanceWidgetSettingsSection : UserControl
 
     private async void InstanceEnabledToggle_Toggled(object sender, RoutedEventArgs e)
     {
-        await RunGuardedAsync("instance-enabled-toggled", async () =>
+        await RunGuardedAsync("InstanceEnabledToggle_Toggled", async () =>
         {
             if (_isLoading ||
                 string.IsNullOrWhiteSpace(_selectedWidgetId) ||
-                App.Current.WidgetManager is not { } manager)
+                !_widgetActions.IsHostAvailable)
             {
                 return;
             }
-
-            await manager.SetGlanceWidgetInstanceEnabledAsync(
-                _selectedWidgetId,
-                InstanceEnabledToggle.IsOn);
-            await RefreshInstancesAsync(_selectedWidgetId);
+    
+            try
+            {
+                await _widgetActions.SetGlanceWidgetInstanceEnabledAsync(
+                    _selectedWidgetId,
+                    InstanceEnabledToggle.IsOn);
+                await RefreshInstancesAsync(_selectedWidgetId);
+            }
+            catch (Exception ex)
+            {
+                App.Log($"[GlanceSettings] Toggle instance failed id={_selectedWidgetId}: {ex}");
+            }
         });
     }
 
     private async void AddInstanceButton_Click(object sender, RoutedEventArgs e)
     {
-        await RunGuardedAsync("add-instance", async () =>
+        await RunGuardedAsync("AddInstanceButton_Click", async () =>
         {
-            if (App.Current.WidgetManager is not { } manager)
+            if (!_widgetActions.IsHostAvailable)
             {
                 return;
             }
-
-            await FlushPendingSavesAsync();
-            GlanceWidgetInstanceInfo created = await manager.CreateGlanceWidgetAsync();
-            await RefreshInstancesAsync(created.Id);
+    
+            try
+            {
+                await FlushPendingSavesAsync();
+                GlanceWidgetInstanceInfo created = await _widgetActions.CreateGlanceWidgetAsync(null);
+                await RefreshInstancesAsync(created.Id);
+            }
+            catch (Exception ex)
+            {
+                App.Log($"[GlanceSettings] Create instance failed: {ex}");
+            }
         });
     }
 
     private async void LocateInstanceMenuItem_Click(object sender, RoutedEventArgs e)
     {
-        await RunGuardedAsync("locate-instance", async () =>
+        await RunGuardedAsync("LocateInstanceMenuItem_Click", async () =>
         {
-            if (!string.IsNullOrWhiteSpace(_selectedWidgetId) &&
-                App.Current.WidgetManager is { } manager)
+            try
             {
-                await manager.LocateGlanceWidgetAsync(_selectedWidgetId);
+                if (!string.IsNullOrWhiteSpace(_selectedWidgetId) &&
+                    _widgetActions.IsHostAvailable)
+                {
+                    await _widgetActions.LocateGlanceWidgetAsync(_selectedWidgetId);
+                }
+            }
+            catch (Exception ex)
+            {
+                App.Log($"[GlanceSettings] Locate instance failed id={_selectedWidgetId}: {ex}");
             }
         });
     }
 
     private async void DuplicateInstanceMenuItem_Click(object sender, RoutedEventArgs e)
     {
-        await RunGuardedAsync("duplicate-instance", async () =>
+        await RunGuardedAsync("DuplicateInstanceMenuItem_Click", async () =>
         {
             if (string.IsNullOrWhiteSpace(_selectedWidgetId) ||
-                App.Current.WidgetManager is not { } manager)
+                !_widgetActions.IsHostAvailable)
             {
                 return;
             }
-
-            await FlushPendingSavesAsync();
-            GlanceWidgetInstanceInfo created = await manager.CreateGlanceWidgetAsync(_selectedWidgetId);
-            await RefreshInstancesAsync(created.Id);
+    
+            try
+            {
+                await FlushPendingSavesAsync();
+                GlanceWidgetInstanceInfo created = await _widgetActions.CreateGlanceWidgetAsync(_selectedWidgetId);
+                await RefreshInstancesAsync(created.Id);
+            }
+            catch (Exception ex)
+            {
+                App.Log($"[GlanceSettings] Duplicate instance failed id={_selectedWidgetId}: {ex}");
+            }
         });
     }
 
     private async void RenameInstanceMenuItem_Click(object sender, RoutedEventArgs e)
     {
-        await RunGuardedAsync("rename-instance", async () =>
+        await RunGuardedAsync("RenameInstanceMenuItem_Click", async () =>
         {
             if (string.IsNullOrWhiteSpace(_selectedWidgetId) ||
-                App.Current.WidgetManager is not { } manager ||
+                !_widgetActions.IsHostAvailable ||
                 XamlRoot is null)
             {
                 return;
             }
-
-            GlanceWidgetInstanceInfo? selected = manager.GetGlanceWidgetInstances()
+    
+            GlanceWidgetInstanceInfo? selected = _widgetActions.GetGlanceWidgetInstances()
                 .FirstOrDefault(instance =>
                     string.Equals(instance.Id, _selectedWidgetId, StringComparison.Ordinal));
             if (selected is null)
             {
                 return;
             }
-
+    
             var nameBox = new TextBox
             {
                 Text = selected.Name,
@@ -691,6 +769,7 @@ public sealed partial class GlanceWidgetSettingsSection : UserControl
             var dialog = new ContentDialog
             {
                 XamlRoot = XamlRoot,
+                RequestedTheme = NeutralInteractionBrush.ResolveEffectiveElementTheme(this),
                 Title = Localization.T("Glance.Instances.RenameTitle"),
                 Content = nameBox,
                 PrimaryButtonText = Localization.T("Common.Save"),
@@ -702,34 +781,42 @@ public sealed partial class GlanceWidgetSettingsSection : UserControl
             {
                 return;
             }
-
-            await manager.RenameWidgetAsync(selected.Id, nameBox.Text);
-            await RefreshInstancesAsync(selected.Id);
+    
+            try
+            {
+                await _widgetActions.RenameWidgetAsync(selected.Id, nameBox.Text);
+                await RefreshInstancesAsync(selected.Id);
+            }
+            catch (Exception ex)
+            {
+                App.Log($"[GlanceSettings] Rename instance failed id={selected.Id}: {ex}");
+            }
         });
     }
 
     private async void DeleteInstanceMenuItem_Click(object sender, RoutedEventArgs e)
     {
-        await RunGuardedAsync("delete-instance", async () =>
+        await RunGuardedAsync("DeleteInstanceMenuItem_Click", async () =>
         {
             if (string.IsNullOrWhiteSpace(_selectedWidgetId) ||
-                App.Current.WidgetManager is not { } manager ||
+                !_widgetActions.IsHostAvailable ||
                 XamlRoot is null)
             {
                 return;
             }
-
-            GlanceWidgetInstanceInfo? selected = manager.GetGlanceWidgetInstances()
+    
+            GlanceWidgetInstanceInfo? selected = _widgetActions.GetGlanceWidgetInstances()
                 .FirstOrDefault(instance =>
                     string.Equals(instance.Id, _selectedWidgetId, StringComparison.Ordinal));
             if (selected is null)
             {
                 return;
             }
-
+    
             var dialog = new ContentDialog
             {
                 XamlRoot = XamlRoot,
+                RequestedTheme = NeutralInteractionBrush.ResolveEffectiveElementTheme(this),
                 Title = Localization.Format("Glance.Instances.DeleteTitle", selected.Name),
                 Content = new TextBlock
                 {
@@ -744,97 +831,130 @@ public sealed partial class GlanceWidgetSettingsSection : UserControl
             {
                 return;
             }
-
-            await FlushPendingSavesAsync();
-            await manager.RemoveGlanceWidgetAsync(selected.Id);
-            _selectedWidgetId = null;
-            await RefreshInstancesAsync(null);
+    
+            try
+            {
+                await FlushPendingSavesAsync();
+                await _widgetActions.RemoveGlanceWidgetAsync(selected.Id);
+                _selectedWidgetId = null;
+                await RefreshInstancesAsync(null);
+            }
+            catch (Exception ex)
+            {
+                App.Log($"[GlanceSettings] Delete instance failed id={selected.Id}: {ex}");
+            }
         });
     }
 
-    private void DisplayContentDropDown_Click(object sender, RoutedEventArgs e)
+    private void DisplayContentCheckBox_Click(object sender, RoutedEventArgs e)
     {
-        if (sender is not DropDownButton button)
+        if (_isLoading || sender is not CheckBox { Tag: string option })
         {
             return;
         }
 
-        SettingsMultiSelectMenu.Show(
-            button,
-            DisplayOptions,
-            GetDisplayOptionLabel,
-            IsDisplayOptionSelected,
-            _ => true,
-            ToggleDisplayOption);
+        ToggleDisplayOption(option);
     }
 
     private async void ToggleDisplayOption(string option)
     {
-        await RunGuardedAsync("toggle-display-option", async () =>
+        await RunGuardedAsync("ToggleDisplayOption", async () =>
         {
-            GlanceDisplayElement? element = option switch
+            try
             {
-                "Time" => GlanceDisplayElement.Time,
-                "Date" => GlanceDisplayElement.Date,
-                "Year" => GlanceDisplayElement.Year,
-                "Weekday" => GlanceDisplayElement.Weekday,
-                "Calendar" => GlanceDisplayElement.Calendar,
-                _ => null
-            };
-            if (element is null)
-            {
-                return;
+                GlanceDisplayElement? element = option switch
+                {
+                    "Time" => GlanceDisplayElement.Time,
+                    "Seconds" => GlanceDisplayElement.Seconds,
+                    "Date" => GlanceDisplayElement.Date,
+                    "Year" => GlanceDisplayElement.Year,
+                    "Weekday" => GlanceDisplayElement.Weekday,
+                    _ => null
+                };
+                if (element is null)
+                {
+                    return;
+                }
+    
+                bool isVisible = GlanceWidgetSettingsPolicy.IsDisplayElementVisible(
+                    _settings,
+                    element.Value);
+                GlanceWidgetSettingsPolicy.SetDisplayElement(
+                    _settings,
+                    element.Value,
+                    !isVisible);
+    
+                UpdateDisplaySelectionSummary();
+                if (_store is { } store)
+                {
+                    await SaveSettingsToStoreAsync(store);
+                }
             }
-
-            bool isVisible = GlanceWidgetSettingsPolicy.IsDisplayElementVisible(
-                _settings,
-                element.Value);
-            GlanceWidgetSettingsPolicy.SetDisplayElement(
-                _settings,
-                element.Value,
-                !isVisible);
-
-            SynchronizeLayoutSelection();
-            UpdateDisplaySelectionSummary();
-            UpdateCalendarMaterialState();
-            if (_store is { } store)
+            catch (Exception ex)
             {
-                await store.SaveAsync(_settings);
+                App.Log($"[GlanceSettings] ToggleDisplayOption failed: {ex}");
             }
         });
     }
 
-    private async void LayoutComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    private async void StyleGallery_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        await RunGuardedAsync("layout-selection-changed", async () =>
+        await RunGuardedAsync("StyleGallery_SelectionChanged", async () =>
         {
-            if (LayoutComboBox.SelectedItem is SelectionItem { Value: GlanceLayoutMode layout })
+            if (StyleGallery.SelectedItem is GridViewItem { Tag: GlanceStyle style } &&
+                style != _settings.Style)
             {
-                await SaveAsync(settings =>
-                    GlanceWidgetSettingsPolicy.SetLayout(settings, layout));
-                UpdateDisplaySelectionSummary();
+                await SaveAsync(settings => GlanceWidgetSettingsPolicy.SetStyle(settings, style));
                 UpdateCalendarMaterialState();
             }
         });
     }
 
-    private void SynchronizeLayoutSelection()
+    private async void PhotoClockAlignmentComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        bool wasLoading = _isLoading;
-        _isLoading = true;
-        try
+        await RunGuardedAsync("PhotoClockAlignmentComboBox_SelectionChanged", async () =>
         {
-            SelectOption(LayoutComboBox, _settings.Layout);
-        }
-        finally
+            if (PhotoClockAlignmentComboBox.SelectedItem is SelectionItem { Value: GlancePhotoClockAlignment alignment } &&
+                alignment != _settings.PhotoClockAlignment)
+            {
+                await SaveAsync(settings => GlanceWidgetSettingsPolicy.SetPhotoClockAlignment(settings, alignment));
+            }
+        });
+    }
+
+    private async void ShowStatutoryHolidaysToggle_Toggled(object sender, RoutedEventArgs e)
+        => await SaveAsync(settings => settings.ShowStatutoryHolidays = ShowStatutoryHolidaysToggle.IsOn);
+
+    private async void ShowTodoAgendaToggle_Toggled(object sender, RoutedEventArgs e)
+        => await SaveAsync(settings => settings.ShowTodoAgenda = ShowTodoAgendaToggle.IsOn);
+
+    private void SelectStyle(GlanceStyle style)
+    {
+        StyleGallery.SelectedItem = StyleGallery.Items
+            .OfType<GridViewItem>()
+            .FirstOrDefault(item => item.Tag is GlanceStyle value && value == style);
+    }
+
+    private void PopulateStyleGallery()
+    {
+        StyleGallery.Items.Clear();
+        foreach (GlanceStyle style in GlanceStylePreviewFactory.Styles)
         {
-            _isLoading = wasLoading;
+            string label = Localization.T(GlanceStylePreviewFactory.GetTextKey(style));
+            var item = new GridViewItem
+            {
+                Tag = style,
+                Margin = new Thickness(0, 0, 8, 8),
+                Content = GlanceStylePreviewFactory.Create(style, label)
+            };
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(item, label);
+            StyleGallery.Items.Add(item);
         }
     }
 
     private async void CalendarMaterialComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        await RunGuardedAsync("calendar-material-changed", async () =>
+        await RunGuardedAsync("CalendarMaterialComboBox_SelectionChanged", async () =>
         {
             if (CalendarMaterialComboBox.SelectedItem is SelectionItem { Value: GlanceCalendarMaterialMode mode })
             {
@@ -846,7 +966,7 @@ public sealed partial class GlanceWidgetSettingsSection : UserControl
 
     private async void TraditionalCalendarComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        await RunGuardedAsync("traditional-calendar-changed", async () =>
+        await RunGuardedAsync("TraditionalCalendarComboBox_SelectionChanged", async () =>
         {
             if (TraditionalCalendarComboBox.SelectedItem is SelectionItem { Value: GlanceTraditionalCalendarMode mode })
             {
@@ -857,15 +977,11 @@ public sealed partial class GlanceWidgetSettingsSection : UserControl
     }
 
     private async void ShowChineseFestivalsToggle_Toggled(object sender, RoutedEventArgs e)
-    {
-        await RunGuardedAsync(
-            "chinese-festivals-toggled",
-            () => SaveAsync(settings => settings.ShowChineseFestivals = ShowChineseFestivalsToggle.IsOn));
-    }
+        => await SaveAsync(settings => settings.ShowChineseFestivals = ShowChineseFestivalsToggle.IsOn);
 
     private async void BackgroundSourceComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        await RunGuardedAsync("background-source-changed", async () =>
+        await RunGuardedAsync("BackgroundSourceComboBox_SelectionChanged", async () =>
         {
             if (BackgroundSourceComboBox.SelectedItem is SelectionItem { Value: GlanceBackgroundSource source })
             {
@@ -877,7 +993,7 @@ public sealed partial class GlanceWidgetSettingsSection : UserControl
 
     private async void OnlineImageCategoryComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        await RunGuardedAsync("online-category-changed", async () =>
+        await RunGuardedAsync("OnlineImageCategoryComboBox_SelectionChanged", async () =>
         {
             if (OnlineImageCategoryComboBox.SelectedItem is SelectionItem { Value: GlanceOnlineImageCategory category })
             {
@@ -888,7 +1004,7 @@ public sealed partial class GlanceWidgetSettingsSection : UserControl
 
     private async void RotationComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        await RunGuardedAsync("rotation-changed", async () =>
+        await RunGuardedAsync("RotationComboBox_SelectionChanged", async () =>
         {
             if (RotationComboBox.SelectedItem is SelectionItem { Value: double minutes })
             {
@@ -899,18 +1015,19 @@ public sealed partial class GlanceWidgetSettingsSection : UserControl
 
     private async void TransitionComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        await RunGuardedAsync("transition-changed", async () =>
+        await RunGuardedAsync("TransitionComboBox_SelectionChanged", async () =>
         {
             if (TransitionComboBox.SelectedItem is SelectionItem { Value: GlanceTransitionMode transition })
             {
                 await SaveAsync(settings => settings.Transition = transition);
+                UpdateCalendarMaterialState();
             }
         });
     }
 
     private async void SpeedComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        await RunGuardedAsync("transition-speed-changed", async () =>
+        await RunGuardedAsync("SpeedComboBox_SelectionChanged", async () =>
         {
             if (SpeedComboBox.SelectedItem is SelectionItem { Value: GlanceTransitionSpeed speed })
             {
@@ -921,7 +1038,7 @@ public sealed partial class GlanceWidgetSettingsSection : UserControl
 
     private async void ReadabilityComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        await RunGuardedAsync("readability-changed", async () =>
+        await RunGuardedAsync("ReadabilityComboBox_SelectionChanged", async () =>
         {
             if (ReadabilityComboBox.SelectedItem is SelectionItem { Value: GlanceReadabilityMode readability })
             {
@@ -947,12 +1064,13 @@ public sealed partial class GlanceWidgetSettingsSection : UserControl
 
     private async void ImageTransparencySaveTimer_Tick(object? sender, object e)
     {
-        await RunGuardedAsync("image-transparency-save-tick", async () =>
+        await RunGuardedAsync("ImageTransparencySaveTimer_Tick", async () =>
         {
             _imageTransparencySaveTimer.Stop();
             if (_store is { } store)
             {
-                await store.SaveAsync(_settings);
+                try { await SaveSettingsToStoreAsync(store); }
+                catch (Exception ex) { App.Log($"[GlanceSettings] Save image transparency failed: {ex.Message}"); }
             }
         });
     }
@@ -974,19 +1092,20 @@ public sealed partial class GlanceWidgetSettingsSection : UserControl
 
     private async void CalendarTransparencySaveTimer_Tick(object? sender, object e)
     {
-        await RunGuardedAsync("calendar-transparency-save-tick", async () =>
+        await RunGuardedAsync("CalendarTransparencySaveTimer_Tick", async () =>
         {
             _calendarTransparencySaveTimer.Stop();
             if (_store is { } store)
             {
-                await store.SaveAsync(_settings);
+                try { await SaveSettingsToStoreAsync(store); }
+                catch (Exception ex) { App.Log($"[GlanceSettings] Save calendar transparency failed: {ex.Message}"); }
             }
         });
     }
 
     private async void FontComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        await RunGuardedAsync("font-changed", async () =>
+        await RunGuardedAsync("FontComboBox_SelectionChanged", async () =>
         {
             if (FontComboBox.SelectedItem is SelectionItem { Value: string font })
             {
@@ -999,7 +1118,7 @@ public sealed partial class GlanceWidgetSettingsSection : UserControl
         object sender,
         SelectionChangedEventArgs e)
     {
-        await RunGuardedAsync("time-format-changed", async () =>
+        await RunGuardedAsync("TimeFormatComboBox_SelectionChanged", async () =>
         {
             if (TimeFormatComboBox.SelectedItem is SelectionItem
                 {
@@ -1012,18 +1131,10 @@ public sealed partial class GlanceWidgetSettingsSection : UserControl
     }
 
     private async void RandomOrderToggle_Toggled(object sender, RoutedEventArgs e)
-    {
-        await RunGuardedAsync(
-            "random-order-toggled",
-            () => SaveAsync(settings => settings.RandomOrder = RandomOrderToggle.IsOn));
-    }
+        => await SaveAsync(settings => settings.RandomOrder = RandomOrderToggle.IsOn);
 
     private async void ShowPhotoControlsToggle_Toggled(object sender, RoutedEventArgs e)
-    {
-        await RunGuardedAsync(
-            "photo-controls-toggled",
-            () => SaveAsync(settings => settings.ShowPhotoControls = ShowPhotoControlsToggle.IsOn));
-    }
+        => await SaveAsync(settings => settings.ShowPhotoControls = ShowPhotoControlsToggle.IsOn);
 
     private void TimeScaleSlider_ValueChanged(object sender, RangeBaseValueChangedEventArgs e)
     {
@@ -1033,25 +1144,27 @@ public sealed partial class GlanceWidgetSettingsSection : UserControl
         }
 
         _settings.TimeScale = e.NewValue;
+        UpdateTimeScaleState();
         _scaleSaveTimer.Stop();
         _scaleSaveTimer.Start();
     }
 
     private async void ScaleSaveTimer_Tick(object? sender, object e)
     {
-        await RunGuardedAsync("scale-save-tick", async () =>
+        await RunGuardedAsync("ScaleSaveTimer_Tick", async () =>
         {
             _scaleSaveTimer.Stop();
             if (_store is { } store)
             {
-                await store.SaveAsync(_settings);
+                try { await SaveSettingsToStoreAsync(store); }
+                catch (Exception ex) { App.Log($"[GlanceSettings] Save scale failed: {ex.Message}"); }
             }
         });
     }
 
     private async void ChooseFilesButton_Click(object sender, RoutedEventArgs e)
     {
-        await RunGuardedAsync("choose-files", async () =>
+        await RunGuardedAsync("ChooseFilesButton_Click", async () =>
         {
             IReadOnlyList<string> files =
                 await FileOpenPickerService.PickMultipleFilesAsync(
@@ -1062,67 +1175,131 @@ public sealed partial class GlanceWidgetSettingsSection : UserControl
             {
                 return;
             }
-
+    
             GlanceWidgetSettingsPolicy.SetLocalImageFiles(_settings, files);
             if (_store is not { } store)
             {
                 return;
             }
-
-            await store.SaveAsync(_settings);
+    
+            await SaveSettingsToStoreAsync(store);
             ApplySettingsToControls();
         });
     }
 
     private async void ChooseFolderButton_Click(object sender, RoutedEventArgs e)
     {
-        await RunGuardedAsync("choose-folder", async () =>
+        await RunGuardedAsync("ChooseFolderButton_Click", async () =>
         {
             string? folder = await FolderPickerService.PickFolderAsync(_ownerWindow);
             if (string.IsNullOrWhiteSpace(folder))
             {
                 return;
             }
-
+    
             _settings.BackgroundSource = GlanceBackgroundSource.LocalFolder;
             _settings.LocalFolderPath = folder;
             if (_store is not { } store)
             {
                 return;
             }
-
-            await store.SaveAsync(_settings);
+    
+            await SaveSettingsToStoreAsync(store);
             ApplySettingsToControls();
         });
     }
 
     private async void ClearLocalSourceButton_Click(object sender, RoutedEventArgs e)
     {
-        await RunGuardedAsync("clear-local-source", async () =>
+        await RunGuardedAsync("ClearLocalSourceButton_Click", async () =>
         {
             GlanceWidgetSettingsPolicy.ClearLocalSource(_settings);
-
+    
             if (_store is not { } store)
             {
                 return;
             }
-
-            await store.SaveAsync(_settings);
+    
+            await SaveSettingsToStoreAsync(store);
             ApplySettingsToControls();
         });
     }
 
     private async void ClearCacheButton_Click(object sender, RoutedEventArgs e)
     {
-        await RunGuardedAsync("clear-cache", async () =>
+        await RunGuardedAsync("ClearCacheButton_Click", async () =>
         {
-            await _imageService.ClearCacheAsync();
-            UpdateCacheSize();
+            try
+            {
+                await _imageService.ClearCacheAsync();
+                UpdateCacheSize();
+            }
+            catch (Exception ex)
+            {
+                App.Log($"[GlanceSettings] Clear image cache failed: {ex}");
+            }
+        });
+    }
+
+    private async void ResetGlanceButton_Click(object sender, RoutedEventArgs e)
+    {
+        await RunGuardedAsync("ResetGlanceButton_Click", async () =>
+        {
+            if (_widgetActions is null || !_widgetActions.IsHostAvailable || XamlRoot is null)
+            {
+                return;
+            }
+    
+            var dialog = new ContentDialog
+            {
+                XamlRoot = XamlRoot,
+                RequestedTheme = NeutralInteractionBrush.ResolveEffectiveElementTheme(this),
+                Title = Localization.Format(
+                    "Settings.FeatureWidgets.ResetDialogTitle",
+                    Localization.T("Glance.Title")),
+                Content = new TextBlock
+                {
+                    Text = Localization.T("Settings.FeatureWidgets.ResetDialogBody"),
+                    TextWrapping = TextWrapping.Wrap
+                },
+                PrimaryButtonText = Localization.T("Settings.FeatureWidgets.ResetConfirm"),
+                CloseButtonText = Localization.T("Common.Cancel"),
+                DefaultButton = ContentDialogButton.Close
+            };
+    
+            if (await dialog.ShowAsync() != ContentDialogResult.Primary)
+            {
+                return;
+            }
+    
+            ResetGlanceButton.IsEnabled = false;
+            try
+            {
+                await FlushPendingSavesAsync();
+                await _widgetActions.ResetFeatureWidgetAsync(WidgetKind.Glance);
+                ResetGlanceRequested?.Invoke(this, EventArgs.Empty);
+                _selectedWidgetId = null;
+                await RefreshInstancesAsync(null);
+            }
+            catch (Exception ex)
+            {
+                App.Log($"[GlanceSettings] Reset glance widgets failed: {ex}");
+            }
+            finally
+            {
+                ResetGlanceButton.IsEnabled = _widgetActions.IsHostAvailable;
+            }
         });
     }
 
     private void UpdateLocalSourceState()
     {
+        bool canRotate = _settings.BackgroundSource != GlanceBackgroundSource.Bing;
+        RotationCard.IsEnabled = canRotate;
+        RotationComboBox.IsEnabled = canRotate;
+        RandomOrderCard.IsEnabled = canRotate;
+        RandomOrderToggle.IsEnabled = canRotate;
+
         OnlineImageCategoryCard.Visibility = _settings.BackgroundSource == GlanceBackgroundSource.Online
             ? Visibility.Visible
             : Visibility.Collapsed;
@@ -1130,6 +1307,9 @@ public sealed partial class GlanceWidgetSettingsSection : UserControl
             GlanceBackgroundSource.LocalFiles or GlanceBackgroundSource.LocalFolder
                 ? Visibility.Visible
                 : Visibility.Collapsed;
+        LocalSourceCard.Header = _settings.BackgroundSource == GlanceBackgroundSource.LocalFolder
+            ? Localization.T("Glance.Background.Folder")
+            : Localization.T("Glance.Background.Files");
         ChooseFilesButton.Visibility = _settings.BackgroundSource == GlanceBackgroundSource.LocalFiles
             ? Visibility.Visible
             : Visibility.Collapsed;
@@ -1154,22 +1334,45 @@ public sealed partial class GlanceWidgetSettingsSection : UserControl
         };
     }
 
+    /// <summary>
+    /// Shows only the options the selected style can use: alignment for the
+    /// photo clock, panel material for styles drawn on a material surface,
+    /// festivals for the Chinese lunar calendar, holidays for zh-Hans.
+    /// </summary>
     private void UpdateCalendarMaterialState()
     {
-        bool calendarVisible = _settings.Layout == GlanceLayoutMode.Calendar && _settings.ShowCalendar;
-        TraditionalCalendarCard.Visibility = calendarVisible ? Visibility.Visible : Visibility.Collapsed;
+        PhotoClockAlignmentCard.Visibility = _settings.Style == GlanceStyle.PhotoClock
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+        bool usesMaterialSurface = _settings.Style is GlanceStyle.MonthCalendar or GlanceStyle.WeekStrip;
         bool chineseLunarSelected = _traditionalCalendarService.ResolveMode(
             _settings.TraditionalCalendarMode,
             Localization.CurrentCultureName) == GlanceTraditionalCalendarMode.ChineseLunar;
-        ChineseFestivalCard.Visibility = calendarVisible && chineseLunarSelected
+        ChineseFestivalCard.Visibility = chineseLunarSelected
             ? Visibility.Visible
             : Visibility.Collapsed;
-        CalendarMaterialCard.Visibility = calendarVisible ? Visibility.Visible : Visibility.Collapsed;
-        CalendarImageTransparencyCard.Visibility = calendarVisible &&
+        StatutoryHolidaysCard.Visibility = GlanceHolidayMarkService.IsApplicable(ResolveCulture())
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+        TransitionSpeedCard.IsEnabled = _settings.Transition != GlanceTransitionMode.None;
+        CalendarMaterialCard.Visibility = usesMaterialSurface ? Visibility.Visible : Visibility.Collapsed;
+        CalendarImageTransparencyCard.Visibility = usesMaterialSurface &&
             _settings.CalendarMaterialMode == GlanceCalendarMaterialMode.FollowImage
                 ? Visibility.Visible
                 : Visibility.Collapsed;
         CalendarImageTransparencyValue.Text = $"{Math.Round(_settings.CalendarImageMaterialTransparency * 100):0}%";
+    }
+
+    private CultureInfo ResolveCulture()
+    {
+        try
+        {
+            return CultureInfo.GetCultureInfo(Localization.CurrentCultureName);
+        }
+        catch
+        {
+            return CultureInfo.CurrentCulture;
+        }
     }
 
     private void UpdateBackgroundImageTransparencyState()
@@ -1178,38 +1381,20 @@ public sealed partial class GlanceWidgetSettingsSection : UserControl
             $"{Math.Round(_settings.BackgroundImageTransparency * 100):0}%";
     }
 
-    private void UpdateDisplaySelectionSummary()
+    private void UpdateTimeScaleState()
     {
-        var selected = new List<string>(5);
-        if (_settings.ShowTime) selected.Add(Localization.T("Glance.Display.Time"));
-        if (_settings.ShowDate) selected.Add(Localization.T("Glance.Display.Date"));
-        if (_settings.ShowYear) selected.Add(Localization.T("Glance.Display.Year"));
-        if (_settings.ShowWeekday) selected.Add(Localization.T("Glance.Display.Weekday"));
-        if (_settings.ShowCalendar) selected.Add(Localization.T("Glance.Display.Calendar"));
-        DisplayContentDropDownButton.Content = selected.Count == 0
-            ? Localization.T("Glance.Display.PhotoOnly")
-            : string.Join(Localization.T("Glance.Display.Separator"), selected);
+        TimeScaleValueText.Text =
+            $"{Math.Round(_settings.TimeScale * 100):0}%";
     }
 
-    private string GetDisplayOptionLabel(string option) => option switch
+    private void UpdateDisplaySelectionSummary()
     {
-        "Time" => Localization.T("Glance.Display.Time"),
-        "Date" => Localization.T("Glance.Display.Date"),
-        "Year" => Localization.T("Glance.Display.Year"),
-        "Weekday" => Localization.T("Glance.Display.Weekday"),
-        "Calendar" => Localization.T("Glance.Display.Calendar"),
-        _ => option
-    };
-
-    private bool IsDisplayOptionSelected(string option) => option switch
-    {
-        "Time" => _settings.ShowTime,
-        "Date" => _settings.ShowDate,
-        "Year" => _settings.ShowYear,
-        "Weekday" => _settings.ShowWeekday,
-        "Calendar" => _settings.ShowCalendar,
-        _ => false
-    };
+        ShowTimeCheckBox.IsChecked = _settings.ShowTime;
+        ShowSecondsCheckBox.IsChecked = _settings.ShowTime && _settings.ShowSeconds;
+        ShowDateCheckBox.IsChecked = _settings.ShowDate;
+        ShowYearCheckBox.IsChecked = _settings.ShowYear;
+        ShowWeekdayCheckBox.IsChecked = _settings.ShowWeekday;
+    }
 
     private void UpdateCacheSize()
     {

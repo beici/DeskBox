@@ -19,6 +19,9 @@ internal sealed class WidgetStackSettingsSnapshot
     private readonly string? _nameOverridesInput;
     private readonly string? _stackOrderInput;
     private readonly string? _memberOverridesInput;
+    private readonly string? _subfolderSortOverridesInput;
+    private readonly string? _subfolderDisplayOrdersInput;
+    private readonly string? _subfolderManualItemOrdersInput;
     private readonly RawCustomRule?[] _customRuleInputs;
     private readonly EffectiveCustomRule[] _customRules;
     private readonly MemberOverride[] _normalizedMemberOverrides;
@@ -45,6 +48,12 @@ internal sealed class WidgetStackSettingsSnapshot
         _nameOverridesInput = ReadMetadata(config, WidgetFileStackSettings.StackNameOverridesMetadataKey);
         _stackOrderInput = ReadMetadata(config, WidgetFileStackSettings.StackOrderMetadataKey);
         _memberOverridesInput = ReadMetadata(config, WidgetFileStackSettings.StackMemberOverridesMetadataKey);
+        _subfolderSortOverridesInput = ReadMetadata(config, WidgetFileStackSettings.SubfolderSortOverridesMetadataKey);
+        SubfolderSortOverrides = WidgetFileStackSettings.GetSubfolderSortOverrides(config);
+        _subfolderDisplayOrdersInput = ReadMetadata(config, WidgetFileStackSettings.SubfolderDisplayOrdersMetadataKey);
+        SubfolderDisplayOrders = WidgetFileStackSettings.GetSubfolderDisplayOrders(config);
+        _subfolderManualItemOrdersInput = ReadMetadata(config, WidgetFileStackSettings.SubfolderManualItemOrdersMetadataKey);
+        SubfolderManualItemOrders = WidgetFileStackSettings.GetSubfolderManualItemOrders(config);
         DisabledStacks = WidgetFileStackSettings.GetDisabledStacks(config);
         NameOverrides = WidgetFileStackSettings.GetStackNameOverrides(config);
         StackOrder = WidgetFileStackSettings.GetStackOrder(config);
@@ -82,6 +91,12 @@ internal sealed class WidgetStackSettingsSnapshot
     internal List<string> StackOrder { get; }
     internal Dictionary<string, List<string>> MemberOverrides { get; }
 
+    internal Dictionary<string, WidgetFolderSortOverride> SubfolderSortOverrides { get; }
+
+    internal Dictionary<string, List<string>> SubfolderDisplayOrders { get; }
+
+    internal Dictionary<string, List<string>> SubfolderManualItemOrders { get; }
+
     internal bool UsesAutomaticDateGrouping => Enabled && AutoStacking &&
         GroupBy is SettingsService.FileStackGroupByDateAdded or SettingsService.FileStackGroupByDateModified;
 
@@ -116,6 +131,9 @@ internal sealed class WidgetStackSettingsSnapshot
             OpenMode != (openModeOverride ?? SettingsService.NormalizeFileStackOpenMode(settings.FileWidget.FileStackOpenMode)) ||
             FollowsGlobalFlags != GetFollowsGlobalFlags(
                 enabledOverride, groupByOverride, thresholdOverride, orderByOverride, openModeOverride) ||
+            !string.Equals(_subfolderSortOverridesInput, ReadMetadata(config, WidgetFileStackSettings.SubfolderSortOverridesMetadataKey), StringComparison.Ordinal) ||
+            !string.Equals(_subfolderDisplayOrdersInput, ReadMetadata(config, WidgetFileStackSettings.SubfolderDisplayOrdersMetadataKey), StringComparison.Ordinal) ||
+            !string.Equals(_subfolderManualItemOrdersInput, ReadMetadata(config, WidgetFileStackSettings.SubfolderManualItemOrdersMetadataKey), StringComparison.Ordinal) ||
             AutoStacking != settings.FileWidget.FileStackAutoStacking ||
             !string.Equals(_disabledStacksInput, ReadMetadata(config, WidgetFileStackSettings.DisabledStacksMetadataKey), StringComparison.Ordinal) ||
             !string.Equals(_nameOverridesInput, ReadMetadata(config, WidgetFileStackSettings.StackNameOverridesMetadataKey), StringComparison.Ordinal) ||
@@ -145,6 +163,9 @@ internal sealed class WidgetStackSettingsSnapshot
 
         if (AutoStacking != other.AutoStacking ||
             OpenMode != other.OpenMode ||
+            !SubfolderSortOverridesEqual(SubfolderSortOverrides, other.SubfolderSortOverrides) ||
+            !FolderOrdersEqual(SubfolderDisplayOrders, other.SubfolderDisplayOrders, StringComparer.Ordinal) ||
+            !FolderOrdersEqual(SubfolderManualItemOrders, other.SubfolderManualItemOrders, StringComparer.OrdinalIgnoreCase) ||
             !DisabledStacks.SetEquals(other.DisabledStacks) ||
             !NameOverridesEqual(NameOverrides, other.NameOverrides) ||
             !StackOrder.SequenceEqual(other.StackOrder, StringComparer.Ordinal) ||
@@ -361,6 +382,16 @@ internal sealed class WidgetStackSettingsSnapshot
 
         return true;
     }
+
+    private static bool SubfolderSortOverridesEqual(
+        Dictionary<string, WidgetFolderSortOverride> left, Dictionary<string, WidgetFolderSortOverride> right) =>
+        left.Count == right.Count && left.All(entry =>
+            right.TryGetValue(entry.Key, out var value) && entry.Value == value);
+
+    private static bool FolderOrdersEqual(
+        Dictionary<string, List<string>> left, Dictionary<string, List<string>> right, StringComparer comparer) =>
+        left.Count == right.Count && left.All(entry =>
+            right.TryGetValue(entry.Key, out var value) && entry.Value.SequenceEqual(value, comparer));
 
     private sealed record MemberOverride(string Key, string[] Paths);
     private sealed record RawCustomRule(string? Id, string? Name, string[]? Extensions);

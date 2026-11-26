@@ -2,11 +2,12 @@
 
 ## What this repo is
 
-DeskBox is a free, open-source Windows desktop organizer with native-feeling WinUI 3 widgets (file organizer, todos, quick capture, search, weather, music). Stack: C# / WinUI 3, .NET 10 Native AOT, Windows App SDK 2.5, and a Rust native Shell layer; targets Windows 10 21H2+ on x64 and ARM64. Solo-maintained; external PRs are not accepted (see CONTRIBUTING.md).
+DeskBox is a free, open-source Windows desktop organizer with native-feeling WinUI 3 widgets (file organizer, todos, quick capture, search, weather, music). Stack: C# / WinUI 3, .NET 10 Native AOT, Windows App SDK 2.7, and a Rust native Shell layer; targets Windows 10 21H2+ on x64 and ARM64. Solo-maintained; external PRs are not accepted (see CONTRIBUTING.md).
 
 - `src/DeskBox` — the WinUI 3 application: `Views/`, `ViewModels/`, `Controls/` (incl. `WidgetContents/`), `Services/`, `Models/`, `Contracts/`, `Helpers/`, `Strings/`, `Assets/`.
+- `src/DeskBox.Abstractions` — shared widget contracts and wire models; the app references this assembly without duplicate app-side declarations.
 - `src/DeskBox.Updater` — direct-release updater helper.
-- `native/` — Rust workspace: `deskbox-native` (production `deskbox_native.dll`), `deskbox-thumbnail-proxy`, and a test-only audio fixture.
+- `native/` — Rust workspace: `deskbox-native` (production `deskbox_native.dll`), `deskbox-thumbnail-proxy`, a test-only audio fixture, and the separate sandboxed QuickJS-NG C module.
 - `tests/DeskBox.Tests` — service, policy, and AOT contract tests.
 - `scripts/` — build, publish, audit, and memory-measurement PowerShell scripts; `installer/` — x64/ARM64 Inno Setup scripts.
 - `docs/architecture/current_architecture.md` — the current-state architecture handoff; read before touching widget architecture.
@@ -26,14 +27,14 @@ DeskBox is a free, open-source Windows desktop organizer with native-feeling Win
 
 ## Native AOT and Rust constraints
 
-- The app project enforces `PublishAot=true`; AOT publishing additionally requires `-p:DeskBoxRustNative=true` (the build fails otherwise), because `deskbox_native.dll` owns the shortcut, Explorer-shell launch, Quick Access, music-volume, and exact Recycle Bin recovery paths.
+- Retail Native AOT publishing sets `PublishAot=true` and requires `-p:DeskBoxRustNative=true` (the build fails otherwise), because `deskbox_native.dll` owns the shortcut, Explorer-shell launch, Quick Access, music-volume, and exact Recycle Bin recovery paths.
 - Ordinary JIT (non-AOT) Debug runs keep the established C# implementations as the default oracle; the Rust layer is exercised by AOT builds and the `scripts/run-aot-*.ps1` smoke scripts, with matching `App.Aot*.cs` smoke partials in the app project.
 - The production Rust module is frozen at ABI 2, capability mask 511, ten exports; panic must never cross the C ABI. Contracts: `docs/architecture/*-native-abi-*.md` and `native/README.md`.
 
 ## Architecture boundaries
 
 - New feature widgets must follow the shared content-window path: `WidgetKind -> WidgetRegistry -> WidgetContentDescriptor -> WidgetContentFactory / IWidgetContentProvider -> IWidgetContent -> ContentWidgetWindow -> WidgetManager`. QuickCapture also runs through this unified host; the legacy `WidgetWindow` and dedicated `QuickCaptureWidgetWindow` hosts are removed.
-- Widget kinds are `File`, `QuickCapture`, `Weather`, `Todo`, `Music`, `Search`, `Glance`, `Pomodoro` (plus planned `Tags`/`SystemMonitor` placeholders). Do not reintroduce the legacy `Productivity` kind into active creation paths. Reuse `WidgetShell` / `WidgetShellContentHost` for shared shell, menu, and lifecycle behavior.
+- Widget kinds are `File`, `QuickCapture`, `Weather`, `Todo`, `Music`, `Search`, `Glance`, `Pomodoro`, `Custom`, `Clipboard` (plus planned `Tags`/`SystemMonitor` placeholders). Do not reintroduce the legacy `Productivity` kind into active creation paths. Reuse `WidgetShell` / `WidgetShellContentHost` for shared shell, menu, and lifecycle behavior.
 - `docs/architecture/[重要勿删]widget_zorder_lifecycle.md` is explicitly marked do-not-delete; consult it before changing widget z-order or desktop-layer window lifecycle code.
 
 ## Conventions

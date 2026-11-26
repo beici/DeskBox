@@ -1,6 +1,6 @@
 # DeskBox Current Architecture
 
-Last updated: 2026-10-25 (added the shipped Pomodoro kind to the kind, provider, feature, window-user, and handler lists)
+Last updated: 2026-11-26 (upstream 1.6.2 integration in progress; static review only)
 
 Foundation overview: 2026-07-20. Maintenance entry updated: 2026-09-23.
 
@@ -51,6 +51,41 @@ reports trim failures, and drains active work on shutdown. QuickCapture's
 optional list and content text-size overrides also use that coordinator;
 stored zero continues to inherit the global text size without being rewritten
 as an explicit override during settings refresh.
+
+## 2026-11-26 integration snapshot
+
+This snapshot supersedes the older milestone descriptions below when their
+runtime ownership or widget lists differ. The integration is still being
+reviewed; historical test counts and AOT evidence do not validate this revision.
+No build, test, restore, application run, or UI automation is authorized in this task.
+
+- The app adopts upstream 1.6.2, Windows App SDK 2.7, and the single executable
+  host modes for settings and Studio. Settings-host actions cross the IPC
+  boundary; static events and App.Current in the settings process cannot invoke
+  the main-process widget manager.
+- Shared widget contracts remain in DeskBox.Abstractions. New upstream wire
+  members belong there, with no duplicate definitions in the app assembly.
+- File, QuickCapture, Todo, Music, Weather, Search, Glance, native Pomodoro,
+  Custom, and Clipboard use the registry/content-provider/content-window path.
+  The native focus timer coexists with upstream custom-widget templates.
+- Clipboard history has a dedicated widget and runtime. QuickCapture keeps the
+  notes workflow; legacy clipboard data migrates only after a successful target
+  save, preventing two concurrent capture listeners.
+- Upstream Custom widgets retain Studio, the catalog, a sandboxed QuickJS-NG
+  runtime, capability grants, and private per-widget state. The QuickJS C ABI is
+  separate from the frozen Rust ABI 2.
+- The fork retains screenshot capture, annotation, pinning, per-feature stores,
+  file-stack snapshots, compact animation pacing, and desktop-owner recovery.
+  File-stack snapshots now include subfolder sort/display/manual-order inputs.
+- Shadowless windows use ordinary idle passes to repair Dynamic band integrity.
+  Explicit peer-order restoration retains its pending obligation while animations
+  settle. Title activation raises the clicked widget; the tray/hotkey still
+  raises the group. Desktop owners are verified Explorer top-level roots.
+- The new five-step onboarding scene replaces the old real-file practice flow.
+  Completion still needs a successful settings save before the guide is dismissed.
+- Native in-process exports catch unwind; the thumbnail proxy remains an aborting
+  subprocess. Source-path remapping, ABI 2/mask 511/ten exports, x64/ARM64 outputs,
+  offline runtime bundling, and manifest-based installer cleanup remain required.
 
 ## 2026-09-29 state snapshot
 

@@ -715,74 +715,82 @@ public sealed class TodoReminderServiceTests : IDisposable
     }
 
     [Fact]
-    public async Task CheckNowAsync_DoesNotNotifyForDeletedItem()
+    public async Task CheckNowAsync_AllDayItem_NotifiesAtConfiguredMorningTimeWithoutZeroZeroTimestamp()
     {
-        DateTimeOffset now = new(2026, 7, 7, 10, 0, 0, TimeSpan.Zero);
-        DateTimeOffset dueDate = now.AddMinutes(4);
         var settingsService = CreateSettingsService("todo-widget");
+        settingsService.Settings.Todo.TodoAllDayReminderEnabled = true;
+        settingsService.Settings.Todo.TodoAllDayReminderTimeMinutes = 9 * 60 + 30;
+
+        var localDueMidnight = new DateTimeOffset(new DateTime(2026, 7, 20, 0, 0, 0, DateTimeKind.Local));
+        var createdBeforeMorning = localDueMidnight.AddHours(-2);
         await CreateStore("todo-widget").SaveAsync(new TodoWidgetData
         {
             Items =
             [
                 new TodoItem
                 {
-                    Id = "deleted-task",
-                    Text = "Deleted but still due",
-                    DueDate = dueDate,
-                    IsDeleted = true
+                    Id = "all-day-1",
+                    Text = "Submit report",
+                    DueDate = localDueMidnight,
+                    HasDueTime = false,
+                    CreatedAt = createdBeforeMorning,
+                    UpdatedAt = createdBeforeMorning
                 }
             ]
         });
-        var notifications = new List<TodoReminderNotification>();
-        var service = CreateService(settingsService, now, notifications);
 
-        int notifiedCount = await service.CheckNowAsync(now);
+        var beforeNotifications = new List<TodoReminderNotification>();
+        var beforeService = CreateService(
+            settingsService,
+            new DateTimeOffset(new DateTime(2026, 7, 20, 9, 0, 0, DateTimeKind.Local)),
+            beforeNotifications);
+        Assert.Equal(0, await beforeService.CheckNowAsync(new DateTimeOffset(new DateTime(2026, 7, 20, 9, 0, 0, DateTimeKind.Local))));
+        Assert.Empty(beforeNotifications);
 
-        Assert.Equal(0, notifiedCount);
-        Assert.Empty(notifications);
-        var reloaded = await CreateStore("todo-widget").LoadAsync();
-        var item = Assert.Single(reloaded.Items);
-        Assert.Null(item.ReminderLastNotifiedAt);
-        Assert.Null(item.ReminderDismissedForDueDate);
+        var atTimeNotifications = new List<TodoReminderNotification>();
+        var atTimeNow = new DateTimeOffset(new DateTime(2026, 7, 20, 9, 30, 10, DateTimeKind.Local));
+        var atTimeService = CreateService(settingsService, atTimeNow, atTimeNotifications);
+        Assert.Equal(1, await atTimeService.CheckNowAsync(atTimeNow));
+        var notification = Assert.Single(atTimeNotifications);
+        Assert.DoesNotContain("00:00", notification.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("23:59", notification.Message, StringComparison.Ordinal);
     }
 
     [Fact]
-    public async Task CompleteAsync_DoesNotResurrectDeletedRecurringItem()
+    public async Task CheckNowAsync_AllDayItem_RespectsDisabledSwitchAndAfternoonCreationGuard()
     {
-        DateTimeOffset now = new(2026, 7, 7, 10, 0, 0, TimeSpan.Zero);
-        DateTimeOffset dueDate = now.AddMinutes(1);
         var settingsService = CreateSettingsService("todo-widget");
+        var localDueMidnight = new DateTimeOffset(new DateTime(2026, 7, 20, 0, 0, 0, DateTimeKind.Local));
+        var afternoonCreated = new DateTimeOffset(new DateTime(2026, 7, 20, 14, 0, 0, DateTimeKind.Local));
+
         await CreateStore("todo-widget").SaveAsync(new TodoWidgetData
         {
             Items =
             [
                 new TodoItem
                 {
-                    Id = "deleted-recurring",
-                    Text = "Deleted recurring task",
-                    DueDate = dueDate,
-                    ReminderOffsetMinutes = 30,
-                    IsDeleted = true,
-                    Recurrence = new TodoRecurrence
-                    {
-                        Mode = TodoRecurrenceMode.Daily,
-                        AnchorDueDate = dueDate
-                    }
+                    Id = "afternoon-task",
+                    Text = "Created after 09:00",
+                    DueDate = localDueMidnight,
+                    HasDueTime = false,
+                    CreatedAt = afternoonCreated,
+                    UpdatedAt = afternoonCreated
                 }
             ]
         });
-        var notifications = new List<TodoReminderNotification>();
-        var service = CreateService(settingsService, now, notifications);
 
-        bool completed = await service.CompleteAsync("todo-widget", "deleted-recurring");
+        var afternoonNotifications = new List<TodoReminderNotification>();
+        var afternoonNow = new DateTimeOffset(new DateTime(2026, 7, 20, 14, 5, 0, DateTimeKind.Local));
+        var afternoonService = CreateService(settingsService, afternoonNow, afternoonNotifications);
+        Assert.Equal(0, await afternoonService.CheckNowAsync(afternoonNow));
+        Assert.Empty(afternoonNotifications);
 
-        Assert.False(completed);
-        var reloaded = await CreateStore("todo-widget").LoadAsync();
-        var item = Assert.Single(reloaded.Items);
-        Assert.Equal("deleted-recurring", item.Id);
-        Assert.True(item.IsDeleted);
-        Assert.False(item.IsCompleted);
-        Assert.Null(item.GeneratedNextItemId);
+        settingsService.Settings.Todo.TodoAllDayReminderEnabled = false;
+        var morningNow = new DateTimeOffset(new DateTime(2026, 7, 20, 9, 0, 5, DateTimeKind.Local));
+        var disabledNotifications = new List<TodoReminderNotification>();
+        var disabledService = CreateService(settingsService, morningNow, disabledNotifications);
+        Assert.Equal(0, await disabledService.CheckNowAsync(morningNow));
+        Assert.Empty(disabledNotifications);
     }
 
     public void Dispose()
@@ -841,4 +849,77 @@ public sealed class TodoReminderServiceTests : IDisposable
     {
         return new TodoWidgetStore(_widgetsDataRoot, widgetId);
     }
+
+    [Fact]
+    public async Task CheckNowAsync_DoesNotNotifyForDeletedItem()
+    {
+        DateTimeOffset now = new(2026, 7, 7, 10, 0, 0, TimeSpan.Zero);
+        DateTimeOffset dueDate = now.AddMinutes(4);
+        var settingsService = CreateSettingsService("todo-widget");
+        await CreateStore("todo-widget").SaveAsync(new TodoWidgetData
+        {
+            Items =
+            [
+                new TodoItem
+                {
+                    Id = "deleted-task",
+                    Text = "Deleted but still due",
+                    DueDate = dueDate,
+                    IsDeleted = true
+                }
+            ]
+        });
+        var notifications = new List<TodoReminderNotification>();
+        var service = CreateService(settingsService, now, notifications);
+
+        int notifiedCount = await service.CheckNowAsync(now);
+
+        Assert.Equal(0, notifiedCount);
+        Assert.Empty(notifications);
+        var reloaded = await CreateStore("todo-widget").LoadAsync();
+        var item = Assert.Single(reloaded.Items);
+        Assert.Null(item.ReminderLastNotifiedAt);
+        Assert.Null(item.ReminderDismissedForDueDate);
+    }
+
+
+    [Fact]
+    public async Task CompleteAsync_DoesNotResurrectDeletedRecurringItem()
+    {
+        DateTimeOffset now = new(2026, 7, 7, 10, 0, 0, TimeSpan.Zero);
+        DateTimeOffset dueDate = now.AddMinutes(1);
+        var settingsService = CreateSettingsService("todo-widget");
+        await CreateStore("todo-widget").SaveAsync(new TodoWidgetData
+        {
+            Items =
+            [
+                new TodoItem
+                {
+                    Id = "deleted-recurring",
+                    Text = "Deleted recurring task",
+                    DueDate = dueDate,
+                    ReminderOffsetMinutes = 30,
+                    IsDeleted = true,
+                    Recurrence = new TodoRecurrence
+                    {
+                        Mode = TodoRecurrenceMode.Daily,
+                        AnchorDueDate = dueDate
+                    }
+                }
+            ]
+        });
+        var notifications = new List<TodoReminderNotification>();
+        var service = CreateService(settingsService, now, notifications);
+
+        bool completed = await service.CompleteAsync("todo-widget", "deleted-recurring");
+
+        Assert.False(completed);
+        var reloaded = await CreateStore("todo-widget").LoadAsync();
+        var item = Assert.Single(reloaded.Items);
+        Assert.Equal("deleted-recurring", item.Id);
+        Assert.True(item.IsDeleted);
+        Assert.False(item.IsCompleted);
+        Assert.Null(item.GeneratedNextItemId);
+    }
+
 }

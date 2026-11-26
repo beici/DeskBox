@@ -24,7 +24,8 @@ internal static class QuickCaptureClipboardColorEditor
         Windows.UI.Color effectiveTextColor,
         Windows.UI.Color effectiveBackgroundColor,
         bool isHoverText,
-        Windows.UI.Color effectiveHoverTextColor)
+        Windows.UI.Color effectiveHoverTextColor,
+        Func<WidgetConfig, Task<bool>>? persistAsync = null)
     {
         string titleKey = isHoverText
             ? "QuickCapture.ClipboardColor.HoverText"
@@ -42,69 +43,95 @@ internal static class QuickCaptureClipboardColorEditor
             IsAlphaEnabled = false,
             MinWidth = 340
         };
+        var error = new TextBlock
+        {
+            TextWrapping = TextWrapping.Wrap,
+            Visibility = Visibility.Collapsed,
+            MaxWidth = 420
+        };
+        var content = new StackPanel { Spacing = 12 };
+        content.Children.Add(picker);
+        content.Children.Add(error);
         var dialog = new ContentDialog
         {
             XamlRoot = xamlRoot,
             Title = localization.T(titleKey),
-            Content = picker,
+            Content = content,
             PrimaryButtonText = localization.T("Common.Save"),
             CloseButtonText = localization.T("Common.Cancel"),
             DefaultButton = ContentDialogButton.Primary
         };
 
-        try
+        dialog.PrimaryButtonClick += async (_, args) =>
         {
-            if (await dialog.ShowAsync() != ContentDialogResult.Primary)
+            ContentDialogButtonClickDeferral deferral = args.GetDeferral();
+            args.Cancel = true;
+            try
             {
-                return;
-            }
-
-            (Windows.UI.Color pendingText, Windows.UI.Color pendingBackground) = isBackground
-                ? (effectiveTextColor, picker.Color)
-                : (picker.Color, effectiveBackgroundColor);
-            if (!QuickCaptureClipboardColorSettings.IsPairReadable(
-                    pendingText,
-                    pendingBackground,
-                    out double contrastRatio))
-            {
-                var rejection = new ContentDialog
+                (Windows.UI.Color pendingText, Windows.UI.Color pendingBackground) = isBackground
+                    ? (effectiveTextColor, picker.Color)
+                    : (picker.Color, effectiveBackgroundColor);
+                if (!QuickCaptureClipboardColorSettings.IsPairReadable(
+                        pendingText, pendingBackground, out double contrastRatio))
                 {
-                    XamlRoot = xamlRoot,
-                    Title = localization.T("QuickCapture.ClipboardColor.RejectedTitle"),
-                    Content = string.Format(
+                    error.Text = string.Format(
                         localization.T("QuickCapture.ClipboardColor.RejectedBody"),
                         contrastRatio.ToString("F2", System.Globalization.CultureInfo.InvariantCulture),
                         QuickCaptureClipboardColorSettings.MinimumContrastRatio
-                            .ToString("F1", System.Globalization.CultureInfo.InvariantCulture)),
-                    CloseButtonText = localization.T("Common.Close")
-                };
-                await rejection.ShowAsync();
-                return;
-            }
+                            .ToString("F1", System.Globalization.CultureInfo.InvariantCulture));
+                    error.Visibility = Visibility.Visible;
+                    return;
+                }
 
-            if (isHoverText)
-            {
-                QuickCaptureClipboardColorSettings.SetHoverTextColorOverride(config, picker.Color);
-                QuickCaptureClipboardColorSettings.SetHoverTextModeOverride(
-                    config,
-                    QuickCaptureClipboardColorSettings.ModeCustom);
-            }
-            else if (isBackground)
-            {
-                QuickCaptureClipboardColorSettings.SetBackgroundColorOverride(config, picker.Color);
-                QuickCaptureClipboardColorSettings.SetBackgroundModeOverride(
-                    config,
-                    QuickCaptureClipboardColorSettings.ModeCustom);
-            }
-            else
-            {
-                QuickCaptureClipboardColorSettings.SetTextColorOverride(config, picker.Color);
-                QuickCaptureClipboardColorSettings.SetTextModeOverride(
-                    config,
-                    QuickCaptureClipboardColorSettings.ModeCustom);
-            }
+                if (isHoverText)
+                {
+                    QuickCaptureClipboardColorSettings.SetHoverTextColorOverride(config, picker.Color);
+                    QuickCaptureClipboardColorSettings.SetHoverTextModeOverride(
+                        config, QuickCaptureClipboardColorSettings.ModeCustom);
+                }
+                else if (isBackground)
+                {
+                    QuickCaptureClipboardColorSettings.SetBackgroundColorOverride(config, picker.Color);
+                    QuickCaptureClipboardColorSettings.SetBackgroundModeOverride(
+                        config, QuickCaptureClipboardColorSettings.ModeCustom);
+                }
+                else
+                {
+                    QuickCaptureClipboardColorSettings.SetTextColorOverride(config, picker.Color);
+                    QuickCaptureClipboardColorSettings.SetTextModeOverride(
+                        config, QuickCaptureClipboardColorSettings.ModeCustom);
+                }
 
-            settingsService.UpdateWidget(config);
+                if (persistAsync is not null)
+                {
+                    if (!await persistAsync(config))
+                    {
+                        error.Text = localization.T("Settings.Persistence.SaveFailedBody");
+                        error.Visibility = Visibility.Visible;
+                        return;
+                    }
+                }
+                else
+                {
+                    settingsService.UpdateWidget(config);
+                }
+                args.Cancel = false;
+            }
+            catch (Exception ex)
+            {
+                App.Log($"[QuickCaptureClipboardColor] Color save failed: {ex.Message}");
+                error.Text = localization.T("Settings.Persistence.SaveFailedBody");
+                error.Visibility = Visibility.Visible;
+            }
+            finally
+            {
+                deferral.Complete();
+            }
+        };
+
+        try
+        {
+            await dialog.ShowAsync();
         }
         catch (Exception ex)
         {

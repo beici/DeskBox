@@ -1,3 +1,5 @@
+using System.Text.Json;
+using DeskBox.Contracts;
 using DeskBox.Models;
 using DeskBox.Services;
 using DeskBox.Views.Dialogs;
@@ -6,19 +8,19 @@ using Microsoft.UI.Xaml.Controls;
 
 namespace DeskBox.Views.SettingsSections;
 
-/// <summary>
-/// Code-behind for the screenshot capture settings section. The
-/// <see cref="ScreenshotSettingsStore"/> owns the state (AppSettings stays
-/// frozen at schema v15); every control writes through
-/// <see cref="ScreenshotSettingsStore.Update(Action{ScreenshotSettings})"/>,
-/// and the store's <see cref="ScreenshotSettingsStore.Changed"/> event —
-/// also consumed by the hotkey service — keeps this view fresh, including
-/// for writes from other windows.
-/// </summary>
+/// <summary>Edits screenshot preferences through the resident process's settings and hotkey ports.</summary>
 public sealed partial class ScreenshotSettingsSection : UserControl
 {
-    private readonly ScreenshotSettingsStore _settingsStore = new();
+    private ISettingsFeatureStoreActions? _featureStores;
+    private ISettingsHotkeyActions? _hotkeyActions;
+    private LocalizationService? _localization;
+    private ScreenshotSettings _draft = new();
+    private ScreenshotHotkeyRuntimeState? _runtimeState;
+    private readonly SemaphoreSlim _saveGate = new(1, 1);
     private bool _isLoading = true;
+    private bool _isDirty;
+    private long _editVersion;
+    private long _refreshVersion;
 
     public ScreenshotSettingsSection()
     {
@@ -27,139 +29,170 @@ public sealed partial class ScreenshotSettingsSection : UserControl
         Unloaded += OnUnloaded;
     }
 
-    private LocalizationService Localization => App.Current.LocalizationService;
+    public void Configure(ISettingsFeatureStoreActions featureStores, ISettingsHotkeyActions hotkeyActions,
+        LocalizationService localization)
+    {
+        _featureStores = featureStores;
+        _hotkeyActions = hotkeyActions;
+        _localization = localization;
+    }
+
+    private LocalizationService Localization => _localization ?? App.Current.LocalizationService;
 
     private void OnLoaded(object sender, RoutedEventArgs e)
     {
-        ScreenshotSettingsStore.Changed += OnSettingsStoreChanged;
-        _isLoading = true;
-        RefreshHotkeyControls();
-        _isLoading = false;
+        if (_hotkeyActions is not null)
+        {
+            _hotkeyActions.RegistrationChanged -= OnRegistrationChanged;
+            _hotkeyActions.RegistrationChanged += OnRegistrationChanged;
+        }
+        RefreshFromSettings();
     }
 
     private void OnUnloaded(object sender, RoutedEventArgs e)
     {
-        ScreenshotSettingsStore.Changed -= OnSettingsStoreChanged;
+        _refreshVersion++;
+        if (_hotkeyActions is not null) _hotkeyActions.RegistrationChanged -= OnRegistrationChanged;
     }
 
-    private void OnSettingsStoreChanged()
+    private void OnRegistrationChanged() => DispatcherQueue.TryEnqueue(RefreshFromSettings);
+
+    public void RefreshFromSettings() => _ = RefreshFromSettingsAsync();
+
+    private async Task RefreshFromSettingsAsync()
     {
-        // Persist completions run on the store's write chain, not the UI
-        // thread; marshal back before touching controls.
-        _ = DispatcherQueue.TryEnqueue(RefreshHotkeyControls);
-    }
-
-    private void RefreshHotkeyControls()
-    {
-        ScreenshotSettings settings = _settingsStore.Load();
-        ScreenshotHotkeyService? service = App.Current.ScreenshotHotkeyService;
-        bool enabled = settings.HotkeyEnabled;
-        bool registered = enabled && service is { IsRegistered: true };
-
-        // Content-level gating mirrors the search hotkey expander: the
-        // expander stays readable while only the mutating controls go gray.
-        ScreenshotHotkeyToggle.IsEnabled = service is not null;
-        ScreenshotHotkeyCaptureButton.IsEnabled = enabled && service is not null;
-        ResetScreenshotHotkeyButton.IsEnabled = enabled && service is not null;
-        ScreenshotHotkeyToggle.IsOn = enabled;
-        ScreenshotHotkeyCaptureButton.Content = GlobalHotkeyService.FormatGesture(
-            GlobalHotkeyService.NormalizeGesture(settings.HotkeyModifiers, settings.HotkeyKey),
-            Localization);
-
-        ScreenshotHotkeyStatusText.Text = !enabled || service is null
-            ? Localization.T("Settings.Screenshot.Hotkey.Status.Disabled")
-            : Localization.T(registered
-                ? "Settings.Screenshot.Hotkey.Status.Active"
-                : "Settings.Screenshot.Hotkey.Status.Failed");
-    }
-
-    private void ScreenshotHotkeyToggle_Toggled(object sender, RoutedEventArgs e)
-    {
-        if (_isLoading)
+        if (_featureStores is null || _hotkeyActions is null) return;
+        long refreshVersion = ++_refreshVersion;
+        long editVersion = _editVersion;
+        try
         {
-            return;
+            string json = await _featureStores.GetSnapshotAsync("screenshot");
+            ScreenshotHotkeyRuntimeState? runtime = await _hotkeyActions.GetScreenshotRuntimeStateAsync();
+            if (refreshVersion != _refreshVersion) return;
+            if (!_isDirty && editVersion == _editVersion)
+                _draft = JsonSerializer.Deserialize(json, ScreenshotSettingsJsonContext.Default.Settings) ?? new();
+            _runtimeState = runtime;
+            ApplyDraftToControls();
         }
+        catch (Exception ex)
+        {
+            App.Log($"[ScreenshotSettings] Refresh failed: {ex}");
+            PersistenceStatus.IsOpen = true;
+        }
+    }
 
-        _settingsStore.Update(settings => settings.HotkeyEnabled = ScreenshotHotkeyToggle.IsOn);
+    private void ApplyDraftToControls()
+    {
+        _isLoading = true;
+        try
+        {
+            bool available = _runtimeState is not null;
+            ScreenshotHotkeyToggle.IsEnabled = available;
+            ScreenshotHotkeyCaptureButton.IsEnabled = _draft.HotkeyEnabled && available;
+            ResetScreenshotHotkeyButton.IsEnabled = _draft.HotkeyEnabled && available;
+            ScreenshotHotkeyToggle.IsOn = _draft.HotkeyEnabled;
+            ScreenshotHotkeyCaptureButton.Content = GlobalHotkeyService.FormatGesture(
+                GlobalHotkeyService.NormalizeGesture(_draft.HotkeyModifiers, _draft.HotkeyKey), Localization);
+            ScreenshotHotkeyStatusText.Text = Localization.T(!_draft.HotkeyEnabled || !available
+                ? "Settings.Screenshot.Hotkey.Status.Disabled"
+                : _runtimeState!.IsRegistered
+                    ? "Settings.Screenshot.Hotkey.Status.Active"
+                    : "Settings.Screenshot.Hotkey.Status.Failed");
+            PersistenceStatus.Title = Localization.T("Settings.Persistence.SaveFailedTitle");
+            PersistenceStatus.Message = Localization.T("Settings.Persistence.SaveFailedBody");
+        }
+        finally { _isLoading = false; }
+    }
+
+    private async void ScreenshotHotkeyToggle_Toggled(object sender, RoutedEventArgs e)
+    {
+        if (_isLoading) return;
+        _draft.HotkeyEnabled = ScreenshotHotkeyToggle.IsOn;
+        _isDirty = true;
+        _editVersion++;
+        ApplyDraftToControls();
+        await SaveDraftAsync();
+    }
+
+    private async Task SaveDraftAsync()
+    {
+        await _saveGate.WaitAsync();
+        try
+        {
+            if (!_isDirty || _featureStores is null) return;
+            long version = _editVersion;
+            bool saved = await _featureStores.SaveSnapshotAsync("screenshot",
+                JsonSerializer.Serialize(_draft, ScreenshotSettingsJsonContext.Default.Settings));
+            if (saved)
+            {
+                if (version == _editVersion) _isDirty = false;
+                _hotkeyActions?.RefreshScreenshotRegistration();
+            }
+            PersistenceStatus.IsOpen = !saved;
+            if (saved) await RefreshFromSettingsAsync();
+        }
+        catch (Exception ex)
+        {
+            App.Log($"[ScreenshotSettings] Save failed; draft retained: {ex}");
+            PersistenceStatus.IsOpen = true;
+        }
+        finally { _saveGate.Release(); }
     }
 
     private async void ScreenshotHotkeyCaptureButton_Click(object sender, RoutedEventArgs e)
     {
-        if (XamlRoot is null || App.Current.ScreenshotHotkeyService is not { } service)
-        {
-            return;
-        }
-
-        HotkeyRecorderDialog.Preset[] presets =
-        [
-            new(
-                GlobalHotkeyService.FormatGesture(new GlobalHotkeyGesture(
-                    (HotkeyModifierKeys)ScreenshotSettingsStore.DefaultHotkeyModifiers,
-                    ScreenshotSettingsStore.DefaultHotkeyKey), Localization),
-                GlobalHotkeyActivation.FromChord(new GlobalHotkeyGesture(
-                    (HotkeyModifierKeys)ScreenshotSettingsStore.DefaultHotkeyModifiers,
-                    ScreenshotSettingsStore.DefaultHotkeyKey)))
-        ];
-
-        var dialog = new HotkeyRecorderDialog(
-            XamlRoot,
-            Localization,
-            HotkeyRecorderDialog.Scope.Screenshot,
-            GlobalHotkeyActivation.FromChord(service.CurrentGesture),
-            presets,
-            ApplyHotkeyFromRecorderAsync,
-            GetHotkeyRecorderConflict);
-        await dialog.ShowAsync();
-    }
-
-    private Task<string?> ApplyHotkeyFromRecorderAsync(GlobalHotkeyActivation activation)
-    {
+        if (XamlRoot is null || _hotkeyActions is null || _runtimeState is null) return;
         try
         {
-            _settingsStore.Update(settings =>
-            {
-                settings.HotkeyModifiers = (int)activation.Gesture.Modifiers;
-                settings.HotkeyKey = activation.Gesture.VirtualKey;
-            });
+            var defaultActivation = GlobalHotkeyActivation.FromChord(new GlobalHotkeyGesture(
+                (HotkeyModifierKeys)ScreenshotSettingsStore.DefaultHotkeyModifiers,
+                ScreenshotSettingsStore.DefaultHotkeyKey));
+            HotkeyRecorderDialog.Preset[] presets =
+                [new(GlobalHotkeyService.FormatGesture(defaultActivation.Gesture, Localization), defaultActivation)];
+            var dialog = new HotkeyRecorderDialog(XamlRoot, Localization, _hotkeyActions,
+                HotkeyRecorderDialog.Scope.Screenshot, GlobalHotkeyActivation.FromChord(
+                    GlobalHotkeyService.NormalizeGesture(_draft.HotkeyModifiers, _draft.HotkeyKey)),
+                presets, ApplyHotkeyFromRecorderAsync, GetHotkeyRecorderConflict);
+            await dialog.ShowAsync();
+        }
+        catch (Exception ex) { App.Log($"[ScreenshotSettings] Recorder failed: {ex}"); }
+    }
 
-            // The store change already queued a refresh on the UI thread;
-            // re-register synchronously so the recorder gets immediate
-            // feedback for a combination the system refuses.
-            if (App.Current.ScreenshotHotkeyService is { } service)
-            {
-                service.RefreshRegistration();
-                if (!service.IsRegistered)
-                {
-                    return Task.FromResult<string?>(
-                        Localization.T("Settings.Screenshot.Hotkey.Status.Failed"));
-                }
-            }
-
-            return Task.FromResult<string?>(null);
+    private async Task<string?> ApplyHotkeyFromRecorderAsync(GlobalHotkeyActivation activation)
+    {
+        if (_hotkeyActions is null) return Localization.T("Settings.Screenshot.Hotkey.Status.Failed");
+        try
+        {
+            (bool applied, string? error) = await _hotkeyActions.TryApplyScreenshotActivationAsync(activation);
+            if (!applied) return error ?? Localization.T("Settings.Screenshot.Hotkey.Status.Failed");
+            _draft.HotkeyModifiers = (int)activation.Gesture.Modifiers;
+            _draft.HotkeyKey = activation.Gesture.VirtualKey;
+            _editVersion++;
+            ApplyDraftToControls();
+            await RefreshFromSettingsAsync();
+            return null;
         }
         catch (Exception ex)
         {
-            App.Log($"[ScreenshotSettings] Failed to apply hotkey: {ex}");
-            return Task.FromResult<string?>(
-                Localization.T("Settings.Screenshot.Hotkey.Status.Failed"));
+            App.Log($"[ScreenshotSettings] Apply hotkey failed: {ex}");
+            return Localization.T("Settings.Screenshot.Hotkey.Status.Failed");
         }
     }
 
-    private string? GetHotkeyRecorderConflict(GlobalHotkeyGesture gesture)
+    private string? GetHotkeyRecorderConflict(GlobalHotkeyActivation activation)
     {
-        return App.Current.GlobalHotkeyService?.CurrentActivation is
-            { Kind: HotkeyActivationKind.Chord } activation &&
-            activation.Gesture.Equals(gesture)
-                ? Localization.T("Settings.Screenshot.Hotkey.Status.GlobalHotkeyConflict")
-                : null;
+        GlobalHotkeyActivation? main = _hotkeyActions?.GetRuntimeState()?.CurrentActivation;
+        return main is { Kind: HotkeyActivationKind.Chord } chord &&
+            activation.Kind == HotkeyActivationKind.Chord && chord.Gesture.Equals(activation.Gesture)
+            ? Localization.T("Settings.Screenshot.Hotkey.Status.GlobalHotkeyConflict") : null;
     }
 
-    private void ResetScreenshotHotkeyButton_Click(object sender, RoutedEventArgs e)
+    private async void ResetScreenshotHotkeyButton_Click(object sender, RoutedEventArgs e)
     {
-        _settingsStore.Update(settings =>
-        {
-            settings.HotkeyModifiers = ScreenshotSettingsStore.DefaultHotkeyModifiers;
-            settings.HotkeyKey = ScreenshotSettingsStore.DefaultHotkeyKey;
-        });
+        string? error = await ApplyHotkeyFromRecorderAsync(GlobalHotkeyActivation.FromChord(new GlobalHotkeyGesture(
+            (HotkeyModifierKeys)ScreenshotSettingsStore.DefaultHotkeyModifiers,
+            ScreenshotSettingsStore.DefaultHotkeyKey)));
+        PersistenceStatus.IsOpen = error is not null;
+        if (error is not null) PersistenceStatus.Message = error;
     }
 }

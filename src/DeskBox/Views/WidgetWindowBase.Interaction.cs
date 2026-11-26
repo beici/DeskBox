@@ -206,6 +206,10 @@ public abstract partial class WidgetWindowBase
         PerformanceLogger.RecordTransientUiTimerReleased();
     }
 
+    protected virtual bool OwnsTransientForegroundWindow(IntPtr foregroundWindow) =>
+        HWnd != IntPtr.Zero &&
+        WidgetEditorPopoverWindow.IsPopoverOwnedBy(foregroundWindow, HWnd);
+
     protected bool ShouldDeferDesktopLayerRestore()
     {
         if (IsDragging ||
@@ -222,8 +226,8 @@ public abstract partial class WidgetWindowBase
             return false;
         }
 
-        return foregroundWindow == HWnd ||
-               Win32Helper.GetAncestor(foregroundWindow, Win32Helper.GA_ROOTOWNER) == HWnd;
+        return WidgetLayerService.IsWindowOrOwnedByWidget(foregroundWindow, HWnd) ||
+               OwnsTransientForegroundWindow(foregroundWindow);
     }
 
     protected void RestoreDesktopLayer(bool force = false, bool absoluteDesktopBottom = false)
@@ -244,11 +248,9 @@ public abstract partial class WidgetWindowBase
 
         if (!force && (IsDragging || IsResizing || HasBlockingFlyoutOpen()))
         {
-            if (force || RestoreDesktopLayerWhenIdle)
-            {
-                RestoreDesktopLayerWhenIdle = true;
-            }
-
+            // Deep review R17 (G1 audit): the inner `force ||` was dead
+            // (always false here) — simplified to the plain idempotent set.
+            RestoreDesktopLayerWhenIdle = true;
             return;
         }
 
@@ -270,69 +272,47 @@ public abstract partial class WidgetWindowBase
         IsRaisedFromManager = false;
         if (absoluteDesktopBottom)
         {
-            // Startup settle: ignore the foreground owner and rest directly on
-            // the desktop layer so widgets cannot stay floating above apps
-            // when a login-time window still holds the foreground.
             IsAtDesktopLayer = true;
             WidgetLayerService.MoveToDesktopBottom(HWnd);
-            App.LogVerbose($"[ZOrder] {LogPrefix} ClearTopMostOnly absolute hwnd=0x{HWnd.ToInt64():X}");
+            return;
+        }
+        IntPtr foreground = WidgetLayerService.ClearTopMostPreservingForeground(
+            HWnd,
+            out RelativeLayerRestoreDisposition disposition);
+        // PreservePeerOrder deliberately leaves the window at its current
+        // level: raised before the restore, still raised after it. Marking it
+        // bedded here would blind the Deactivated funnel that owns its later
+        // descent (the flyout-Esc lingering window). The placed branches
+        // (DesktopBottom / BehindForeground) end on a resting window.
+        if (disposition != RelativeLayerRestoreDisposition.PreservePeerOrder)
+        {
+            IsAtDesktopLayer = true;
         }
         else
         {
-            IntPtr foreground = WidgetLayerService.ClearTopMostPreservingForeground(
-                HWnd,
-                out RelativeLayerRestoreDisposition disposition);
-            // PreservePeerOrder deliberately leaves the window at its current
-            // level: raised before the restore, still raised after it. Marking it
-            // bedded here would blind the Deactivated funnel that owns its later
-            // descent (the flyout-Esc lingering window). The placed branches
-            // (DesktopBottom / BehindForeground) end on a resting window.
-            if (disposition != RelativeLayerRestoreDisposition.PreservePeerOrder)
-            {
-                IsAtDesktopLayer = true;
-            }
-
-            App.LogVerbose($"[ZOrder] {LogPrefix} ClearTopMostOnly hwnd=0x{HWnd.ToInt64():X} fg=0x{foreground.ToInt64():X} disposition={disposition}");
+            App.Current.WidgetManager?.QueueIdleWidgetZOrderNormalization(
+                $"{LogPrefix}-desktop-layer-restored");
         }
 
-        App.Current.WidgetManager?.QueueIdleWidgetZOrderNormalization(
-            $"{LogPrefix}-desktop-layer-restored");
+        App.LogVerbose($"[ZOrder] {LogPrefix} ClearTopMostOnly hwnd=0x{HWnd.ToInt64():X} fg=0x{foreground.ToInt64():X} disposition={disposition}");
     }
 
     // ── Drag logic ─────────────────────────────────────────────
 
-    protected void BeginWindowDragCore(PointerRoutedEventArgs e, FrameworkElement captureElement)
+    protected virtual void OnWidgetBoundsInteractionStarting()
     {
-        BeginWindowDragCore(e, captureElement, activatesTitleGroup: false);
     }
 
-    /// <summary>
-    /// Arms a window drag without touching the desktop layer. Pressing a title
-    /// bar used to raise the widget, downgrade its backdrop and open a snap
-    /// session immediately; every one of those is a visible transaction, and a
-    /// click that never moves paid for all of them twice (once on press, once
-    /// when the release restored the resting layer). Neighbouring widgets whose
-    /// drop shadows reach across the gap re-composited on both transitions,
-    /// which is the edge flicker users reported on a plain title click. The
-    /// work now happens in <see cref="EngageWindowDrag"/> once the pointer
-    /// crosses the same 4px threshold that already gated the first move.
-    /// </summary>
-    protected void BeginWindowDragCore(
-        PointerRoutedEventArgs e,
-        FrameworkElement captureElement,
-        bool activatesTitleGroup)
+    protected void BeginWindowDragCore(PointerRoutedEventArgs e, FrameworkElement captureElement)
     {
+        OnWidgetBoundsInteractionStarting();
         CancelPendingTitleBarDragFrame();
         _titleBarDragFrameMetrics = new BoundsInteractionFrameMetrics();
         BeginWidgetBoundsInteraction();
         IsDragging = true;
         _deferTitleBarDragConfigUpdates = true;
+        SimplifyBackdropForInteraction();
         HasMovedTitleBarDrag = false;
-        _isWindowDragEngaged = false;
-        _isCoordinatedMoveDrag = false;
-        _windowDragActivatesTitleGroup = activatesTitleGroup;
-        _windowDragRequestsCoordinatedMove =
-            Win32Helper.IsKeyPressed(Windows.System.VirtualKey.Control);
         DisplayChangeWatcher?.SuppressRestore();
         if (!Win32Helper.TryGetPointerScreenPoint(HWnd, RootElement, e, out InitialPointerPt))
         {
@@ -341,42 +321,37 @@ public abstract partial class WidgetWindowBase
         RectInt32 initialBounds = GetActualWindowBounds();
         InitialWindowPos = new PointInt32(initialBounds.X, initialBounds.Y);
         InitialWindowSize = new SizeInt32(initialBounds.Width, initialBounds.Height);
-        DragCaptureElement = captureElement;
-        captureElement.CapturePointer(e.Pointer);
-        e.Handled = true;
-    }
-
-    /// <summary>
-    /// Performs the once-per-drag setup that a real move needs. Called from the
-    /// movement-threshold crossing, before the first bounds frame is applied.
-    /// </summary>
-    private void EngageWindowDrag()
-    {
-        if (_isWindowDragEngaged)
-        {
-            return;
-        }
-
-        _isWindowDragEngaged = true;
-        SimplifyBackdropForInteraction();
+        double initScale = Win32Helper.GetDpiScaleForPoint(InitialPointerPt.X, InitialPointerPt.Y);
+        _initialDragDpiScale = double.IsFinite(initScale) && initScale > 0 ? initScale : 1.0;
+        WidgetShellControl.SetDragHandleToolTipSuppressed(true);
+        App? app = App.Current;
+        WidgetManager? manager = app?.WidgetManager;
         _isCoordinatedMoveDrag =
-            _windowDragRequestsCoordinatedMove &&
-            App.Current?.WidgetManager?.TryBeginCoordinatedMove(HWnd) == true;
+            Win32Helper.IsKeyPressed(Windows.System.VirtualKey.Control) &&
+            manager?.TryBeginCoordinatedMove(HWnd) == true;
         if (!_isCoordinatedMoveDrag)
         {
-            if (_windowDragActivatesTitleGroup &&
-                !_windowDragRequestsCoordinatedMove)
-            {
-                App.Current?.WidgetManager?.ActivateAllVisibleWidgetsFromTitle(HWnd);
-            }
-
             ElevateForInteraction();
         }
 
         bool movesCapsuleBar = !_isCoordinatedMoveDrag && BeginCompactArrangementDrag();
+        DragCaptureElement = captureElement;
+        captureElement.CapturePointer(e.Pointer);
+        e.Handled = true;
+
         if (!movesCapsuleBar && !_isCoordinatedMoveDrag)
         {
-            App.Current?.ResizeGuideOverlay.BeginDrag(HWnd, RootElement);
+            app?.ResizeGuideOverlay.BeginDrag(HWnd, RootElement);
+            if (!IsCompactBoundsStateActive)
+            {
+                double anchorNormX = initialBounds.Width > 0
+                    ? (double)(InitialPointerPt.X - initialBounds.X) / initialBounds.Width
+                    : 0.5;
+                double anchorNormY = initialBounds.Height > 0
+                    ? (double)(InitialPointerPt.Y - initialBounds.Y) / initialBounds.Height
+                    : 0.06;
+                manager?.BeginWidgetGroupDragSession(Config.Id, anchorNormX, anchorNormY);
+            }
         }
     }
 
@@ -384,6 +359,13 @@ public abstract partial class WidgetWindowBase
     {
         if (!IsDragging)
         {
+            return;
+        }
+
+        if (!e.GetCurrentPoint(RootElement).Properties.IsLeftButtonPressed &&
+            !Win32Helper.IsKeyPressed(Windows.System.VirtualKey.LeftButton))
+        {
+            EndWindowDragCore(e);
             return;
         }
 
@@ -406,7 +388,6 @@ public abstract partial class WidgetWindowBase
             }
 
             HasMovedTitleBarDrag = true;
-            EngageWindowDrag();
             WidgetShellControl.NotifyCompactDragMoved();
         }
 
@@ -470,10 +451,28 @@ public abstract partial class WidgetWindowBase
             return;
         }
 
+        int currentPointerX = InitialPointerPt.X + frame.DeltaX;
+        int currentPointerY = InitialPointerPt.Y + frame.DeltaY;
+        double targetScale = Win32Helper.GetDpiScaleForPoint(currentPointerX, currentPointerY);
+        RectInt32 crossDpiBounds = WidgetPositioningService.CalculateCrossDpiDragBounds(
+            InitialWindowPos,
+            InitialWindowSize,
+            new PointInt32(InitialPointerPt.X, InitialPointerPt.Y),
+            _initialDragDpiScale,
+            new PointInt32(currentPointerX, currentPointerY),
+            targetScale);
+
+        // Resolve the merge candidate first: while the pointer rests on a
+        // joinable target, edge snapping is suspended so the two intents
+        // (align beside / stack onto) never fight over the window position.
+        bool groupTargetEngaged =
+            !IsCompactBoundsStateActive &&
+            App.Current?.WidgetManager?.UpdateWidgetGroupDragPreview(Config.Id) == true;
         RectInt32 snappedBounds =
             App.Current?.ResizeGuideOverlay.UpdateGuidesAndSnapForDrag(
-                frame.ProposedBounds)
-            ?? frame.ProposedBounds;
+                crossDpiBounds,
+                suspendSnap: groupTargetEngaged)
+            ?? crossDpiBounds;
         ApplyWindowBounds(
             snappedBounds.X,
             snappedBounds.Y,
@@ -481,18 +480,28 @@ public abstract partial class WidgetWindowBase
             snappedBounds.Height,
             persist: false,
             updateConfig: false);
-        if (!IsCompactBoundsStateActive)
-        {
-            App.Current?.WidgetManager?.UpdateWidgetGroupDragPreview(Config.Id);
-        }
     }
 
     private void FlushPendingTitleBarDragFrame()
     {
-        ApplyPendingTitleBarDragFrame();
+        if (CallbackDepth.Depth == 0)
+        {
+            ApplyPendingTitleBarDragFrame();
+        }
         CancelPendingTitleBarDragFrame();
         CompleteBoundsInteractionFrameMetrics(ref _titleBarDragFrameMetrics, "drag");
     }
+
+    /// <summary>
+    /// Physical bounds the window had when the current title drag began;
+    /// a drag-merge undo returns the widget here.
+    /// </summary>
+    private RectInt32 GetTitleBarDragOriginBounds() =>
+        new(
+            InitialWindowPos.X,
+            InitialWindowPos.Y,
+            InitialWindowSize.Width,
+            InitialWindowSize.Height);
 
     private void CancelPendingTitleBarDragFrame()
     {
@@ -512,68 +521,123 @@ public abstract partial class WidgetWindowBase
         _deferTitleBarDragConfigUpdates = false;
         IsDragging = false;
         bool hasMoved = HasMovedTitleBarDrag;
-        bool wasEngaged = _isWindowDragEngaged;
-        _isWindowDragEngaged = false;
-        _windowDragActivatesTitleGroup = false;
-        _windowDragRequestsCoordinatedMove = false;
         DragCaptureElement?.ReleasePointerCapture(e.Pointer);
         DragCaptureElement = null;
 
-        if (wasEngaged)
-        {
-            App.Current?.ResizeGuideOverlay.EndDrag();
-        }
+        FinishTitleBarDragCore(
+            hasMoved,
+            "coordinated-drag-ended",
+            "drag-ended");
+        e.Handled = true;
+    }
+
+    private void FinishTitleBarDragCore(
+        bool hasMoved,
+        string coordinatedRestoreReason,
+        string normalRestoreReason)
+    {
+        WidgetShellControl.SetDragHandleToolTipSuppressed(false);
+        App? app = App.Current;
+        app?.ResizeGuideOverlay.EndDrag();
+        WidgetManager? manager = app?.WidgetManager;
 
         if (_isCoordinatedMoveDrag &&
-            App.Current?.WidgetManager?.CompleteCoordinatedMove(HWnd, hasMoved) == true)
+            manager?.CompleteCoordinatedMove(HWnd, hasMoved) == true)
         {
             _isCoordinatedMoveDrag = false;
-            App.Current.WidgetManager.CancelWidgetGroupDrag(Config.Id);
+            manager.CancelWidgetGroupDrag(Config.Id);
             HasMovedTitleBarDrag = false;
-            App.Current.WidgetManager.RestoreTemporarilyRaisedWidgetsToDesktopLayer(
-                "coordinated-drag-ended");
-            e.Handled = true;
+            manager.RestoreTemporarilyRaisedWidgetsToDesktopLayer(
+                coordinatedRestoreReason);
             return;
         }
 
         _isCoordinatedMoveDrag = false;
 
-        if (hasMoved)
+        // If the release lands on an armed merge target, cloak the dragged
+        // source immediately and skip the redundant drag placement commit and
+        // 8-window Z-order bounce; fallback runs only if the merge is rejected.
+        if (hasMoved &&
+            !IsCompactBoundsStateActive &&
+            manager?.IsWidgetGroupDragMergeReady(Config.Id) == true)
         {
-            CompleteCompactArrangementDrag();
-            RectInt32 finalBounds = GetActualWindowBounds();
-            finalBounds = CompleteExpandedWidgetDrag(finalBounds);
-            CommitUserPlacementFromWindow(WidgetPlacementSource.Drag);
-            if (_targetCollapsed)
+            RectInt32 originBounds = GetTitleBarDragOriginBounds();
+            RectInt32? mergeFallbackExpandedStart = _expandedInteractionStartBounds;
+            RectInt32? mergeFallbackCompactStart = _compactInteractionStartBounds;
+            EndWidgetBoundsInteraction();
+            DisplayChangeWatcher?.ResumeRestore();
+            RestoreBackdropAfterInteraction();
+            HasMovedTitleBarDrag = false;
+            _ = manager.CompleteWidgetGroupDragAsync(
+                Config.Id,
+                originBounds,
+                onNotMergedFallback: () =>
+                {
+                    if (!IsClosing)
+                    {
+                        _expandedInteractionStartBounds = mergeFallbackExpandedStart;
+                        _compactInteractionStartBounds = mergeFallbackCompactStart;
+                        try
+                        {
+                            CompleteNonMergedDragPlacementAndRestore(
+                                hasMoved: true,
+                                normalRestoreReason,
+                                endBoundsInteraction: false);
+                        }
+                        finally
+                        {
+                            _expandedInteractionStartBounds = null;
+                            _compactInteractionStartBounds = null;
+                        }
+                    }
+                });
+            return;
+        }
+
+        manager?.CancelWidgetGroupDrag(Config.Id);
+        HasMovedTitleBarDrag = false;
+        CompleteNonMergedDragPlacementAndRestore(
+            hasMoved,
+            normalRestoreReason,
+            endBoundsInteraction: true);
+    }
+
+    private void CompleteNonMergedDragPlacementAndRestore(
+        bool hasMoved,
+        string layerRestoreReason,
+        bool endBoundsInteraction)
+    {
+        try
+        {
+            if (hasMoved)
             {
-                // The pointer is still resting on the just-dropped capsule; an
-                // immediate Smart hover-expand would look like the placement
-                // snapped back on its own.
-                _suppressHoverExpansionAfterDragUntilPointerExit = true;
+                CompleteCompactArrangementDrag();
+                RectInt32 finalBounds = GetActualWindowBounds();
+                finalBounds = CompleteExpandedWidgetDrag(finalBounds);
+                CommitUserPlacementFromWindow(WidgetPlacementSource.Drag);
+                if (_targetCollapsed)
+                {
+                    // The pointer is still resting on the just-dropped capsule; an
+                    // immediate Smart hover-expand would look like the placement
+                    // snapped back on its own.
+                    _suppressHoverExpansionAfterDragUntilPointerExit = true;
+                }
             }
         }
-        EndWidgetBoundsInteraction();
+        finally
+        {
+            if (endBoundsInteraction)
+            {
+                EndWidgetBoundsInteraction();
+                DisplayChangeWatcher?.ResumeRestore();
+            }
+        }
+
         OnDragEnd(hasMoved);
-        if (hasMoved && !IsCompactBoundsStateActive)
-        {
-            _ = App.Current?.WidgetManager?.CompleteWidgetGroupDragAsync(Config.Id);
-        }
-        else if (wasEngaged)
-        {
-            App.Current?.WidgetManager?.CancelWidgetGroupDrag(Config.Id);
-        }
-
-        DisplayChangeWatcher?.ResumeRestore();
-        HasMovedTitleBarDrag = false;
         RestoreBackdropAfterInteraction();
-        if (wasEngaged)
-        {
-            QueueBackdropRefresh();
-            App.Current?.WidgetManager?.RestoreTemporarilyRaisedWidgetsToDesktopLayer(
-                "drag-ended");
-        }
-
-        e.Handled = true;
+        QueueBackdropRefresh();
+        App.Current?.WidgetManager?.RestoreTemporarilyRaisedWidgetsToDesktopLayer(
+            layerRestoreReason);
     }
 
     // ── Resize logic ───────────────────────────────────────────
@@ -599,6 +663,7 @@ public abstract partial class WidgetWindowBase
             return;
         }
 
+        OnWidgetBoundsInteractionStarting();
         BeginWidgetBoundsInteraction();
         IsResizing = true;
         // Per-commit config sync from AppWindow.Changed would fight the
@@ -615,6 +680,8 @@ public abstract partial class WidgetWindowBase
         RectInt32 initialBounds = GetActualWindowBounds();
         InitialWindowPos = new PointInt32(initialBounds.X, initialBounds.Y);
         InitialWindowSize = new SizeInt32(initialBounds.Width, initialBounds.Height);
+        double initScale = Win32Helper.GetDpiScaleForPoint(InitialPointerPt.X, InitialPointerPt.Y);
+        _initialDragDpiScale = double.IsFinite(initScale) && initScale > 0 ? initScale : 1.0;
         _interactiveResizeMinimumSize = GetPhysicalMinimumWindowSize(
             initialBounds.X,
             initialBounds.Y,
@@ -722,15 +789,6 @@ public abstract partial class WidgetWindowBase
         {
             PersistCompletedWidgetResize(finalBounds);
         }
-        catch (Exception ex)
-        {
-            // R21-S2-01: persisting the final bounds reaches the settings store
-            // and can throw. Letting it escape skipped the whole resize cleanup
-            // chain in both pointer handlers (guide, capture, interaction depth,
-            // backdrop), leaving the window stuck in resize mode. The failure is
-            // logged instead; cleanup then runs on its normal path.
-            App.Log($"[Resize] Failed to persist completed widget resize: {ex}");
-        }
         finally
         {
             _deferInteractiveResizeConfigUpdates = false;
@@ -819,64 +877,12 @@ public abstract partial class WidgetWindowBase
         _deferTitleBarDragConfigUpdates = false;
         IsDragging = false;
         bool hasMoved = HasMovedTitleBarDrag;
-        // DEF-094: mirror the pointer-released path's wasEngaged gate — a
-        // capture loss without an engaged drag (system gesture, focus steal)
-        // must not churn the desktop-layer restore state.
-        bool wasEngaged = _isWindowDragEngaged;
-        _isWindowDragEngaged = false;
         DragCaptureElement = null;
-        if (wasEngaged)
-        {
-            App.Current?.ResizeGuideOverlay.EndDrag();
-        }
 
-        if (_isCoordinatedMoveDrag &&
-            App.Current?.WidgetManager?.CompleteCoordinatedMove(HWnd, hasMoved) == true)
-        {
-            _isCoordinatedMoveDrag = false;
-            App.Current.WidgetManager.CancelWidgetGroupDrag(Config.Id);
-            HasMovedTitleBarDrag = false;
-            App.Current.WidgetManager.RestoreTemporarilyRaisedWidgetsToDesktopLayer(
-                "coordinated-drag-capture-lost");
-            e.Handled = true;
-            return;
-        }
-
-        _isCoordinatedMoveDrag = false;
-        if (hasMoved)
-        {
-            CompleteCompactArrangementDrag();
-            RectInt32 finalBounds = GetActualWindowBounds();
-            finalBounds = CompleteExpandedWidgetDrag(finalBounds);
-            CommitUserPlacementFromWindow(WidgetPlacementSource.Drag);
-            if (_targetCollapsed)
-            {
-                _suppressHoverExpansionAfterDragUntilPointerExit = true;
-            }
-        }
-        EndWidgetBoundsInteraction();
-        OnDragEnd(hasMoved);
-        if (hasMoved && !IsCompactBoundsStateActive)
-        {
-            _ = App.Current?.WidgetManager?.CompleteWidgetGroupDragAsync(Config.Id);
-        }
-        else
-        {
-            App.Current?.WidgetManager?.CancelWidgetGroupDrag(Config.Id);
-        }
-        DisplayChangeWatcher?.ResumeRestore();
-        HasMovedTitleBarDrag = false;
-        RestoreBackdropAfterInteraction();
-        // DEF-094: same wasEngaged gate as the pointer-released path — a
-        // capture loss during a click that never engaged the drag must not
-        // churn the desktop-layer restore state.
-        if (wasEngaged)
-        {
-            QueueBackdropRefresh();
-            App.Current?.WidgetManager?.RestoreTemporarilyRaisedWidgetsToDesktopLayer(
-                "drag-capture-lost");
-        }
-
+        FinishTitleBarDragCore(
+            hasMoved,
+            "coordinated-drag-capture-lost",
+            "drag-capture-lost");
         e.Handled = true;
     }
 
@@ -987,9 +993,34 @@ public abstract partial class WidgetWindowBase
 
     // ── Tray animation helpers ─────────────────────────────────
 
-    protected WidgetTrayAnimationProfile GetTrayAnimationProfile()
+    private WidgetAnimationOptions? _trayAnimationOptionsOverride;
+
+    protected WidgetAnimationOptions GetEffectiveTrayAnimationOptions() =>
+        _trayAnimationOptionsOverride ?? WidgetAnimationSettings.From(SettingsService.Settings);
+
+    protected void SetTrayAnimationOptionsOverrideCore(WidgetAnimationOptions? optionsOverride)
     {
-        return TrayAnimation.CreateProfile(WidgetAnimationSettings.From(SettingsService.Settings));
+        _trayAnimationOptionsOverride = optionsOverride;
+    }
+
+    protected WidgetTrayAnimationProfile GetTrayAnimationProfile(bool isShowing = true)
+    {
+        // DeskBox exposes its own explicit tray show/hide animation toggle
+        // (EffectNone = off). Keep v1.5.9 parity so turning off global Windows
+        // UI animations does not silently break DeskBox's explicit tray
+        // animation setting (#1261), while still honoring High Contrast.
+        return TrayAnimation.CreateProfile(
+            GetEffectiveTrayAnimationOptions(),
+            isShowing,
+            !WindowsCompatibilityService.IsHighContrast);
+    }
+
+    protected WidgetTrayAnimationProfile GetSingleWidgetAnimationProfile(bool isShowing)
+    {
+        return TrayAnimation.CreateSingleWidgetLifecycleProfile(
+            GetEffectiveTrayAnimationOptions(),
+            isShowing,
+            !WindowsCompatibilityService.IsHighContrast);
     }
 
     protected void LogTrayWindow(string message)

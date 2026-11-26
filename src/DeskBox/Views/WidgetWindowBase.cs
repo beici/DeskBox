@@ -40,7 +40,6 @@ public abstract partial class WidgetWindowBase : Window
     private static readonly UIntPtr DesktopPinnedActivationSubclassId = new(0xDDB5);
 
     private static readonly int[] BackdropRefreshDelays = [80, 240, 580];
-    private static readonly TimeSpan InactiveBackdropControllerRetention = TimeSpan.FromSeconds(3);
     private static readonly ConditionalWeakTable<SolidColorBrush, object> MutableBrushes = new();
     private static readonly object MutableBrushMarker = new();
 
@@ -48,7 +47,7 @@ public abstract partial class WidgetWindowBase : Window
     // Set by derived classes in their constructors before calling ConfigureWindowCore().
     protected SettingsService SettingsService = null!;
     protected IntPtr HWnd;
-    protected AppWindow AppWindow = null!;
+    protected new AppWindow AppWindow = null!;
     protected WidgetWindowDiagnostics Diagnostics = null!;
     protected WidgetTrayAnimationController TrayAnimation = null!;
     /// <summary>
@@ -70,7 +69,8 @@ public abstract partial class WidgetWindowBase : Window
     private Windows.UI.Color _lastLegacyAccentTintColor;
     private double _lastLegacyAccentOpacity;
     private BackdropSignature? _lastAppliedBackdropSignature;
-    private WinUIEx.TransparentTintBackdrop? _solidColorBackdrop;
+    private SolidTintSystemBackdrop? _solidColorBackdrop;
+    private ElementBackdropTargetBridge? _materialBackdropBridge;
     protected SystemBackdropConfiguration? BackdropConfiguration;
     protected ICompositionSupportsSystemBackdrop? BackdropTarget;
     protected bool IsSolidColorBackdropActive { get; private set; }
@@ -78,7 +78,6 @@ public abstract partial class WidgetWindowBase : Window
     // ── Protected state: backdrop refresh ──────────────────────
     protected long BackdropRefreshGeneration;
     private DispatcherQueueTimer? _backdropRefreshTimer;
-    private DispatcherQueueTimer? _inactiveBackdropCleanupTimer;
     private int _backdropRefreshStage;
     private bool _isTrackedForDiagnostics;
 
@@ -91,6 +90,7 @@ public abstract partial class WidgetWindowBase : Window
     protected Win32Helper.POINT InitialPointerPt;
     protected PointInt32 InitialWindowPos;
     protected SizeInt32 InitialWindowSize;
+    private double _initialDragDpiScale = 1.0;
     protected FrameworkElement? DragCaptureElement;
     private bool _isCoordinatedMoveDrag;
     // A title-bar or drag-handle press only *arms* a drag. Every side effect
@@ -123,7 +123,9 @@ public abstract partial class WidgetWindowBase : Window
     protected bool IsRaisedFromManager;
     protected bool KeepRaisedUntilDeactivate;
     protected bool RestoreDesktopLayerWhenIdle;
-    protected bool IsHideAnimationRunning;
+    protected internal bool IsHideAnimationRunning;
+    protected internal bool IsTrayShowAnimationInFlight;
+    protected bool SuppressAppWindowCompactVisibilityNotification;
     protected DateTime LastElevateForInteractionUtc = DateTime.MinValue;
     protected DispatcherQueueTimer? TopMostSafetyTimer;
     private Win32Helper.SubclassProc? _desktopPinnedActivationSubclassProc;
@@ -131,7 +133,7 @@ public abstract partial class WidgetWindowBase : Window
     private PointerEventHandler? _desktopPinnedPointerPressedHandler;
 
     // ── Protected state: closing ───────────────────────────────
-    protected bool IsClosing;
+    protected internal bool IsClosing;
 
     /// <summary>
     /// Parameterless constructor required by the WinUI 3 XAML compiler.
@@ -164,6 +166,8 @@ public abstract partial class WidgetWindowBase : Window
 
     /// <summary>The opacity value (0–1) used for backdrop tinting.</summary>
     protected abstract double WidgetOpacity { get; }
+
+    protected virtual bool IsWindowVisibleForBackdrop => true;
 
     /// <summary>The root XAML element (typically RootGrid).</summary>
     protected abstract FrameworkElement RootElement { get; }
@@ -208,6 +212,7 @@ public abstract partial class WidgetWindowBase : Window
         if (!IsClosing)
         {
             WidgetShellControl.ApplyPerformanceSettings();
+            ReconcileCollapsedContentWarmthPreference();
         }
     }
 
@@ -224,6 +229,11 @@ public abstract partial class WidgetWindowBase : Window
         // auto-collapses while the user browses a menu that extends past the
         // expanded bounds (the pointer reads as outside the window).
         if (ShellContextMenuProxy.IsMenuRoundInFlight)
+        {
+            return true;
+        }
+
+        if (HWnd != IntPtr.Zero && WidgetEditorPopoverWindow.HasOpenPopoverForOwner(HWnd))
         {
             return true;
         }
@@ -249,7 +259,7 @@ public abstract partial class WidgetWindowBase : Window
             return true;
         }
 
-        return false;
+        return HasActiveFocusedTextInput(xamlRoot);
     }
 
     private static bool IsToolTipPopup(Popup popup)
@@ -260,6 +270,35 @@ public abstract partial class WidgetWindowBase : Window
         }
 
         return popup.Child is FrameworkElement { Parent: ToolTip };
+    }
+
+    private bool HasActiveFocusedTextInput(XamlRoot xamlRoot)
+    {
+        if (HWnd == IntPtr.Zero)
+        {
+            return false;
+        }
+
+        object? focused;
+        try
+        {
+            focused = Microsoft.UI.Xaml.Input.FocusManager.GetFocusedElement(xamlRoot);
+        }
+        catch
+        {
+            return false;
+        }
+
+        if (focused is not DependencyObject focusedDep ||
+            !DeskBox.Helpers.TransientInputFocusGuard.IsInsideTextInputControl(focusedDep))
+        {
+            return false;
+        }
+
+        IntPtr fg = Win32Helper.GetForegroundWindow();
+        return fg == HWnd ||
+               DeskBox.Helpers.TransientInputFocusGuard.IsWindowsTextInputExperienceWindow(fg) ||
+               DeskBox.Helpers.TransientInputFocusGuard.IsCurrentProcessPopupBridge(fg);
     }
 
     /// <summary>Allows hosts with custom title bars to update collapse actions.</summary>
@@ -353,6 +392,11 @@ public abstract partial class WidgetWindowBase : Window
 
     protected void CleanupBase()
     {
+        if (HWnd != IntPtr.Zero)
+        {
+            WidgetEditorPopoverWindow.ClosePopoversForOwner(HWnd);
+        }
+
         CancelPendingTitleBarDragFrame();
         CompleteBoundsInteractionFrameMetrics(ref _titleBarDragFrameMetrics, "drag", "closed");
         CancelPendingInteractiveResizeFrame();
@@ -364,6 +408,8 @@ public abstract partial class WidgetWindowBase : Window
         App.Current?.ResizeGuideOverlay?.EndResize();
         RemoveDesktopPinnedPointerRouting();
         RemoveDesktopPinnedActivationGuard();
+        RootElement.Loaded -= WidgetRootElement_Loaded;
+        RootElement.ActualThemeChanged -= WidgetRootElement_ActualThemeChanged;
         WidgetShellControl.HostedContentChanged -= WidgetShellControl_HostedContentChanged;
         CleanupWidgetGrouping();
         CleanupWidgetCollapse();
@@ -372,15 +418,19 @@ public abstract partial class WidgetWindowBase : Window
         try { WidgetShellControl.ReleaseOwnedCompositionResources(); }
         catch (Exception ex) { App.LogVerbose($"[Composition] Shell cleanup failed: {ex.Message}"); }
         StopBackdropRefreshTimer();
-        StopInactiveBackdropCleanupTimer();
         ReleaseTopMostSafetyTimer();
         DetachXamlRootScaleWatcher();
         CleanupWidgetForegroundAppearance();
         DisplayChangeWatcher?.Dispose();
         DisplayChangeWatcher = null;
-        ClearSolidColorBackdrop();
-        DisposeAcrylicController();
-        DisposeMicaController();
+        try { ClearSolidColorBackdrop(); }
+        catch (Exception ex) { App.LogVerbose($"[Backdrop] Solid backdrop cleanup failed: {ex.Message}"); }
+        try { DisposeAcrylicController(); }
+        catch (Exception ex) { App.LogVerbose($"[Backdrop] Acrylic cleanup failed: {ex.Message}"); }
+        try { DisposeMicaController(); }
+        catch (Exception ex) { App.LogVerbose($"[Backdrop] Mica cleanup failed: {ex.Message}"); }
+        try { DisposeMaterialBackdropBridge(); }
+        catch (Exception ex) { App.LogVerbose($"[Backdrop] Material bridge cleanup failed: {ex.Message}"); }
         WidgetLayerService.ReleaseWindow(HWnd);
         TrackWindowClosedForDiagnostics();
     }
@@ -532,4 +582,14 @@ public abstract partial class WidgetWindowBase : Window
         PerformanceLogger.TrackWindowClose(LogPrefix);
         _isTrackedForDiagnostics = false;
     }
+
+    private protected bool ResolveKeepCapsuleContentWarm() =>
+        SettingsService is { } settingsService &&
+        PerformanceSettingsPolicy.ResolveEffectiveKeepCapsuleContentWarm(settingsService.Settings);
+
+    private protected bool IsAnyTrayOrSharedAnimationActive =>
+        IsTrayShowAnimationInFlight ||
+        IsHideAnimationRunning ||
+        TrayAnimation.IsPositionTransitionActive ||
+        WidgetCompactAnimationCoordinator.HasActiveAnimations;
 }

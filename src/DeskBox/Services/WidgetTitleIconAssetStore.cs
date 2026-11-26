@@ -227,7 +227,16 @@ public sealed class WidgetTitleIconAssetStore
                 if (!string.Equals(stale, targetPath, StringComparison.OrdinalIgnoreCase) &&
                     !string.Equals(stale, tempPath, StringComparison.OrdinalIgnoreCase))
                 {
-                    File.Delete(stale);
+                    for (int attempt = 0; ; attempt++)
+                    {
+                        try { File.Delete(stale); break; }
+                        catch (IOException) when (attempt == 0) { await Task.Delay(50); }
+                        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                        {
+                            App.Log($"[AssetStore] Stale asset delete failed: {ex.Message}");
+                            break;
+                        }
+                    }
                 }
             }
 

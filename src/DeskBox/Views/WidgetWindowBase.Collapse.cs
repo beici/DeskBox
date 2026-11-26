@@ -34,6 +34,7 @@ internal enum WidgetCompactWarmupSliceResult
 {
     Blocked,
     Progressed,
+    RenderCommitStarted,
     Ready
 }
 
@@ -66,6 +67,10 @@ public abstract partial class WidgetWindowBase
     private const int CompactExpansionPrimeNodeBudgetUrgent = 192;
     private const double CompactExpansionPrimeTimeBudgetUrgentMs = 16;
     private const int CompactHoverRecoveryProbeMs = 120;
+    internal const int PostCollapseSoftTrimDelayMs = 15_000;
+    internal const int PostCollapseHibernationDelayMs = 90_000;
+    private const int CompactHoverIntentPrewarmDelayMs = 120;
+    private const int MaxPooledOneShotTimers = 13;
     private const int CompactDragSessionRecoveryProbeMs = 120;
     private const int CompactLayerRestoreFallbackMs = 120;
     private static readonly int[] CompactBoundsSettleDelaysMs = [80, 320, 900];
@@ -82,6 +87,14 @@ public abstract partial class WidgetWindowBase
     private OwnedOneShotDispatcherTimer? _compactExpansionReadinessDeadlineTimer;
     private OwnedOneShotDispatcherTimer? _compactExpansionReadyCallbackDeadlineTimer;
     private OwnedOneShotDispatcherTimer? _compactLayerRestoreFallbackTimer;
+    private OwnedOneShotDispatcherTimer? _deferredContentHydrationFallbackTimer;
+    private OwnedOneShotDispatcherTimer? _collapsedSoftTrimTimer;
+    private OwnedOneShotDispatcherTimer? _collapsedContentHibernationTimer;
+    private OwnedOneShotDispatcherTimer? _compactHoverPrewarmTimer;
+    private OneShotTimerPool<DispatcherQueueTimer>? _oneShotTimerPool;
+    private bool _isNativeCompactMouseTracking;
+    private bool _nativeCompactMouseActivityQueued;
+    private bool _nativeCompactMouseLeaveQueued;
     private DispatcherQueueTimer? _overlayDragCuePollTimer;
     private int _overlayDragCueOutsideStreak;
     private CancellationTokenSource? _compactExpansionWarmupCancellation;
@@ -102,6 +115,7 @@ public abstract partial class WidgetWindowBase
         SettingsService.WidgetCompactExpansionDirectionAuto;
     private long _collapseAnimationStarted;
     private int _collapseAnimationDurationMs;
+    private bool _collapseAnimationRedirectedMidFlight;
     private long _collapseAnimationGeneration;
     private long _compactLayerRestoreGeneration;
     private long _expandedWidgetLayerLeaseGeneration;
@@ -110,7 +124,7 @@ public abstract partial class WidgetWindowBase
     /// True while an expanded capsule lease owns this window's layer; derived
     /// hosts must not force-demote the window until the collapse re-beds it.
     /// </summary>
-    protected bool HasExpandedWidgetLayerLease => _expandedWidgetLayerLeaseGeneration != 0;
+    protected internal bool HasExpandedWidgetLayerLease => _expandedWidgetLayerLeaseGeneration != 0;
 
     /// <summary>
     /// Ends the expanded capsule lease without touching the layer. Manager
@@ -137,6 +151,29 @@ public abstract partial class WidgetWindowBase
     private long _compactExpansionRequestGeneration;
     private PendingCompactExpansion? _pendingCompactExpansion;
     private WidgetCompactAnimationFrameTracker? _compactAnimationFrameTracker;
+    private bool _perfWasWarmed;
+    private double _perfDeferredHoldMs;
+    private double _perfSetStateRefreshMs;
+    private double _perfSetStateRaiseMs;
+    private double _perfSetStateResolveMs;
+    private double _perfFreezeLayoutMs;
+    private double _perfBorderAndDpiMs;
+    private double _perfPrepareShellMs;
+    private double _perfPostClockStartMs;
+    private double _perfWorkingSetStartMB;
+    private int _perfXamlSizeChanges;
+    private int _perfXamlLayouts;
+    private int _perfPeakConcurrent;
+    private bool _perfLayoutHooksAttached;
+    private string? _pendingCompactPerfLine;
+    private double _compactWarmupRenderBeginElapsedMs;
+    private int _compactWarmupRenderFramesRemaining;
+    private TaskCompletionSource<bool>? _compactWarmupFramesCommitted;
+    private EventHandler<object>? _compactWarmupFrameHandler;
+    private EventHandler<object>? _deferredContentHydrationFrameHandler;
+    private long _deferredExpandedContentHydrationGeneration;
+    private bool _deferExpandedContentHydrationForActiveTransition;
+    private bool _isHoldingBoundsTransitionForDeferredHydration;
     private WidgetCompactTransitionVisualProfile _collapseAnimationVisualProfile =
         WidgetCompactTransitionVisualProfile.Resolve(
             SettingsService.WidgetCompactAnimationSmooth,
@@ -158,39 +195,18 @@ public abstract partial class WidgetWindowBase
     private int _collapseAnimationFrameRateCap;
     private readonly WidgetAnimationFramePacingPolicy _collapseAnimationPacing = new();
     private RectInt32 _collapseAnimationLastCommittedBounds;
-    // Clamped-delta geometry timeline. See
-    // WidgetCompactTransitionProgressPolicy: raw elapsed time turned any UI
-    // thread stall into a jump, so progress is accumulated from capped frame
-    // steps and the stalled remainder is only reported.
-    private long _collapseAnimationProgressTimestamp;
-    private double _collapseAnimationProgressMs;
-    private double _collapseAnimationStalledMs;
-    private double _collapseAnimationMaximumStallMs;
-    private bool _hasCommittedCollapseAnimationFrame;
-    private RectInt32 _pendingBoundsMoveFallbackBounds;
-    private Action? _beginApplyingBoundsCallback;
-    private Action<bool>? _endApplyingBoundsCallback;
-    private Action? _pendingBoundsMoveFallbackCallback;
-    private (Action? Committed, Action? CommitFailed) _pendingBoundsCommitCallbacks;
-
-    // Transition-start cost, sampled only while performance logging is on. The
-    // setup runs before the animation clock starts, so its cost is invisible to
-    // the frame tracker of its own transition - but a capsule that is already
-    // animating pays for it as a dropped frame.
-    private double _compactTransitionPresentationMs;
-    private double _compactTransitionLayoutResolveMs;
     private bool _isShellTransitionActive;
     private bool _isBoundsInteractionActive;
     private bool _isRaisedForExpandedState;
     private bool _restoreDesktopLayerAfterExpandedState;
     private int _compactLayerRestoreCommittedFrames;
     private bool _isSmartPinnedOpen;
-    private bool _isTitleBarClickCollapseCandidate;
     private bool _isCompactExpansionWarmupRunning;
     private bool _isCompactExpansionWarmupUrgent;
     private bool _isCompactExpansionWarmed;
     private bool _isCompactExpansionVisualTreePrimed;
     private long _compactExpansionWarmupEpoch = -1;
+    private long _compactExpansionWorkingSetEpoch = -1;
     private long _hostedContentSwapTimestamp;
     private Queue<DependencyObject>? _compactExpansionPrimeQueue;
     private bool _isCompactHoverRecoveryRegistered;
@@ -215,10 +231,17 @@ public abstract partial class WidgetWindowBase
         long RequestedAtTimestamp);
 
     private bool IsCompactExpansionReady =>
+        !IsCollapsedContentHibernated &&
         WidgetCompactWarmupPolicy.IsExpansionReady(
             _isCompactExpansionWarmed,
             _compactExpansionWarmupEpoch,
             App.MemoryCleanupEpoch);
+
+    private bool IsWarmLiveContentExpansionReady =>
+        IsCompactExpansionReady &&
+        WidgetShellControl.ShellContent is not null &&
+        (IsKeepCapsuleContentWarmEnabled ||
+         _compactExpansionWorkingSetEpoch == App.WorkingSetTrimEpoch);
 
     /// <summary>
     /// True while compact bounds are active or transitioning. Derived windows use this
@@ -243,21 +266,12 @@ public abstract partial class WidgetWindowBase
 
     internal WidgetCompactViewState CurrentCompactViewState => _compactViewState;
 
+    internal bool IsSettledCollapsedCapsule =>
+        IsWidgetCollapsedBoundsActive &&
+        !IsCompactTransitionActive &&
+        _targetCollapsed;
+
     public bool IsCompactArrangementActive => _collapseInitialized && _targetCollapsed;
-
-    /// <summary>
-    /// True while a compact expand/collapse morph is rendering on this host.
-    /// Peer z-order normalization defers while any visible window reports
-    /// this: an EndDeferWindowPos batch landing mid-morph forces a DWM
-    /// recomposition that stalls the morph's next presentation frame, which
-    /// users see as the whole bar flashing during rapid hover expansion.
-    /// </summary>
-    public bool IsCompactAnimationRendering =>
-        _compactAnimationFrameTracker is not null ||
-        _isCollapseAnimationRendering ||
-        _isShellTransitionActive;
-
-    public bool IsCompactCollapsedState => IsCompactBoundsStateActive;
 
     public void ApplyCompactArrangement(RectInt32 bounds, bool constrainSize)
     {
@@ -364,20 +378,6 @@ public abstract partial class WidgetWindowBase
             Config,
             SettingsService.Settings.WidgetCollapseBehavior);
 
-    /// <summary>
-    /// True when the capsule is this widget's resting form: Smart always returns
-    /// to it once the pointer leaves, Click keeps the manually persisted state.
-    /// Callers that reason about the widget's place in the desktop layout - margin
-    /// entry, for one - must measure the resting geometry, because a hover
-    /// expansion temporarily covers the neighbours below the capsule.
-    /// </summary>
-    protected bool RestsCollapsed => EffectiveCollapseBehavior switch
-    {
-        WidgetCollapseBehavior.Smart => true,
-        WidgetCollapseBehavior.Click => Config.IsCollapsed,
-        _ => false
-    };
-
     protected virtual bool SupportsCompactDropExpansion =>
         Config.WidgetKind is WidgetKind.File or WidgetKind.Todo or WidgetKind.QuickCapture;
 
@@ -458,7 +458,7 @@ public abstract partial class WidgetWindowBase
         return true;
     }
 
-    protected void RefreshCompactPresentation()
+    protected void RefreshCompactPresentation(bool reapplySurfaceState = true)
     {
         if (!_collapseInitialized || IsClosing)
         {
@@ -466,10 +466,28 @@ public abstract partial class WidgetWindowBase
         }
 
         WidgetShellControl.SetCompactPresentation(CreateCompactPresentation());
+        if (!reapplySurfaceState)
+        {
+            return;
+        }
         if (_targetCollapsed)
         {
             ApplyCompactSurfaceState();
         }
+    }
+
+    protected void ExpandWidgetFromHost()
+    {
+        if (!_collapseInitialized || IsClosing || !_targetCollapsed)
+        {
+            return;
+        }
+
+        SetCollapsedState(
+            false,
+            persistManualState: false,
+            animate: true,
+            allowDuringInteraction: true);
     }
 
     protected void CollapseWidgetFromHost()
@@ -489,58 +507,6 @@ public abstract partial class WidgetWindowBase
             allowDuringInteraction: true);
     }
 
-    /// <summary>
-    /// Arms a plain title-bar click as a collapse candidate for Click behavior.
-    /// The collapse itself is deferred to the release so a drag (or a click that
-    /// opens the flyout) cannot be mistaken for a collapse request (DEF-059).
-    /// </summary>
-    protected void BeginTitleBarClickCollapse(PointerRoutedEventArgs e, bool isTitleArea)
-    {
-        CancelPendingTitleBarClickCollapse();
-        if (!isTitleArea ||
-            EffectiveCollapseBehavior != WidgetCollapseBehavior.Click ||
-            _targetCollapsed ||
-            !e.GetCurrentPoint(WidgetShellControl.TitleBar).Properties.IsLeftButtonPressed)
-        {
-            return;
-        }
-
-        _isTitleBarClickCollapseCandidate = true;
-    }
-
-    protected void CompleteTitleBarClickCollapse(PointerRoutedEventArgs e, bool hasMoved)
-    {
-        bool isCandidate = _isTitleBarClickCollapseCandidate;
-        _isTitleBarClickCollapseCandidate = false;
-        if (!isCandidate ||
-            hasMoved ||
-            e.GetCurrentPoint(WidgetShellControl.TitleBar).Properties.PointerUpdateKind !=
-                Microsoft.UI.Input.PointerUpdateKind.LeftButtonReleased ||
-            EffectiveCollapseBehavior != WidgetCollapseBehavior.Click ||
-            _targetCollapsed)
-        {
-            return;
-        }
-
-        // Let the current pointer-release handler finish its drag cleanup first,
-        // then collapse on the next UI turn without a fixed click delay.
-        DispatcherQueue.TryEnqueue(() =>
-        {
-            if (!IsClosing &&
-                EffectiveCollapseBehavior == WidgetCollapseBehavior.Click &&
-                !_targetCollapsed &&
-                !HasBlockingFlyoutOpen())
-            {
-                CollapseWidgetFromHost();
-            }
-        });
-    }
-
-    protected void CancelPendingTitleBarClickCollapse()
-    {
-        _isTitleBarClickCollapseCandidate = false;
-    }
-
     protected void SetCollapseBehaviorOverride(WidgetCollapseBehavior behavior)
     {
         WidgetCollapseBehaviorNames.SetOverride(Config, behavior);
@@ -551,90 +517,6 @@ public abstract partial class WidgetWindowBase
         ApplyCompactTooltips();
         ApplyEffectiveCollapseBehavior(animate: true);
         App.Current?.WidgetManager?.RefreshCapsuleBarLayout();
-    }
-
-    /// <summary>
-    /// Refreshes the persisted capsule placement after an expanded host was
-    /// moved by a non-interactive path (margin entry — single widget, batch,
-    /// and dialog-cancel restore all route here). Interactive drag/resize
-    /// already keep the capsule pair in step via CompleteExpandedWidgetDrag /
-    /// RecaptureCompactPlacementAfterExpandedResize, so this hook only closes
-    /// the gap left by those other paths. The live HWND bounds are the source
-    /// of truth at this point (the caller has already SetWindowPos'd), so no
-    /// parameters are needed. Without the refresh the next collapse would
-    /// resolve the capsule from the stale placement and snap back to the
-    /// pre-move spot (N1). Expanded-mode hosts with no persisted placement
-    /// need no repair — the first collapse derives the capsule from the new
-    /// bounds anyway.
-    /// </summary>
-    public void RefreshCompactPlacementAfterBoundsMove()
-    {
-        if (!DispatcherQueue.HasThreadAccess)
-        {
-            DispatcherQueue.TryEnqueue(RefreshCompactPlacementAfterBoundsMove);
-            return;
-        }
-
-        if (_targetCollapsed ||
-            IsClosing ||
-            !UsesCompactExpansionGeometry() ||
-            Config.CompactPlacement is null)
-        {
-            return;
-        }
-
-        RefreshCompactPlacementFromExpandedBounds(persist: true);
-    }
-
-    /// <summary>
-    /// Force-re-derives the capsule placement from the live expanded bounds
-    /// (margin paths): the previous placement is stale after a move, so it is
-    /// cleared and captured again from the measured capsule at the new spot.
-    /// Distinct from <see cref="EnsureCompactPlacementFromExpandedBounds"/>,
-    /// which never rewrites a placement the user already owns.
-    /// </summary>
-    private void RefreshCompactPlacementFromExpandedBounds(bool persist)
-    {
-        if (_targetCollapsed || !UsesCompactExpansionGeometry() || IsClosing)
-        {
-            return;
-        }
-
-        // A hover peek is a transient expansion: the resting capsule has not
-        // moved, and re-anchoring the placement to the peek rect's expansion
-        // pivot silently parked the capsule at the panel's far edge — a capsule
-        // resting at the panel's top came back after a restart glued to the
-        // panel's bottom, buried underneath the neighbour below it (DEF-065).
-        // The user-owned placement is kept; legitimate capsule moves translate
-        // it explicitly.
-        if (RestsCollapsed && CurrentCompactViewState == WidgetCompactViewState.Peek)
-        {
-            App.LogVerbose(
-                $"[Compact] Peek expansion keeps the capsule placement id={Config.Id} hwnd=0x{HWnd.ToInt64():X}");
-            return;
-        }
-
-        WidgetCompactExpansionAnchor automaticAnchor =
-            _compactExpansionAnchor ??
-            WidgetCompactExpansionCalculator.FromPositionAnchor(
-                Config.CompactPlacement?.PositionAnchor ?? Config.PositionAnchor) ??
-            WidgetCompactExpansionAnchor.LeftTop;
-        WidgetCompactExpansionAnchor anchor =
-            WidgetCompactExpansionDirectionPolicy.Apply(
-                SettingsService.Settings.WidgetCompactExpansionDirection,
-                [automaticAnchor])[0];
-
-        Config.CompactPlacement = null;
-        InvalidateStableCompactBounds();
-        RectInt32 expanded = GetCurrentWindowBounds();
-        RectInt32 measuredCompact = GetCompactBounds(expanded);
-        PointInt32 pivot = WidgetCompactExpansionCalculator.GetPivot(expanded, anchor);
-        RectInt32 fresh = WidgetCompactExpansionCalculator.CreateBoundsFromPivot(
-            pivot,
-            new SizeInt32(measuredCompact.Width, measuredCompact.Height),
-            anchor);
-        _compactExpansionAnchor = anchor;
-        CaptureCompactPlacement(fresh, persist);
     }
 
     /// <summary>
@@ -682,15 +564,6 @@ public abstract partial class WidgetWindowBase
             IsClosing ||
             Config.CompactPlacement is not null)
         {
-            return;
-        }
-
-        // Same peek guard as RefreshCompactPlacementFromExpandedBounds: a hover
-        // peek must not seed the one-time placement from its temporary panel.
-        if (RestsCollapsed && CurrentCompactViewState == WidgetCompactViewState.Peek)
-        {
-            App.LogVerbose(
-                $"[Compact] Peek expansion does not seed a placement id={Config.Id} hwnd=0x{HWnd.ToInt64():X}");
             return;
         }
 
@@ -788,6 +661,9 @@ public abstract partial class WidgetWindowBase
         return new CompactInteractionLease(this, reason);
     }
 
+    internal IDisposable AcquirePopoverInteraction(string reason) =>
+        AcquireCompactInteraction(reason);
+
     protected void EndCompactInteraction()
     {
         _compactInteractionDepth = Math.Max(0, _compactInteractionDepth - 1);
@@ -877,6 +753,7 @@ public abstract partial class WidgetWindowBase
 
     protected void BeginWidgetBoundsInteraction()
     {
+        SettleCollapseAnimationBeforeBoundsInteraction();
         CaptureExpandedPairInteraction();
         _isBoundsInteractionActive = true;
         BeginCompactInteraction();
@@ -929,7 +806,13 @@ public abstract partial class WidgetWindowBase
         RefreshCompactPresentation();
         ApplyCompactTooltips();
         ApplyCollapseBehaviorVisuals();
-        ApplyCollapsedStateImmediately(RestsCollapsed);
+        bool initiallyCollapsed = EffectiveCollapseBehavior switch
+        {
+            WidgetCollapseBehavior.Smart => true,
+            WidgetCollapseBehavior.Click => Config.IsCollapsed,
+            _ => false
+        };
+        ApplyCollapsedStateImmediately(initiallyCollapsed);
         ObserveCompactOverrides();
         QueueCompactExpansionWarmup();
         StartCompactHoverRecoveryProbe();
@@ -954,6 +837,12 @@ public abstract partial class WidgetWindowBase
         CancelPendingCompactExpansion();
         CancelTimer(ref _compactExpansionReadyCallbackDeadlineTimer);
         CancelDeferredExpandedLayerRestore();
+        CancelDeferredExpandedContentHydration();
+        CancelCollapsedHibernationTimers();
+        _oneShotTimerPool?.DrainAll();
+        _isNativeCompactMouseTracking = false;
+        _nativeCompactMouseActivityQueued = false;
+        _nativeCompactMouseLeaveQueued = false;
         ReleaseExpandedWidgetLayerLease("compact-cleanup");
         StopCollapseAnimation();
         WidgetShellControl.CancelResponsiveLayoutTransition();
@@ -962,7 +851,7 @@ public abstract partial class WidgetWindowBase
         WidgetShellControl.CollapseRequested -= WidgetShellControl_CollapseRequested;
         WidgetShellControl.ExpandRequested -= WidgetShellControl_ExpandRequested;
         WidgetShellControl.OverlayDragCueArmRequested -= WidgetShellControl_OverlayDragCueArmRequested;
-        StopOverlayDragCuePoll();
+        ReleaseOverlayDragCuePollTimer();
         WidgetShellControl.CompactBodyExpandRequested -= WidgetShellControl_CompactBodyExpandRequested;
         WidgetShellControl.CompactPointerEntered -= WidgetShellControl_CompactPointerEntered;
         WidgetShellControl.CompactPointerMoved -= WidgetShellControl_CompactPointerMoved;
@@ -997,13 +886,202 @@ public abstract partial class WidgetWindowBase
         // A working-set trim made the primed expansion layout cold again
         // (IsCompactExpansionReady now fails the epoch check). Re-arm the
         // background warm-up so the next hover expand does not hit the
-        // readiness deadline; visible widgets promote their re-priming to
-        // the urgent queue because the user is one hover away from it.
-        QueueCompactExpansionWarmup(
-            urgent: HWnd != IntPtr.Zero && Win32Helper.IsWindowVisible(HWnd));
+        // readiness deadline; the slice still defers to application idle.
+        QueueCompactExpansionWarmup();
     }
 
-    private void QueueCompactExpansionWarmup(bool urgent = false)
+    internal bool IsTargetCollapsed => _targetCollapsed;
+
+    private bool IsKeepCapsuleContentWarmEnabled => ResolveKeepCapsuleContentWarm();
+
+    private void ScheduleCompactHoverIntentPrewarmIfNeeded()
+    {
+        if (!_collapseInitialized ||
+            !_targetCollapsed ||
+            IsClosing ||
+            IsCompactExpansionReady ||
+            IsKeepCapsuleContentWarmEnabled ||
+            _compactHoverPrewarmTimer is not null)
+        {
+            return;
+        }
+
+        ScheduleTimer(
+            ref _compactHoverPrewarmTimer,
+            CompactHoverIntentPrewarmDelayMs,
+            OnCompactHoverPrewarmTimerElapsed);
+    }
+
+    private void OnCompactHoverPrewarmTimerElapsed()
+    {
+        _compactHoverPrewarmTimer = null;
+        if (!_collapseInitialized ||
+            !_targetCollapsed ||
+            IsClosing ||
+            !_isPointerOverWidget ||
+            _isCollapseAnimationRendering ||
+            _isShellTransitionActive ||
+            _isBoundsInteractionActive ||
+            IsCompactExpansionReady)
+        {
+            return;
+        }
+
+        if (IsAnyTrayOrSharedAnimationActive) { ScheduleCompactHoverIntentPrewarmIfNeeded(); return; }
+        QueueCompactExpansionWarmup(urgent: true, attachHibernated: true);
+    }
+
+    internal void ReconcileCollapsedContentWarmthPreference()
+    {
+        if (!_collapseInitialized || !_targetCollapsed || IsClosing)
+        {
+            return;
+        }
+
+        if (IsKeepCapsuleContentWarmEnabled)
+        {
+            CancelTimer(ref _collapsedContentHibernationTimer);
+            QueueCompactExpansionWarmup();
+            return;
+        }
+
+        if (!HasUserCompactExpansionIntent() && !_isCompactExpansionWarmupUrgent)
+        {
+            CancelCompactExpansionWarmup();
+        }
+
+        ArmCollapsedContentHibernationTimer();
+    }
+
+    protected virtual bool IsCollapsedContentHibernated => false;
+
+    protected virtual bool TryHibernateCollapsedContent() => false;
+
+    protected virtual bool EnsureCollapsedContentViewAttached() => false;
+
+    protected virtual void OnCollapsedSoftTrim()
+    {
+        WidgetShellControl.TrimCollapsedTransientVisuals();
+    }
+
+    private void CancelCollapsedHibernationTimers()
+    {
+        CancelTimer(ref _collapsedSoftTrimTimer);
+        CancelTimer(ref _collapsedContentHibernationTimer);
+        CancelTimer(ref _compactHoverPrewarmTimer);
+    }
+
+    protected void ArmCollapsedContentHibernationIfSettled()
+    {
+        if (_collapseInitialized && _targetCollapsed && !IsClosing)
+        {
+            ArmCollapsedContentHibernationTimer();
+            if (IsKeepCapsuleContentWarmEnabled)
+            {
+                QueueCompactExpansionWarmup();
+            }
+        }
+    }
+
+    private void ArmCollapsedContentHibernationTimer()
+    {
+        if (!_collapseInitialized ||
+            !_targetCollapsed ||
+            IsClosing ||
+            IsCollapsedContentHibernated ||
+            _isPointerOverWidget ||
+            _isCompactDragInside)
+        {
+            return;
+        }
+
+        if (_collapsedSoftTrimTimer is null)
+        {
+            ScheduleTimer(
+                ref _collapsedSoftTrimTimer,
+                PostCollapseSoftTrimDelayMs,
+                OnCollapsedSoftTrimTimerElapsed);
+        }
+
+        if (IsKeepCapsuleContentWarmEnabled)
+        {
+            CancelTimer(ref _collapsedContentHibernationTimer);
+            return;
+        }
+
+        if (_collapsedContentHibernationTimer is not null)
+        {
+            return;
+        }
+
+        ScheduleTimer(
+            ref _collapsedContentHibernationTimer,
+            PostCollapseHibernationDelayMs,
+            OnCollapsedContentHibernationTimerElapsed);
+    }
+
+    private void OnCollapsedSoftTrimTimerElapsed()
+    {
+        _collapsedSoftTrimTimer = null;
+        if (!_collapseInitialized ||
+            !_targetCollapsed ||
+            IsClosing ||
+            IsCollapsedContentHibernated ||
+            _isPointerOverWidget ||
+            _isCompactDragInside ||
+            _isCollapseAnimationRendering ||
+            _isShellTransitionActive ||
+            _isBoundsInteractionActive ||
+            _compactInteractionDepth > 0 ||
+            HasBlockingFlyoutOpen())
+        {
+            return;
+        }
+
+        OnCollapsedSoftTrim();
+    }
+
+    private void OnCollapsedContentHibernationTimerElapsed()
+    {
+        _collapsedContentHibernationTimer = null;
+        if (IsKeepCapsuleContentWarmEnabled)
+        {
+            return;
+        }
+        CancelTimer(ref _collapsedSoftTrimTimer);
+        if (!_collapseInitialized ||
+            !_targetCollapsed ||
+            IsClosing ||
+            IsCollapsedContentHibernated ||
+            _isPointerOverWidget ||
+            _isCompactDragInside ||
+            _isCollapseAnimationRendering ||
+            _isShellTransitionActive ||
+            _isBoundsInteractionActive ||
+            _compactInteractionDepth > 0 ||
+            HasBlockingFlyoutOpen())
+        {
+            return;
+        }
+
+        CancelCompactExpansionWarmup();
+        if (TryHibernateCollapsedContent())
+        {
+            InvalidateCompactExpansionReadiness();
+            App.LogVerbose(
+                $"[Compact] Hibernated collapsed content view kind={Config.WidgetKind} id={Config.Id}");
+        }
+    }
+
+    private bool HasUserCompactExpansionIntent(bool attachHibernated = false) =>
+        attachHibernated ||
+        _pendingCompactExpansion is not null ||
+        _isPointerOverCompactActions ||
+        _isPointerOverCompactMoveHandle ||
+        (_isPointerOverCompactExpansionZone && UsesSmartCollapseBehavior()) ||
+        _isPointerOverWidget;
+
+    private void QueueCompactExpansionWarmup(bool urgent = false, bool attachHibernated = false)
     {
         if (!_collapseInitialized ||
             !_targetCollapsed ||
@@ -1011,6 +1089,56 @@ public abstract partial class WidgetWindowBase
             IsClosing)
         {
             return;
+        }
+
+        bool keepWarm = IsKeepCapsuleContentWarmEnabled;
+        bool hasUserIntent = HasUserCompactExpansionIntent(attachHibernated);
+        urgent = urgent && hasUserIntent;
+        bool hasPendingReadyCallbacks = _compactExpansionReadyCallbacks.Count > 0;
+        if (!urgent && !hasPendingReadyCallbacks && !keepWarm)
+        {
+            if (!hasUserIntent)
+            {
+                ArmCollapsedContentHibernationTimer();
+            }
+            return;
+        }
+
+        if (!hasUserIntent && !keepWarm)
+        {
+            ArmCollapsedContentHibernationTimer();
+            return;
+        }
+
+        if (IsCollapsedContentHibernated && !attachHibernated)
+        {
+            if (!keepWarm || urgent)
+            {
+                // Keep hibernated/cold leaf views detached during hover and visibility
+                // wakeups: shell-first expansion morphs immediately at full frame rate
+                // and hydrates the leaf view on the stationary expanded panel instead
+                // of stalling the UI thread under a moving cursor.
+                return;
+            }
+        }
+
+        if (!keepWarm &&
+            !attachHibernated &&
+            urgent &&
+            _isPointerOverWidget &&
+            _pendingCompactExpansion is null &&
+            _compactExpansionWorkingSetEpoch != App.WorkingSetTrimEpoch)
+        {
+            // After an idle working-set trim, avoid faulting expanded visual pages
+            // under pointer hover; shell-first expansion animates smoothly first.
+            return;
+        }
+
+        CancelCollapsedHibernationTimers();
+        if ((urgent || attachHibernated || !IsCollapsedContentHibernated) &&
+            EnsureCollapsedContentViewAttached())
+        {
+            InvalidateCompactExpansionReadiness();
         }
 
         if (_compactExpansionWarmupCancellation is not null)
@@ -1102,28 +1230,18 @@ public abstract partial class WidgetWindowBase
                         : await CompactExpansionWarmupGate.WaitAsync(0, token);
                     if (gateEntered && CanRunCompactExpansionWarmup(urgent))
                     {
+                        string warmupReason = urgent ? "visible-critical" : "background-idle";
                         result = await TryRunCompactExpansionWarmupSliceOnUiThreadAsync(
-                            urgent ? "visible-critical" : "background-idle",
+                            warmupReason,
                             token,
                             urgent);
-                    }
-                    else if (gateEntered &&
-                        result != WidgetCompactWarmupSliceResult.Ready &&
-                        !_isCompactExpansionVisualTreePrimed)
-                    {
-                        // The full slice is blocked (app not idle, content not
-                        // ready, ...) but the budgeted priming pass is cheap
-                        // and removes most of the cold-start first-expand
-                        // cost even when the full warm-up never ran before
-                        // the first hover.
-                        try
+                        if (result == WidgetCompactWarmupSliceResult.RenderCommitStarted)
                         {
-                            PrimeCompactExpansionVisualTree("warmup-gate-priming", urgent);
-                        }
-                        catch (Exception ex)
-                        {
-                            App.LogVerbose(
-                                $"[CompactWarmup] Gate priming failed: {ex.Message}");
+                            await WaitForCompactExpansionRenderWarmupFramesAsync(token);
+                            result = await CompleteCompactExpansionRenderWarmupOnUiThreadAsync(
+                                warmupReason,
+                                token,
+                                urgent);
                         }
                     }
                 }
@@ -1208,7 +1326,7 @@ public abstract partial class WidgetWindowBase
             IsCollapsed: _targetCollapsed && WidgetShellControl.IsCollapsed,
             IsExpansionWarmed: IsCompactExpansionReady,
             IsClosing: IsClosing,
-            IsAnimationActive: _isCollapseAnimationRendering || _isShellTransitionActive,
+            IsAnimationActive: _isCollapseAnimationRendering || _isShellTransitionActive || IsAnyTrayOrSharedAnimationActive,
             IsPointerOverWidget: urgent ? false : _isPointerOverWidget,
             HasActiveInteraction:
                 _isBoundsInteractionActive ||
@@ -1296,6 +1414,17 @@ public abstract partial class WidgetWindowBase
             return WidgetCompactWarmupSliceResult.Blocked;
         }
 
+        if (IsCollapsedContentHibernated)
+        {
+            if (!EnsureCollapsedContentViewAttached())
+            {
+                return WidgetCompactWarmupSliceResult.Blocked;
+            }
+
+            InvalidateCompactExpansionReadiness();
+            return WidgetCompactWarmupSliceResult.Progressed;
+        }
+
         if (!_isCompactExpansionVisualTreePrimed)
         {
             PrimeCompactExpansionVisualTree(reason, urgent);
@@ -1304,31 +1433,28 @@ public abstract partial class WidgetWindowBase
 
         _isCompactExpansionWarmupRunning = true;
         long started = Stopwatch.GetTimestamp();
+        bool renderCommitArmed = false;
         try
         {
             RectInt32 current = GetCurrentWindowBounds();
             RectInt32 compactBounds = GetStableCompactBounds(current);
             WidgetCompactExpansionLayout layout = ResolveCompactExpansionLayout(compactBounds);
             double dpiScale = Win32Helper.GetDpiScaleForWindow(HWnd, RootElement.XamlRoot);
-            string cornerPreference = WindowsCompatibilityService.ResolveEffectiveWidgetCornerPreference(
+            _ = WindowsCompatibilityService.ResolveEffectiveWidgetCornerPreference(
                 SettingsService.Settings.WidgetCornerPreference);
-            string mediaCornerMode = WindowsCompatibilityService.ResolveEffectiveWidgetCompactMediaCornerMode(
+            _ = WindowsCompatibilityService.ResolveEffectiveWidgetCompactMediaCornerMode(
                 SettingsService.Settings.WidgetCompactMediaCornerMode);
 
-            // Prime the small WinRT/accessibility setup work as well as the full
-            // expanded XAML layout. Neither call changes the native window bounds.
+            // Prime compact presentation, WinRT/accessibility setup, and hold the
+            // expanded subtree across a real DirectComposition render commit behind
+            // the opaque capsule chrome so Loaded, DirectWrite, and DComp visuals
+            // realize during idle instead of the first live expansion frame.
+            RefreshCompactPresentation();
             _ = ResolveCompactTransitionDuration(requestedDurationMs: null);
             ApplyCompactBorderVisuals();
-            bool warmed = WidgetShellControl.WarmCompactExpansionLayout(
+            bool warmed = WidgetShellControl.BeginCompactExpansionRenderWarmup(
                 layout.ExpandedBounds.Width / Math.Max(0.01, dpiScale),
                 layout.ExpandedBounds.Height / Math.Max(0.01, dpiScale),
-                GetCornerRadiusFromPreference(),
-                WidgetCompactBoundsCalculator.ResolveOuterCornerRadius(cornerPreference),
-                WidgetCompactBoundsCalculator.ResolveInnerCornerRadius(cornerPreference),
-                WidgetCompactBoundsCalculator.ResolveMediaCornerRadius(
-                    mediaCornerMode,
-                    cornerPreference),
-                SettingsService.Settings.WidgetCompactContentMode,
                 layout.Anchor);
             if (!warmed)
             {
@@ -1338,31 +1464,153 @@ public abstract partial class WidgetWindowBase
                 return WidgetCompactWarmupSliceResult.Blocked;
             }
 
-            _isCompactExpansionWarmed = true;
-            _compactExpansionWarmupEpoch = App.MemoryCleanupEpoch;
-            double elapsedMs = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
-            PerformanceLogger.Mark(
-                "CompactExpansionWarmup",
-                $"elapsedMs={elapsedMs:F1} reason={reason} kind={Config.WidgetKind} id={Config.Id}");
-            if (elapsedMs >= 16.7)
-            {
-                App.Log(
-                    $"[CompactWarmup] Slow layout kind={Config.WidgetKind} " +
-                    $"id={Config.Id} elapsedMs={elapsedMs:F1} reason={reason}");
-            }
-            DispatcherQueue.TryEnqueue(OnCompactExpansionReady);
-            return WidgetCompactWarmupSliceResult.Ready;
+            _compactWarmupRenderBeginElapsedMs = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+            AttachCompactExpansionRenderWarmupFrameHook();
+            renderCommitArmed = true;
+            return WidgetCompactWarmupSliceResult.RenderCommitStarted;
         }
         finally
         {
-            _isCompactExpansionWarmupRunning = false;
+            if (!renderCommitArmed)
+            {
+                _isCompactExpansionWarmupRunning = false;
+            }
         }
+    }
+
+    private void AttachCompactExpansionRenderWarmupFrameHook()
+    {
+        DetachCompactExpansionRenderWarmupFrameHook();
+        var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _compactWarmupFramesCommitted = tcs;
+        _compactWarmupRenderFramesRemaining = 2;
+        EventHandler<object>? handler = null;
+        handler = (_, _) =>
+        {
+            if (--_compactWarmupRenderFramesRemaining <= 0)
+            {
+                DetachCompactExpansionRenderWarmupFrameHook();
+                tcs.TrySetResult(true);
+            }
+        };
+        _compactWarmupFrameHandler = handler;
+        CompositionTarget.Rendering += handler;
+    }
+
+    private void DetachCompactExpansionRenderWarmupFrameHook()
+    {
+        if (_compactWarmupFrameHandler is { } handler)
+        {
+            CompositionTarget.Rendering -= handler;
+            _compactWarmupFrameHandler = null;
+        }
+
+        _compactWarmupFramesCommitted = null;
+        _compactWarmupRenderFramesRemaining = 0;
+    }
+
+    private async Task WaitForCompactExpansionRenderWarmupFramesAsync(
+        CancellationToken cancellationToken)
+    {
+        Task framesTask = _compactWarmupFramesCommitted?.Task ?? Task.CompletedTask;
+        if (framesTask.IsCompleted)
+        {
+            return;
+        }
+
+        var cancelSignal = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using CancellationTokenRegistration registration =
+            cancellationToken.Register(static state => ((TaskCompletionSource<bool>)state!).TrySetResult(true), cancelSignal);
+        await Task.WhenAny(framesTask, Task.Delay(96), cancelSignal.Task);
+    }
+
+    private Task<WidgetCompactWarmupSliceResult>
+        CompleteCompactExpansionRenderWarmupOnUiThreadAsync(
+        string reason,
+        CancellationToken cancellationToken,
+        bool urgent)
+    {
+        var completion = new TaskCompletionSource<WidgetCompactWarmupSliceResult>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        DispatcherQueuePriority priority = urgent
+            ? DispatcherQueuePriority.High
+            : DispatcherQueuePriority.Low;
+        if (!DispatcherQueue.TryEnqueue(priority, () =>
+            {
+                try
+                {
+                    WidgetCompactWarmupSliceResult result =
+                        CompleteCompactExpansionRenderWarmup(reason, cancellationToken.IsCancellationRequested);
+                    if (cancellationToken.IsCancellationRequested)
+                    {
+                        completion.TrySetCanceled(cancellationToken);
+                    }
+                    else
+                    {
+                        completion.TrySetResult(result);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    completion.TrySetException(ex);
+                }
+            }))
+        {
+            completion.TrySetResult(WidgetCompactWarmupSliceResult.Blocked);
+        }
+
+        return completion.Task;
+    }
+
+    private WidgetCompactWarmupSliceResult CompleteCompactExpansionRenderWarmup(
+        string reason,
+        bool cancelled)
+    {
+        long endStarted = Stopwatch.GetTimestamp();
+        DetachCompactExpansionRenderWarmupFrameHook();
+        bool committed = WidgetShellControl.EndCompactExpansionRenderWarmup();
+        _isCompactExpansionWarmupRunning = false;
+
+        if (!committed ||
+            cancelled ||
+            !_collapseInitialized ||
+            !_targetCollapsed ||
+            IsClosing)
+        {
+            return WidgetCompactWarmupSliceResult.Blocked;
+        }
+
+        _isCompactExpansionWarmed = true;
+        _compactExpansionWarmupEpoch = App.MemoryCleanupEpoch;
+        _compactExpansionWorkingSetEpoch = App.WorkingSetTrimEpoch;
+        double elapsedMs = _compactWarmupRenderBeginElapsedMs +
+            Stopwatch.GetElapsedTime(endStarted).TotalMilliseconds;
+        PerformanceLogger.Mark(
+            "CompactExpansionWarmup",
+            $"elapsedMs={elapsedMs:F1} reason={reason} kind={Config.WidgetKind} id={Config.Id}");
+        if (elapsedMs >= 16.7)
+        {
+            App.Log(
+                $"[CompactWarmup] Slow layout kind={Config.WidgetKind} " +
+                $"id={Config.Id} elapsedMs={elapsedMs:F1} reason={reason}");
+        }
+        ArmCollapsedContentHibernationTimer();
+        DispatcherQueue.TryEnqueue(OnCompactExpansionReady);
+        return WidgetCompactWarmupSliceResult.Ready;
     }
 
     private void PrimeCompactExpansionVisualTree(string reason, bool urgent)
     {
-        _compactExpansionPrimeQueue ??=
-            new Queue<DependencyObject>([WidgetShellControl]);
+        if (_compactExpansionPrimeQueue is null)
+        {
+            _compactExpansionPrimeQueue = new Queue<DependencyObject>();
+            _compactExpansionPrimeQueue.Enqueue(WidgetShellControl);
+            if (WidgetShellControl.ShellContent is DependencyObject bodyRoot &&
+                !ReferenceEquals(bodyRoot, WidgetShellControl))
+            {
+                _compactExpansionPrimeQueue.Enqueue(bodyRoot);
+            }
+        }
         long started = Stopwatch.GetTimestamp();
         int nodeBudget = urgent
             ? CompactExpansionPrimeNodeBudgetUrgent
@@ -1429,7 +1677,11 @@ public abstract partial class WidgetWindowBase
     protected void RunAfterCompactExpansionReady(Action callback)
     {
         ArgumentNullException.ThrowIfNull(callback);
-        if (!_collapseInitialized || !_targetCollapsed || IsCompactExpansionReady)
+        if (!_collapseInitialized ||
+            !_targetCollapsed ||
+            IsCompactExpansionReady ||
+            !HasUserCompactExpansionIntent() ||
+            (IsCollapsedContentHibernated && !_isPointerOverCompactExpansionZone))
         {
             DispatcherQueue.TryEnqueue(() => callback());
             return;
@@ -1590,6 +1842,7 @@ public abstract partial class WidgetWindowBase
     /// </summary>
     protected void PrepareCompactHostForTrayHide()
     {
+        CancelDeferredExpandedLayerRestore();
         if (!_collapseInitialized ||
             IsClosing ||
             _targetCollapsed ||
@@ -1635,6 +1888,7 @@ public abstract partial class WidgetWindowBase
 
         if (!isVisible)
         {
+            CancelDeferredExpandedLayerRestore();
             CancelPendingCompactExpansion();
             CancelCompactExpansionWarmup();
             _compactExpansionReadyCallbacks.Clear();
@@ -1647,17 +1901,24 @@ public abstract partial class WidgetWindowBase
         }
 
         WidgetShellControl.ResumeVisualActivity();
+        if (_targetCollapsed)
+        {
+            RefreshCompactPresentation();
+        }
 
-        // Visibility notifications can be coalesced when AppWindow.Show and
-        // ShowWindow(SW_SHOWNOACTIVATE) are used together. Always rebuild the
-        // pointer state from the real cursor instead of trusting routed state
-        // left over from the previous visible lifetime.
         WidgetShellControl.ResetTransientCompactPointerState();
         ResetCompactPointerStateAfterHide();
-        // The host is now visible and its content is present, so the expansion
-        // layout warm-up can finally run. Promote it to urgent once so the first
-        // user-triggered expand does not have to wait on the background warm-up
-        // (which would otherwise race the first hover and cause first-expand jank).
+        if (IsTrayShowAnimationInFlight)
+        {
+            return;
+        }
+
+        CompleteDeferredCompactHostShow();
+    }
+
+    protected void CompleteDeferredCompactHostShow()
+    {
+        if (IsClosing) return;
         QueueCompactExpansionWarmup(urgent: true);
         StartCompactHoverRecoveryProbe();
         SynchronizeCompactHoverFromCurrentCursor();
@@ -1755,7 +2016,7 @@ public abstract partial class WidgetWindowBase
             var timer = DispatcherQueue.CreateTimer();
             timer.IsRepeating = true;
             timer.Interval = TimeSpan.FromMilliseconds(OverlayDragCuePollIntervalMs);
-            timer.Tick += (_, _) => OverlayDragCuePollTimer_Tick();
+            timer.Tick += OverlayDragCuePollTimer_Tick;
             _overlayDragCuePollTimer = timer;
         }
 
@@ -1768,6 +2029,9 @@ public abstract partial class WidgetWindowBase
             "[DragCue] Poll started. " +
             $"cursor={cursor.X},{cursor.Y} zone={DescribeOverlayDragCueScreenZone()}");
     }
+
+    private void OverlayDragCuePollTimer_Tick(DispatcherQueueTimer sender, object args) =>
+        OverlayDragCuePollTimer_Tick();
 
     private void OverlayDragCuePollTimer_Tick()
     {
@@ -1803,6 +2067,18 @@ public abstract partial class WidgetWindowBase
         _overlayDragCueOutsideStreak = 0;
     }
 
+    private void ReleaseOverlayDragCuePollTimer()
+    {
+        StopOverlayDragCuePoll();
+        if (_overlayDragCuePollTimer is not { } timer)
+        {
+            return;
+        }
+
+        _overlayDragCuePollTimer = null;
+        timer.Tick -= OverlayDragCuePollTimer_Tick;
+    }
+
     private bool IsScreenPointWithinOverlayDragCueZone(Win32Helper.POINT cursor)
     {
         if (!TryGetOverlayDragCueScreenZone(out Windows.Foundation.Rect zone))
@@ -1827,8 +2103,8 @@ public abstract partial class WidgetWindowBase
     private bool TryGetOverlayDragCueScreenZone(out Windows.Foundation.Rect zone)
     {
         zone = default;
-        FrameworkElement handle = WidgetShellControl.OverlayDragHandleElement;
-        if (handle.Visibility != Visibility.Visible ||
+        if (WidgetShellControl.OverlayDragHandleElement is not { } handle ||
+            handle.Visibility != Visibility.Visible ||
             handle.ActualWidth <= 0 ||
             handle.ActualHeight <= 0 ||
             handle.XamlRoot is null)
@@ -1874,6 +2150,88 @@ public abstract partial class WidgetWindowBase
         }
     }
 
+    internal uint CreateObservedCompactSubclassMessage(IntPtr hWnd, uint message)
+    {
+        if (message is Win32Helper.WM_SETCURSOR or Win32Helper.WM_MOUSEMOVE)
+        {
+            if (_collapseInitialized &&
+                _targetCollapsed &&
+                !IsClosing &&
+                UsesSmartCollapseBehavior())
+            {
+                if (!_isNativeCompactMouseTracking && hWnd != IntPtr.Zero)
+                {
+                    _isNativeCompactMouseTracking = Win32Helper.TryTrackMouseLeave(hWnd);
+                }
+
+                if ((!_isPointerOverWidget || s_compactHoverRecoveryTimer is not { IsRunning: true }) &&
+                    !_nativeCompactMouseActivityQueued)
+                {
+                    _nativeCompactMouseActivityQueued = true;
+                    UiDispatch.PostAfterCallback(OnDeferredNativeCompactMouseActivity);
+                }
+            }
+        }
+        else if (message == Win32Helper.WM_MOUSELEAVE)
+        {
+            _isNativeCompactMouseTracking = false;
+            if (_collapseInitialized &&
+                _targetCollapsed &&
+                !IsClosing &&
+                UsesSmartCollapseBehavior() &&
+                !_nativeCompactMouseLeaveQueued)
+            {
+                _nativeCompactMouseLeaveQueued = true;
+                UiDispatch.PostAfterCallback(OnDeferredNativeCompactMouseLeave);
+            }
+        }
+
+        return message;
+    }
+
+    private void OnDeferredNativeCompactMouseActivity()
+    {
+        _nativeCompactMouseActivityQueued = false;
+        if (!_collapseInitialized || !_targetCollapsed || IsClosing || !UsesSmartCollapseBehavior())
+        {
+            return;
+        }
+
+        StartCompactHoverRecoveryProbe();
+        SynchronizeCompactHoverFromCurrentCursor();
+    }
+
+    private void OnDeferredNativeCompactMouseLeave()
+    {
+        _nativeCompactMouseLeaveQueued = false;
+        if (!_collapseInitialized || !_targetCollapsed || IsClosing || !UsesSmartCollapseBehavior())
+        {
+            return;
+        }
+
+        SynchronizeCompactHoverFromCurrentCursor();
+    }
+
+    private static bool HasActiveCompactHoverOrDragProbeTarget()
+    {
+        for (int i = 0; i < CompactHoverRecoveryTargets.Count; i++)
+        {
+            if (CompactHoverRecoveryTargets[i].TryGetTarget(out WidgetWindowBase? target) &&
+                target._isCompactHoverRecoveryRegistered &&
+                (target._isPointerOverWidget ||
+                 target._isCompactDragInside ||
+                 target._nativeCompactMouseActivityQueued ||
+                 target._nativeCompactMouseLeaveQueued ||
+                 target.IsDragging ||
+                 target.IsCompactArrangementDragActive))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private static void CompactHoverRecoveryTimer_Tick(DispatcherQueueTimer sender, object args)
     {
         if (!Win32Helper.GetCursorPos(out var cursor))
@@ -1893,6 +2251,10 @@ public abstract partial class WidgetWindowBase
         }
 
         PruneCompactHoverRecoveryTargets();
+        if (!HasActiveCompactHoverOrDragProbeTarget())
+        {
+            sender.Stop();
+        }
     }
 
     private static void PruneCompactHoverRecoveryTargets()
@@ -1967,14 +2329,23 @@ public abstract partial class WidgetWindowBase
             cursor.X < windowBounds.X + windowBounds.Width &&
             cursor.Y >= windowBounds.Y &&
             cursor.Y < windowBounds.Y + windowBounds.Height;
-        bool nativeRootCanReceivePointer =
-            CanReceivePointerFromRootWindow(pointerRootWindow);
-        if (!WidgetCompactInteractionPolicy.CanTrustPointerOwnership(
-                pointerInsideWindow,
-                nativeRootCanReceivePointer,
-                HasRecentCompactRoutedPointerAuthority()))
+        if (!EvaluateCompactPointerOwnership(pointerInsideWindow, pointerRootWindow, clearPendingHoverOnPeerOcclusion: true))
         {
-            ResetCompactPointerStateAfterPhysicalExit();
+            bool hadPointerState =
+                _isPointerOverWidget ||
+                _isPointerOverCompactExpansionZone ||
+                _isPointerOverCompactMoveHandle ||
+                _isPointerOverCompactActions;
+            if (hadPointerState)
+            {
+                ResetCompactPointerStateAfterPhysicalExit();
+            }
+            if (!hadPointerState &&
+                (IsCollapsedContentHibernated || _collapsedContentHibernationTimer is not null))
+            {
+                return;
+            }
+            ArmCollapsedContentHibernationTimer();
             return;
         }
 
@@ -2014,13 +2385,11 @@ public abstract partial class WidgetWindowBase
         CancelTimer(ref _collapseLeaveTimer);
         UpdateCompactViewState();
         QueueCompactExpansionWarmup(urgent: true);
+        ScheduleCompactHoverIntentPrewarmIfNeeded();
         TryScheduleCompactHoverExpansion();
 
         if (recoveredMissingRoutedEntry)
         {
-            App.Log(
-                $"[HoverDiag] probe-recovered-entry kind={Config.WidgetKind} " +
-                $"id={Config.Id}");
             PerformanceLogger.Mark(
                 "CompactHoverRecovered",
                 $"kind={Config.WidgetKind} id={Config.Id}");
@@ -2029,10 +2398,11 @@ public abstract partial class WidgetWindowBase
 
     private bool IsScreenPointInsideElement(
         Win32Helper.POINT cursor,
-        FrameworkElement element,
+        FrameworkElement? element,
         RectInt32 windowBounds)
     {
-        if (element.Visibility != Visibility.Visible ||
+        if (element is null ||
+            element.Visibility != Visibility.Visible ||
             element.XamlRoot is null ||
             element.ActualWidth <= 0 ||
             element.ActualHeight <= 0)
@@ -2060,31 +2430,6 @@ public abstract partial class WidgetWindowBase
         }
     }
 
-    /// <summary>
-    /// Collapse-behavior-agnostic stale-hover reconciliation: a capsule whose
-    /// compact hover visuals are still armed while the physical cursor is
-    /// elsewhere. WinUI can swallow the routed PointerExited while the capsule
-    /// is covered by an expanding peer (enter/exit pairing is not guaranteed
-    /// across bounds morphs), and only Smart behavior runs the periodic
-    /// recovery probe — Click/Expanded capsules would keep the dimming hover
-    /// overlay until the pointer happens to cross them again.
-    /// </summary>
-    public void ReconcileStaleCompactHoverFromPhysicalCursor()
-    {
-        if (!_targetCollapsed ||
-            IsClosing ||
-            _isCollapseAnimationRendering ||
-            _isShellTransitionActive ||
-            !DispatcherQueue.HasThreadAccess ||
-            IsPointerPhysicallyInsideWindow())
-        {
-            return;
-        }
-
-        App.Log($"[HoverDiag] peer-sweep kind={Config.WidgetKind} id={Config.Id}");
-        ResetCompactPointerStateAfterPhysicalExit();
-    }
-
     private void ResetCompactPointerStateAfterPhysicalExit()
     {
         ClearCompactRoutedPointerAuthority();
@@ -2106,6 +2451,7 @@ public abstract partial class WidgetWindowBase
         _suppressSmartExpansionUntilPointerExit = false;
         _suppressHoverExpansionAfterDragUntilPointerExit = false;
         CancelTimer(ref _collapseHoverTimer);
+        CancelTimer(ref _compactHoverPrewarmTimer);
         UpdateCompactViewState();
     }
 
@@ -2120,6 +2466,7 @@ public abstract partial class WidgetWindowBase
         _suppressHoverExpansionAfterDragUntilPointerExit = false;
         CancelTimer(ref _collapseHoverTimer);
         CancelTimer(ref _collapseLeaveTimer);
+        CancelTimer(ref _compactHoverPrewarmTimer);
         UpdateCompactViewState();
     }
 
@@ -2151,11 +2498,7 @@ public abstract partial class WidgetWindowBase
         Microsoft.UI.Xaml.Controls.ToolTipService.SetToolTip(
             WidgetShellControl.CollapseActionButton,
             localization.T("Widget.Compact.Collapse"));
-        Microsoft.UI.Xaml.Controls.ToolTipService.SetToolTip(
-            WidgetShellControl.OverlayDragHandleElement,
-            localization.T(overlayDragHandleTooltipKey));
-        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(
-            WidgetShellControl.OverlayDragHandleElement,
+        WidgetShellControl.SetOverlayDragHandleLabel(
             localization.T(overlayDragHandleTooltipKey));
         _compactMoveHintText = localization.T(
             usesCapsuleBar ? "Widget.Compact.MoveBar" : "Widget.Compact.Move");
@@ -2163,20 +2506,10 @@ public abstract partial class WidgetWindowBase
         WidgetShellControl.SetCompactHintTexts(
             _compactMoveHintText,
             _compactExpandHintText);
-        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(
-            WidgetShellControl.CompactMoveHandleElement,
-            _compactMoveHintText);
-        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(
-            WidgetShellControl.CompactBodyElement,
-            _compactExpandHintText);
-        Microsoft.UI.Xaml.Controls.ToolTipService.SetToolTip(
-            WidgetShellControl.CompactReorderHandleElement,
-            localization.T("Widget.Compact.Reorder"));
-        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(
-            WidgetShellControl.CompactReorderHandleElement,
-            localization.T("Widget.Compact.Reorder"));
-        Microsoft.UI.Xaml.Controls.ToolTipService.SetToolTip(
-            WidgetShellControl.CompactExpandActionButton,
+        WidgetShellControl.SetCompactHostAccessibility(
+            _compactMoveHintText,
+            _compactExpandHintText,
+            localization.T("Widget.Compact.Reorder"),
             localization.T("Widget.Compact.Expand"));
     }
 
@@ -2439,6 +2772,10 @@ public abstract partial class WidgetWindowBase
         {
             CancelTimer(ref _collapseHoverTimer);
         }
+        else
+        {
+            ScheduleCompactHoverIntentPrewarmIfNeeded();
+        }
         if (!_targetCollapsed && UsesSmartCollapseBehavior())
         {
             _compactState = _isSmartPinnedOpen
@@ -2546,6 +2883,7 @@ public abstract partial class WidgetWindowBase
         // animation clock's cold-start cost here instead of on frame one.
         WidgetCompactAnimationCoordinator.PreArmFrameClock(HWnd);
         QueueCompactExpansionWarmup(urgent: true);
+        ScheduleCompactHoverIntentPrewarmIfNeeded();
         TryScheduleCompactHoverExpansion();
     }
 
@@ -2570,11 +2908,20 @@ public abstract partial class WidgetWindowBase
         _suppressSmartExpansionUntilPointerExit = false;
         _suppressHoverExpansionAfterDragUntilPointerExit = false;
         CancelTimer(ref _collapseHoverTimer);
+        CancelTimer(ref _compactHoverPrewarmTimer);
         if (_targetCollapsed)
         {
             _compactState = WidgetCompactState.Collapsed;
         }
         UpdateCompactViewState();
+        if (_targetCollapsed)
+        {
+            ArmCollapsedContentHibernationTimer();
+            if (IsKeepCapsuleContentWarmEnabled)
+            {
+                QueueCompactExpansionWarmup();
+            }
+        }
         if (UsesSmartCollapseBehavior() && !_isCompactDragInside && !_isSmartPinnedOpen)
         {
             ScheduleSmartCollapse();
@@ -2597,6 +2944,8 @@ public abstract partial class WidgetWindowBase
         MarkCompactRoutedPointerActivity();
         _isPointerOverCompactActions = true;
         CancelTimer(ref _collapseHoverTimer);
+        WidgetCompactAnimationCoordinator.PreArmFrameClock(HWnd);
+        QueueCompactExpansionWarmup(urgent: true);
         UpdateCompactViewState();
         TryScheduleCompactHoverExpansion(
             allowInteractionRegionDwell: true);
@@ -2617,6 +2966,8 @@ public abstract partial class WidgetWindowBase
         if (_targetCollapsed)
         {
             _compactState = WidgetCompactState.Collapsed;
+            WidgetCompactAnimationCoordinator.PreArmFrameClock(HWnd);
+            QueueCompactExpansionWarmup(urgent: true);
         }
         UpdateCompactViewState();
         // The identity strip is drag-only. Hover expansion begins only after
@@ -2732,13 +3083,10 @@ public abstract partial class WidgetWindowBase
             return false;
         }
 
-        bool pointerInsideWindow = IsPointerPhysicallyInsideWindow();
-        bool nativeRootCanReceivePointer =
-            CanReceivePointerFromRootWindow(GetPointerRootWindow(cursor));
-        return WidgetCompactInteractionPolicy.CanTrustPointerOwnership(
-            pointerInsideWindow,
-            nativeRootCanReceivePointer,
-            HasRecentCompactRoutedPointerAuthority());
+        return EvaluateCompactPointerOwnership(
+            IsPointerPhysicallyInsideWindow(),
+            GetPointerRootWindow(cursor),
+            clearPendingHoverOnPeerOcclusion: false);
     }
 
     private void MarkCompactRoutedPointerActivity()
@@ -2796,6 +3144,15 @@ public abstract partial class WidgetWindowBase
             (desktopOwnerRoot != IntPtr.Zero && pointerRootWindow == desktopOwnerRoot);
     }
 
+    protected void NotifyCompactDragEnteredFromHost() =>
+        WidgetShellControl_CompactDragEntered(this, EventArgs.Empty);
+
+    protected void NotifyCompactDragLeftFromHost() =>
+        WidgetShellControl_CompactDragLeft(this, EventArgs.Empty);
+
+    protected void NotifyCompactDropCompletedFromHost() =>
+        WidgetShellControl_CompactDropCompleted(this, EventArgs.Empty);
+
     private void WidgetShellControl_CompactDragEntered(object? sender, EventArgs e)
     {
         if (!SupportsCompactDropExpansion)
@@ -2827,7 +3184,11 @@ public abstract partial class WidgetWindowBase
 
     private void ReconcileCompactDragStateAfterPointerRelease()
     {
-        if (!WidgetShellControl.TryClearStaleShellDragSessionAfterPointerRelease())
+        bool clearedShellDrag = WidgetShellControl.TryClearStaleShellDragSessionAfterPointerRelease();
+        if (!clearedShellDrag &&
+            (!_isCompactDragInside ||
+             Win32Helper.IsAnyMouseButtonDown() ||
+             Services.ActiveDeskBoxDragRegistry.HasActivePointerDragSession))
         {
             return;
         }
@@ -2870,56 +3231,25 @@ public abstract partial class WidgetWindowBase
         }
     }
 
-    // The compact media buttons land in fire-and-forget event handlers; a VM failure
-    // must still leave a log trail (same guard shape as the Grouping.cs
-    // handlers) instead of vanishing into the global swallow.
     private async void WidgetShellControl_CompactPreviousRequested(object? sender, RoutedEventArgs e)
     {
-        try
-        {
-            await OnCompactPreviousRequestedAsync();
-        }
-        catch (Exception ex)
-        {
-            App.Log($"[Compact] Previous failed: {ex}");
-        }
+        await OnCompactPreviousRequestedAsync();
     }
 
     private async void WidgetShellControl_CompactPrimaryActionRequested(object? sender, RoutedEventArgs e)
     {
-        try
-        {
-            await OnCompactPrimaryActionRequestedAsync();
-            RefreshCompactPresentation();
-        }
-        catch (Exception ex)
-        {
-            App.Log($"[Compact] Primary action failed: {ex}");
-        }
+        await OnCompactPrimaryActionRequestedAsync();
+        RefreshCompactPresentation();
     }
 
     private async void WidgetShellControl_CompactPlayPauseRequested(object? sender, RoutedEventArgs e)
     {
-        try
-        {
-            await OnCompactPlayPauseRequestedAsync();
-        }
-        catch (Exception ex)
-        {
-            App.Log($"[Compact] Play/pause failed: {ex}");
-        }
+        await OnCompactPlayPauseRequestedAsync();
     }
 
     private async void WidgetShellControl_CompactNextRequested(object? sender, RoutedEventArgs e)
     {
-        try
-        {
-            await OnCompactNextRequestedAsync();
-        }
-        catch (Exception ex)
-        {
-            App.Log($"[Compact] Next failed: {ex}");
-        }
+        await OnCompactNextRequestedAsync();
     }
 
     private void ScheduleDragRestore(int delayMs)
@@ -2969,16 +3299,18 @@ public abstract partial class WidgetWindowBase
             return;
         }
 
-        if (Win32Helper.IsAnyMouseButtonDown())
+        if (Win32Helper.IsAnyMouseButtonDown() ||
+            Services.ActiveDeskBoxDragRegistry.HasActivePointerDragSession)
         {
             ScheduleCompactDragSessionRecoveryProbe();
             return;
         }
 
-        if (!WidgetShellControl.TryClearStaleShellDragSessionAfterPointerRelease())
-        {
-            return;
-        }
+        // Host-driven drag expansion (Elevated pointer drag or Native OLE drop
+        // target) sets _isCompactDragInside without setting WidgetShellControl's
+        // XAML _isShellDragActive flag. Always clear _isCompactDragInside once
+        // all mouse buttons are up so smart auto-collapse never wedges open.
+        _ = WidgetShellControl.TryClearStaleShellDragSessionAfterPointerRelease();
 
         _isCompactDragInside = false;
         UpdateCompactViewState();
@@ -3089,32 +3421,9 @@ public abstract partial class WidgetWindowBase
         var center = new PointInt32(
             compactBounds.X + Math.Max(1, compactBounds.Width) / 2,
             compactBounds.Y + Math.Max(1, compactBounds.Height) / 2);
-        // R21-V9-03: every collapse/expand geometry caller routes through here,
-        // and a display topology change (monitor removal, RDP reconnect) can make
-        // the lookup throw on that hot path. Fall back to the primary display so
-        // the geometry stays finite instead of faulting the window.
-        try
-        {
-            return Microsoft.UI.Windowing.DisplayArea.GetFromPoint(
-                center,
-                Microsoft.UI.Windowing.DisplayAreaFallback.Nearest).WorkArea;
-        }
-        catch (Exception ex)
-        {
-            App.Log(
-                $"[Compact] DisplayArea lookup failed for ({center.X},{center.Y}): {ex.Message}");
-            try
-            {
-                return Microsoft.UI.Windowing.DisplayArea.GetFromPoint(
-                    new PointInt32(0, 0),
-                    Microsoft.UI.Windowing.DisplayAreaFallback.Primary).WorkArea;
-            }
-            catch (Exception fallbackEx)
-            {
-                App.Log($"[Compact] Primary display lookup failed: {fallbackEx.Message}");
-                return new RectInt32(0, 0, 1920, 1080);
-            }
-        }
+        return Microsoft.UI.Windowing.DisplayArea.GetFromPoint(
+            center,
+            Microsoft.UI.Windowing.DisplayAreaFallback.Nearest).WorkArea;
     }
 
     private SizeInt32 ResolveExpandedPhysicalSize(RectInt32 workArea)
@@ -3206,18 +3515,34 @@ public abstract partial class WidgetWindowBase
 
     private void ApplyCollapsedStateImmediately(bool collapsed)
     {
+        CancelDeferredExpandedContentHydration();
         StopCollapseAnimation();
         WidgetShellControl.CancelResponsiveLayoutTransition();
         _targetCollapsed = collapsed;
         IsWidgetCollapsedBoundsActive = collapsed;
         _compactState = collapsed ? WidgetCompactState.Collapsed : WidgetCompactState.Expanded;
         UpdateCompactViewState();
+        if (!collapsed)
+        {
+            CancelCollapsedHibernationTimers();
+            EnsureCollapsedContentViewAttached();
+        }
+        else
+        {
+            ArmCollapsedContentHibernationTimer();
+        }
+
         WidgetShellControl.SetCollapsed(collapsed, SettingsService.Settings.WidgetCompactContentMode);
         OnCompactVisualStateChanged(collapsed);
+        if (IsKeepCapsuleContentWarmEnabled)
+        {
+            App.Current?.ReconcileQuiescenceWorkingSetTrimSchedule();
+        }
         RefreshCompactPresentation();
 
         if (!collapsed)
         {
+            WidgetShellControl.ClearCompactBitmaps();
             StopCompactHoverRecoveryProbe();
             if (UsesCompactExpansionGeometry())
             {
@@ -3254,6 +3579,10 @@ public abstract partial class WidgetWindowBase
         StartCompactBoundsSettlement();
         StartCompactHoverRecoveryProbe();
         SynchronizeCompactHoverFromCurrentCursor();
+        if (IsKeepCapsuleContentWarmEnabled)
+        {
+            QueueCompactExpansionWarmup();
+        }
     }
 
     private void StartCompactBoundsSettlement()
@@ -3358,7 +3687,18 @@ public abstract partial class WidgetWindowBase
 
         if (collapsed)
         {
+            CancelDeferredExpandedContentHydration();
             CancelPendingCompactExpansion();
+            if (!wasTargetCollapsed &&
+                !IsCollapsedContentHibernated &&
+                WidgetShellControl.ShellContent is not null &&
+                !WidgetShellControl.IsCompactDeferredContentPresentationActive)
+            {
+                _isCompactExpansionWarmed = true;
+                _compactExpansionWarmupEpoch = App.MemoryCleanupEpoch;
+                _compactExpansionWorkingSetEpoch = App.WorkingSetTrimEpoch;
+            }
+
             if (!_targetCollapsed && UsesCompactExpansionGeometry())
             {
                 // First collapse computes its bounds in place but never
@@ -3405,6 +3745,49 @@ public abstract partial class WidgetWindowBase
             bypassExpansionReadiness = true;
         }
 
+        int plannedExpandDurationMs = !collapsed && animate
+            ? ResolveCompactTransitionDuration(durationMs)
+            : 0;
+        bool willAnimateExpandMorph = !collapsed &&
+            _targetCollapsed &&
+            !restoresPersistedExpandedPlacement &&
+            plannedExpandDurationMs > 0 &&
+            WidgetCompactAnimationCoordinator.HasBoundsTransitionCapacity &&
+            WidgetCompactTransitionVisualProfile.Resolve(
+                SettingsService.Settings.WidgetCompactAnimationEffect,
+                plannedExpandDurationMs,
+                SystemAnimationsEnabled()).IsAnimated;
+        bool deferExpandedContentHydration =
+            willAnimateExpandMorph && !IsWarmLiveContentExpansionReady;
+
+        if (!collapsed)
+        {
+            CancelCollapsedHibernationTimers();
+            if (deferExpandedContentHydration)
+            {
+                // Shell-first expansion: never block or drop morph frames on cold
+                // XAML construction, first-pass layout, or post-trim page faults.
+                // The capsule shell expands immediately at full frame rate and
+                // hydrates + fades in leaf content once the panel settles.
+                CancelPendingCompactExpansion();
+                CancelCompactExpansionWarmup();
+                bypassExpansionReadiness = true;
+                _perfDeferredHoldMs = 0;
+            }
+            else
+            {
+                if (EnsureCollapsedContentViewAttached())
+                {
+                    InvalidateCompactExpansionReadiness();
+                }
+
+                if (!willAnimateExpandMorph)
+                {
+                    bypassExpansionReadiness = true;
+                }
+            }
+        }
+
         if (!collapsed &&
             _targetCollapsed &&
             !bypassExpansionReadiness &&
@@ -3435,13 +3818,15 @@ public abstract partial class WidgetWindowBase
             SynchronizeWidgetGroupLayout();
         }
 
+        if (!bypassExpansionReadiness)
+        {
+            _perfDeferredHoldMs = 0;
+        }
+        _perfWasWarmed = IsWarmLiveContentExpansionReady;
         string contentMode = SettingsService.Settings.WidgetCompactContentMode;
-        long presentationStarted = Stopwatch.GetTimestamp();
+        long perfRefreshStart = Stopwatch.GetTimestamp();
         RefreshCompactPresentation();
-        _compactTransitionPresentationMs = Stopwatch
-            .GetElapsedTime(presentationStarted)
-            .TotalMilliseconds;
-        _compactTransitionLayoutResolveMs = 0;
+        _perfSetStateRefreshMs = Stopwatch.GetElapsedTime(perfRefreshStart).TotalMilliseconds;
 
         if (collapsed == _targetCollapsed && !_isCollapseAnimationRendering)
         {
@@ -3499,15 +3884,19 @@ public abstract partial class WidgetWindowBase
         OnCompactVisualStateChanged(collapsed);
         _compactState = collapsed ? WidgetCompactState.Collapsing : WidgetCompactState.Expanding;
         UpdateCompactViewState();
+        _perfSetStateRaiseMs = 0;
         if (!collapsed)
         {
             StopCompactHoverRecoveryProbe();
             CancelTimer(ref _compactBoundsSettleTimer);
             if (!restoresPersistedExpandedPlacement)
             {
+                long perfRaiseStart = Stopwatch.GetTimestamp();
                 RaiseForExpandedState();
+                _perfSetStateRaiseMs = Stopwatch.GetElapsedTime(perfRaiseStart).TotalMilliseconds;
             }
         }
+        long perfResolveStart = Stopwatch.GetTimestamp();
         RectInt32 from = GetCurrentWindowBounds();
         RectInt32 to;
         WidgetCompactExpansionAnchor? transitionAnchor = null;
@@ -3520,15 +3909,11 @@ public abstract partial class WidgetWindowBase
             to = GetCompactBounds(from);
             _stableCompactBounds = to;
 
-            long collapseLayoutStarted = Stopwatch.GetTimestamp();
             WidgetCompactExpansionLayout layout = ResolveCompactExpansionLayout(
                 to,
                 new SizeInt32(from.Width, from.Height),
                 freezeResolvedAnchor: _compactExpansionAnchor is not null,
                 requireFullSize: true);
-            _compactTransitionLayoutResolveMs = Stopwatch
-                .GetElapsedTime(collapseLayoutStarted)
-                .TotalMilliseconds;
             if (layout.CanExpand)
             {
                 _compactExpansionAnchor = layout.Anchor;
@@ -3560,40 +3945,24 @@ public abstract partial class WidgetWindowBase
             else
             {
                 RectInt32 compactBounds = GetStableCompactBounds(from);
-                long expandLayoutStarted = Stopwatch.GetTimestamp();
                 WidgetCompactExpansionLayout layout = preparedExpansionLayout ??
                     ResolveRequestedCompactExpansion(compactBounds);
-                _compactTransitionLayoutResolveMs = Stopwatch
-                    .GetElapsedTime(expandLayoutStarted)
-                    .TotalMilliseconds;
                 _compactExpansionAnchor = layout.Anchor;
                 transitionAnchor = layout.Anchor;
                 transitionPivot = layout.Pivot;
                 to = layout.ExpandedBounds;
-
-                // 上游语义：空间不足时降级为「能展开多大就多大」。给一次用户
-                // 可见提示，避免用户把面板尺寸缩小误当成缺陷。此处不做工作区
-                // 查询，故留在过渡启动之前也不影响展开启动延迟。
-                if (preparedExpansionLayout is null && layout.IsSizeConstrained)
-                {
-                    App.LogVerbose(
-                        $"[Compact] Expansion size-constrained kind={Config.WidgetKind} id={Config.Id} " +
-                        $"requested=({layout.RequestedSize.Width},{layout.RequestedSize.Height})");
-                    WidgetShellControl.ShowFeedback(new(
-                        App.Current.LocalizationService.T("Widget.Compact.ExpansionSizeReduced"),
-                        WidgetFeedbackSeverity.Info,
-                        "compact-expansion-size-reduced"));
-                }
             }
         }
 
+        _perfSetStateResolveMs = Stopwatch.GetElapsedTime(perfResolveStart).TotalMilliseconds;
         StartBoundsTransition(
             from,
             to,
             collapsed,
-            animate ? ResolveCompactTransitionDuration(durationMs) : 0,
+            animate ? (collapsed ? ResolveCompactTransitionDuration(durationMs) : plannedExpandDurationMs) : 0,
             transitionAnchor,
-            transitionPivot);
+            transitionPivot,
+            deferExpandedContentHydration);
     }
 
     private RectInt32 ResolvePersistedExpandedHostBounds()
@@ -3728,6 +4097,7 @@ public abstract partial class WidgetWindowBase
                 $"kind={Config.WidgetKind} id={Config.Id}");
         }
 
+        _perfDeferredHoldMs = Stopwatch.GetElapsedTime(request.RequestedAtTimestamp).TotalMilliseconds;
         CancelCompactExpansionWarmup();
         SetCollapsedState(
             false,
@@ -3745,6 +4115,7 @@ public abstract partial class WidgetWindowBase
     {
         _compactExpansionRequestGeneration++;
         _pendingCompactExpansion = null;
+        _perfDeferredHoldMs = 0;
         CancelTimer(ref _compactExpansionReadinessDeadlineTimer);
     }
 
@@ -3754,13 +4125,52 @@ public abstract partial class WidgetWindowBase
         bool collapsed,
         int durationMs,
         WidgetCompactExpansionAnchor? expansionAnchor = null,
-        PointInt32 expansionPivot = default)
+        PointInt32 expansionPivot = default,
+        bool deferContentHydration = false)
     {
+        bool redirectedMidFlight = _isCollapseAnimationRendering || _isShellTransitionActive;
+        double remainingShare = 1.0;
+        if (redirectedMidFlight)
+        {
+            double previousSpan = Math.Max(
+                Math.Abs(_collapseAnimationTo.Width - _collapseAnimationFrom.Width),
+                Math.Abs(_collapseAnimationTo.Height - _collapseAnimationFrom.Height));
+            double currentRemainingSpan = Math.Max(
+                Math.Abs(to.Width - from.Width),
+                Math.Abs(to.Height - from.Height));
+            if (previousSpan > 1)
+            {
+                remainingShare = Math.Clamp(
+                    currentRemainingSpan / previousSpan,
+                    WidgetCompactTransitionVisualProfile.MinTurnDurationFactor,
+                    1.0);
+            }
+        }
+
         CancelDeferredExpandedLayerRestore();
+        CancelDeferredExpandedContentHydration();
         StopCollapseAnimation();
-        long setupStarted = Stopwatch.GetTimestamp();
+        if (collapsed)
+        {
+            RefreshCompactPresentation(reapplySurfaceState: false);
+        }
+
+        bool isInstantTransition =
+            durationMs <= 0 ||
+            BoundsEqual(from, to) ||
+            !WidgetCompactAnimationCoordinator.HasBoundsTransitionCapacity;
+        bool effectiveDeferContentHydration =
+            !collapsed && deferContentHydration && !isInstantTransition;
+        _deferExpandedContentHydrationForActiveTransition = effectiveDeferContentHydration;
+        if (!collapsed && deferContentHydration && !effectiveDeferContentHydration)
+        {
+            EnsureCollapsedContentViewAttached();
+        }
+
+        _perfWorkingSetStartMB = Environment.WorkingSet / (1024d * 1024d);
         _collapseAnimationAnchor = expansionAnchor;
         _collapseAnimationPivot = expansionPivot;
+        long perfFreezeStart = Stopwatch.GetTimestamp();
         double dpiScale = Win32Helper.GetDpiScaleForWindow(HWnd, RootElement.XamlRoot);
         WidgetShellControl.BeginResponsiveLayoutTransition(
             collapsed,
@@ -3768,14 +4178,13 @@ public abstract partial class WidgetWindowBase
             to.Height / Math.Max(0.01, dpiScale),
             expansionAnchor ?? WidgetCompactExpansionAnchor.LeftTop,
             frozenWindowWidth: (collapsed ? from.Width : to.Width) / Math.Max(0.01, dpiScale),
-            frozenWindowHeight: (collapsed ? from.Height : to.Height) / Math.Max(0.01, dpiScale));
+            frozenWindowHeight: (collapsed ? from.Height : to.Height) / Math.Max(0.01, dpiScale),
+            hasHorizontalMorph: Math.Abs(from.Width - to.Width) > 2,
+            deferContentPresentation: effectiveDeferContentHydration);
+        _perfFreezeLayoutMs = Stopwatch.GetElapsedTime(perfFreezeStart).TotalMilliseconds;
         long generation = ++_collapseAnimationGeneration;
-        _collapseAnimationFrom = from;
-        _collapseAnimationTo = to;
 
-        if (durationMs <= 0 ||
-            BoundsEqual(from, to) ||
-            !WidgetCompactAnimationCoordinator.HasBoundsTransitionCapacity)
+        if (isInstantTransition)
         {
             // Instant transition: no rendering frames will fire, so apply
             // the backdrop synchronously (no animation to stutter).
@@ -3788,31 +4197,40 @@ public abstract partial class WidgetWindowBase
             return;
         }
 
-        _collapseAnimationDurationMs = durationMs;
-        long responsiveLayoutDone = Stopwatch.GetTimestamp();
-        // The shared timing cache was primed by hover intent. Reuse it for
-        // diagnostics as well as pacing: a separate EnumDisplaySettings query
-        // here stalled the UI thread while neighbouring widgets were animating.
+        WidgetCompactTransitionVisualProfile resolvedProfile =
+            WidgetCompactTransitionVisualProfile.Resolve(
+                SettingsService.Settings.WidgetCompactAnimationEffect,
+                durationMs,
+                SystemAnimationsEnabled());
+        int effectiveDurationMs = resolvedProfile.ResolveEffectiveDurationMilliseconds(
+            collapsed,
+            remainingShare);
+        int activeDurationMs = effectiveDurationMs > 0 ? effectiveDurationMs : durationMs;
+
+        _collapseAnimationFrom = from;
+        _collapseAnimationTo = to;
+        _collapseAnimationDurationMs = activeDurationMs;
+        _collapseAnimationRedirectedMidFlight = redirectedMidFlight;
+        long transitionPrepStarted = Stopwatch.GetTimestamp();
         double displayBudgetMs = WidgetCompactAnimationCoordinator.GetFrameBudgetMilliseconds(HWnd);
         int refreshRateHz = (int)Math.Round(1000d / displayBudgetMs);
         _collapseAnimationFrameRateCap = WidgetCompactFrameSkipPolicy.NormalizeFrameRate(
             SettingsService.Settings.WidgetAnimationFrameRate);
-        double submissionBudgetMs = WidgetAnimationFramePacingPolicy.ResolveFrameBudget(
-            displayBudgetMs,
-            _collapseAnimationFrameRateCap);
-        long refreshRateDone = Stopwatch.GetTimestamp();
         _collapseAnimationLastCommittedBounds = from;
-        _collapseAnimationPacing.Reset(0, submissionBudgetMs);
+        _collapseAnimationPacing.Reset(
+            0,
+            WidgetAnimationFramePacingPolicy.ResolveFrameBudget(displayBudgetMs, _collapseAnimationFrameRateCap));
         string cornerPreference = WindowsCompatibilityService.ResolveEffectiveWidgetCornerPreference(
             SettingsService.Settings.WidgetCornerPreference);
         string mediaCornerMode = WindowsCompatibilityService.ResolveEffectiveWidgetCompactMediaCornerMode(
             SettingsService.Settings.WidgetCompactMediaCornerMode);
         ApplyCompactBorderVisuals();
-        long borderVisualsDone = Stopwatch.GetTimestamp();
-        _collapseAnimationVisualProfile = WidgetCompactTransitionVisualProfile.Resolve(
-            SettingsService.Settings.WidgetCompactAnimationEffect,
-            durationMs,
-            SystemAnimationsEnabled());
+        long perfShellPrepStart = Stopwatch.GetTimestamp();
+        _perfBorderAndDpiMs = Stopwatch.GetElapsedTime(transitionPrepStarted, perfShellPrepStart).TotalMilliseconds;
+        _collapseAnimationVisualProfile = resolvedProfile with
+        {
+            DurationMilliseconds = activeDurationMs
+        };
         _isShellTransitionActive = WidgetShellControl.PrepareCompactTransition(
             collapsed,
             GetCornerRadiusFromPreference(),
@@ -3821,40 +4239,26 @@ public abstract partial class WidgetWindowBase
             WidgetCompactBoundsCalculator.ResolveMediaCornerRadius(
                 mediaCornerMode,
                 cornerPreference),
-            _collapseAnimationVisualProfile);
-
-        // The clock starts here, not before the setup above. PrepareCompactTransition
-        // is what starts the Composition opacity/scale animations, and those run on
-        // the compositor clock from that instant. Timestamping earlier made the
-        // HWND geometry timeline lead the content timeline by the whole setup cost
-        // (refresh-rate query, border visuals, profile resolve, nine
-        // StartAnimation calls), so the compact layer faded slightly ahead of the
-        // window it was supposed to be tracking.
+            _collapseAnimationVisualProfile,
+            deferContentPresentation: effectiveDeferContentHydration);
+        // Anchor the animation clock after preparation: the refresh-rate
+        // query, border visuals, and composition animation starts above used
+        // to consume the opening progress, skipping the first eased frames.
         _collapseAnimationStarted = Stopwatch.GetTimestamp();
-        _collapseAnimationProgressTimestamp = _collapseAnimationStarted;
-        _collapseAnimationProgressMs = 0;
-        _collapseAnimationStalledMs = 0;
-        _hasCommittedCollapseAnimationFrame = false;
-        _collapseAnimationMaximumStallMs =
-            WidgetCompactTransitionProgressPolicy.ResolveMaximumStallMs(durationMs);
-        if (PerformanceLogger.IsEnabled)
-        {
-            PerformanceLogger.Mark(
-                "CompactTransitionSetup",
-                $"kind={Config.WidgetKind} collapsed={collapsed} " +
-                $"totalMs={Stopwatch.GetElapsedTime(setupStarted, _collapseAnimationStarted).TotalMilliseconds:F1} " +
-                $"presentationMs={_compactTransitionPresentationMs:F1} " +
-                $"layoutResolveMs={_compactTransitionLayoutResolveMs:F1} " +
-                $"freezeMs={Stopwatch.GetElapsedTime(setupStarted, responsiveLayoutDone).TotalMilliseconds:F1} " +
-                $"refreshRateMs={Stopwatch.GetElapsedTime(responsiveLayoutDone, refreshRateDone).TotalMilliseconds:F1} " +
-                $"borderMs={Stopwatch.GetElapsedTime(refreshRateDone, borderVisualsDone).TotalMilliseconds:F1} " +
-                $"prepareMs={Stopwatch.GetElapsedTime(borderVisualsDone, _collapseAnimationStarted).TotalMilliseconds:F1}");
-        }
-
+        _perfPrepareShellMs = Stopwatch.GetElapsedTime(perfShellPrepStart, _collapseAnimationStarted).TotalMilliseconds;
+        PerformanceLogger.Mark(
+            "CompactBoundsTransitionPrep",
+            $"prepMs={Stopwatch.GetElapsedTime(transitionPrepStarted, _collapseAnimationStarted).TotalMilliseconds:F1} " +
+            $"durationMs={activeDurationMs} kind={Config.WidgetKind} id={Config.Id}");
         _compactAnimationFrameTracker = new WidgetCompactAnimationFrameTracker(
             _collapseAnimationStarted,
             refreshRateHz);
         _isCollapseAnimationRendering = true;
+        _perfXamlSizeChanges = 0;
+        _perfXamlLayouts = 0;
+        _perfPeakConcurrent = Math.Max(1, WidgetCompactAnimationCoordinator.ActiveBoundsTransitionCount + 1);
+        AttachCompactPerfLayoutHooks();
+        long perfPostClockStart = Stopwatch.GetTimestamp();
         _collapseAnimationFrameRegistration?.Dispose();
         _collapseAnimationFrameRegistration =
             WidgetCompactAnimationCoordinator.RegisterBoundsTransition(CollapseAnimationRendering, HWnd);
@@ -3862,11 +4266,9 @@ public abstract partial class WidgetWindowBase
         SimplifyBackdropForInteraction();
         ScheduleTimer(
             ref _collapseAnimationWatchdogTimer,
-            // The clamped timeline may legitimately stretch a morph by up to
-            // the stall budget, so the watchdog has to allow for it or it would
-            // snap exactly the transitions the clamp is smoothing out.
-            Math.Max(300, durationMs + 320 + (int)_collapseAnimationMaximumStallMs),
+            Math.Max(300, activeDurationMs + 320),
             CompleteBoundsTransitionAfterTimeout);
+        _perfPostClockStartMs = Stopwatch.GetElapsedTime(perfPostClockStart).TotalMilliseconds;
     }
 
     private void CompleteBoundsTransitionAfterTimeout()
@@ -3878,8 +4280,13 @@ public abstract partial class WidgetWindowBase
 
         bool collapsed = _targetCollapsed;
         long generation = _collapseAnimationGeneration;
+        bool holdTransitionForDeferredHydration =
+            !collapsed && _deferExpandedContentHydrationForActiveTransition;
         App.Log($"[Compact] Bounds transition watchdog recovered generation={generation}");
-        StopCollapseAnimation(cancelShellTransition: false, completeMetrics: false);
+        StopCollapseAnimation(
+            cancelShellTransition: false,
+            completeMetrics: false,
+            keepBoundsTransitionActive: holdTransitionForDeferredHydration);
         CommitCollapseAnimationBounds(
             _collapseAnimationTo,
             Stopwatch.GetTimestamp(),
@@ -3900,67 +4307,25 @@ public abstract partial class WidgetWindowBase
     private void CollapseAnimationRendering()
     {
         long frameTimestamp = Stopwatch.GetTimestamp();
+        _perfPeakConcurrent = Math.Max(
+            _perfPeakConcurrent,
+            WidgetCompactAnimationCoordinator.ActiveBoundsTransitionCount);
         double frameBudgetMs = WidgetCompactAnimationCoordinator.GetFrameBudgetMilliseconds(HWnd);
         _compactAnimationFrameTracker?.RecordTick(frameTimestamp, frameBudgetMs);
-        double wallElapsedMs = Stopwatch.GetElapsedTime(_collapseAnimationStarted, frameTimestamp).TotalMilliseconds;
+        double elapsedMs = Stopwatch.GetElapsedTime(_collapseAnimationStarted, frameTimestamp).TotalMilliseconds;
+        double progress = Math.Clamp(elapsedMs / Math.Max(1, _collapseAnimationDurationMs), 0, 1);
         if (!_collapseAnimationPacing.ShouldSubmit(
-                wallElapsedMs,
-                WidgetAnimationFramePacingPolicy.ResolveFrameBudget(
-                    frameBudgetMs, _collapseAnimationFrameRateCap),
-                force: _collapseAnimationProgressMs >= _collapseAnimationDurationMs))
+                elapsedMs,
+                WidgetAnimationFramePacingPolicy.ResolveFrameBudget(frameBudgetMs, _collapseAnimationFrameRateCap),
+                force: progress >= 1))
         {
             return;
         }
 
-        double elapsedMs = wallElapsedMs;
-        if (!_hasCommittedCollapseAnimationFrame)
-        {
-            // The content fades start with the first frame the geometry can
-            // actually commit, not when the transition was set up. Revealing
-            // the expanded tree is what forces its first rasterization, and on
-            // a cold widget that blocks the UI thread long enough for a
-            // compositor-clocked fade to run most of the way to completion
-            // before the window has moved a single pixel.
-            _hasCommittedCollapseAnimationFrame = true;
-            _collapseAnimationProgressTimestamp = frameTimestamp;
-            WidgetShellControl.StartCompactTransitionFades();
-            if (elapsedMs >= WidgetCompactTransitionProgressPolicy.StallRecoveryThresholdMs)
-            {
-                App.LogVerbose(
-                    $"[Compact] First morph frame recovered kind={Config.WidgetKind} " +
-                    $"id={Config.Id} collapsed={_targetCollapsed} " +
-                    $"stalledMs={elapsedMs:F1}");
-            }
-        }
-
-        double rawStepMs = Stopwatch
-            .GetElapsedTime(_collapseAnimationProgressTimestamp, frameTimestamp)
-            .TotalMilliseconds;
-        // Keep a monotonic origin even if a clock sample moves backwards.
-        _collapseAnimationProgressTimestamp = Math.Max(_collapseAnimationProgressTimestamp, frameTimestamp);
-        // Pacing may intentionally submit less often after expensive bounds
-        // work or a display change. Clamp against that effective interval so
-        // normal adapted frames do not consume the UI-stall recovery budget.
-        (double stepMs, double absorbedMs) = WidgetCompactTransitionProgressPolicy.ResolveStep(
-            rawStepMs,
-            _collapseAnimationPacing.TargetIntervalMilliseconds,
-            _collapseAnimationMaximumStallMs - _collapseAnimationStalledMs);
-        _collapseAnimationProgressMs += stepMs;
-        _collapseAnimationStalledMs += absorbedMs;
-        double progress = Math.Clamp(
-            _collapseAnimationProgressMs / Math.Max(1, _collapseAnimationDurationMs),
-            0,
-            1);
-        if (WidgetCompactTransitionProgressPolicy.ShouldReportStall(absorbedMs) &&
-            progress < 1)
-        {
-            // The compositor kept running through the stall this frame just
-            // absorbed, so the content fades are now ahead of the geometry.
-            // Re-issue them over the remaining span to put both timelines back
-            // on the same clock.
-            WidgetShellControl.ResyncCompactTransitionFades(progress);
-        }
-        double eased = _collapseAnimationVisualProfile.EaseProgress(progress);
+        double eased = _collapseAnimationVisualProfile.EaseSurfaceProgress(
+            _targetCollapsed,
+            progress,
+            _collapseAnimationRedirectedMidFlight);
         RectInt32 bounds = _collapseAnimationAnchor is { } expansionAnchor
             ? WidgetCompactExpansionCalculator.InterpolateAnchoredBounds(
                 _collapseAnimationFrom,
@@ -3969,7 +4334,7 @@ public abstract partial class WidgetWindowBase
                 expansionAnchor,
                 eased)
             : InterpolateBounds(_collapseAnimationFrom, _collapseAnimationTo, eased);
-        WidgetShellControl.SetCompactTransitionProgress(_targetCollapsed, eased);
+        WidgetShellControl.SetCompactTransitionProgress(_targetCollapsed, progress, eased);
 
         if (progress < 1)
         {
@@ -3979,7 +4344,12 @@ public abstract partial class WidgetWindowBase
 
         bool collapsed = _targetCollapsed;
         long generation = _collapseAnimationGeneration;
-        StopCollapseAnimation(cancelShellTransition: false, completeMetrics: false);
+        bool holdTransitionForDeferredHydration =
+            !collapsed && _deferExpandedContentHydrationForActiveTransition;
+        StopCollapseAnimation(
+            cancelShellTransition: false,
+            completeMetrics: false,
+            keepBoundsTransitionActive: holdTransitionForDeferredHydration);
         CommitCollapseAnimationBounds(
             _collapseAnimationTo,
             frameTimestamp,
@@ -4031,7 +4401,7 @@ public abstract partial class WidgetWindowBase
         if (boundsChanged || completed is not null)
         {
             MoveWindowWithoutPersisting(bounds,
-                discardCopiedPixels: completed is null,
+                suppressRedraw: completed is null,
                 committed: OnCommitted,
                 commitFailed: OnCommitFailed);
         }
@@ -4043,24 +4413,40 @@ public abstract partial class WidgetWindowBase
 
     private void FinishBoundsTransition(bool collapsed, long generation, string outcome = "completed")
     {
-        CompleteCompactAnimationMetrics(outcome);
+        DetachCompactPerfLayoutHooks();
+        CompleteCompactAnimationMetrics(outcome, deferPerfLog: true);
+        long completeStart = Stopwatch.GetTimestamp();
         CompleteBoundsTransition(collapsed, generation);
+        double completeMs = Stopwatch.GetElapsedTime(completeStart).TotalMilliseconds;
+        if (_pendingCompactPerfLine is { } perfLine)
+        {
+            _pendingCompactPerfLine = null;
+            App.Log($"[CompactPerf] {perfLine} completeMs={completeMs:F1}");
+        }
+        _perfDeferredHoldMs = 0;
     }
 
     private void CompleteBoundsTransition(bool collapsed, long generation)
     {
+        RestoreBackdropAfterInteraction();
+        UpdateCustomPanoramaViewport();
         if (generation != _collapseAnimationGeneration || collapsed != _targetCollapsed)
         {
+            CancelDeferredExpandedContentHydration();
             return;
         }
 
-        RestoreBackdropAfterInteraction();
-        long settleStarted = Stopwatch.GetTimestamp();
+        bool deferContentHydration = !collapsed && _deferExpandedContentHydrationForActiveTransition;
+        _deferExpandedContentHydrationForActiveTransition = false;
+        bool anchorsBottom = _compactExpansionAnchor is
+            WidgetCompactExpansionAnchor.LeftBottom or
+            WidgetCompactExpansionAnchor.RightBottom;
+
         WidgetShellControl.CompleteCompactTransition(
             collapsed,
-            SettingsService.Settings.WidgetCompactContentMode);
+            SettingsService.Settings.WidgetCompactContentMode,
+            keepContentDeferred: deferContentHydration);
         WidgetShellControl.CompleteResponsiveLayoutTransition();
-        long shellResetDone = Stopwatch.GetTimestamp();
         _isShellTransitionActive = false;
         IsWidgetCollapsedBoundsActive = collapsed;
         OnCompactVisualStateChanged(collapsed);
@@ -4077,52 +4463,168 @@ public abstract partial class WidgetWindowBase
                         : WidgetCompactState.Expanded;
         UpdateCompactViewState();
         ApplyWindowCornerPreference();
-        long viewStateDone = Stopwatch.GetTimestamp();
+        if (IsKeepCapsuleContentWarmEnabled)
+        {
+            App.Current?.ReconcileQuiescenceWorkingSetTrimSchedule();
+        }
         if (collapsed)
         {
             ApplyCompactSurfaceState();
-            long surfaceDone = Stopwatch.GetTimestamp();
             ScheduleExpandedLayerRestoreAfterFrameCommit(generation);
+            ArmCollapsedContentHibernationTimer();
             StartCompactHoverRecoveryProbe();
             SynchronizeCompactHoverFromCurrentCursor();
-            // A capsule covered by this morph while its hover visuals were
-            // armed keeps them after the reveal (missed routed exit), and
-            // only Smart behavior runs its own recovery probe — sweep every
-            // collapsed capsule against the physical cursor instead.
-            App.Current.WidgetManager?.ReconcileStaleCompactHoverAfterBoundsTransition();
             QueueCompactExpansionWarmup();
-            if (PerformanceLogger.IsEnabled)
-            {
-                PerformanceLogger.Mark(
-                    "CompactCollapseSettle",
-                    $"kind={Config.WidgetKind} " +
-                    $"totalMs={Stopwatch.GetElapsedTime(settleStarted).TotalMilliseconds:F1} " +
-                    $"shellResetMs={Stopwatch.GetElapsedTime(settleStarted, shellResetDone).TotalMilliseconds:F1} " +
-                    $"viewStateMs={Stopwatch.GetElapsedTime(shellResetDone, viewStateDone).TotalMilliseconds:F1} " +
-                    $"surfaceMs={Stopwatch.GetElapsedTime(viewStateDone, surfaceDone).TotalMilliseconds:F1} " +
-                    $"hoverMs={Stopwatch.GetElapsedTime(surfaceDone).TotalMilliseconds:F1}");
-            }
         }
         else
         {
+            WidgetShellControl.ClearCompactBitmaps();
             StopCompactHoverRecoveryProbe();
-            _isCompactExpansionWarmed = true;
-            _compactExpansionWarmupEpoch = App.MemoryCleanupEpoch;
             ApplyBackdropPreference();
             if (UsesSmartCollapseBehavior() && !_isSmartPinnedOpen)
             {
                 ScheduleSmartCollapse(SmartCollapseProbeMs);
             }
+
+            if (deferContentHydration)
+            {
+                ScheduleDeferredExpandedContentHydration(generation, anchorsBottom);
+                return;
+            }
+
+            _isCompactExpansionWarmed = true;
+            _compactExpansionWarmupEpoch = App.MemoryCleanupEpoch;
+            _compactExpansionWorkingSetEpoch = App.WorkingSetTrimEpoch;
         }
 
-        // Bounds moves retain native invalidation, including the peer windows
-        // uncovered by a shrinking capsule. No nonclient frame recalculation is
-        // needed to repair the final frame or restart the acrylic material.
-        App.Current.WidgetManager?.ResumePendingIdleWidgetZOrderNormalization();
         OnCompactExpansionReady();
     }
 
-    private void ApplyCompactSurfaceState()
+    private void ScheduleDeferredExpandedContentHydration(
+        long transitionGeneration,
+        bool anchorsBottom)
+    {
+        long hydrationGeneration = ++_deferredExpandedContentHydrationGeneration;
+        if (_deferredContentHydrationFrameHandler is { } previousHandler)
+        {
+            CompositionTarget.Rendering -= previousHandler;
+            _deferredContentHydrationFrameHandler = null;
+        }
+
+        CancelTimer(ref _deferredContentHydrationFallbackTimer);
+        EventHandler<object>? handler = null;
+        handler = (_, _) =>
+        {
+            CompositionTarget.Rendering -= handler;
+            if (ReferenceEquals(_deferredContentHydrationFrameHandler, handler))
+            {
+                _deferredContentHydrationFrameHandler = null;
+            }
+
+            HydrateDeferredExpandedContent(
+                hydrationGeneration,
+                transitionGeneration,
+                anchorsBottom);
+        };
+        _deferredContentHydrationFrameHandler = handler;
+        CompositionTarget.Rendering += handler;
+        ScheduleTimer(
+            ref _deferredContentHydrationFallbackTimer,
+            48,
+            () => HydrateDeferredExpandedContent(
+                hydrationGeneration,
+                transitionGeneration,
+                anchorsBottom));
+    }
+
+    private void HydrateDeferredExpandedContent(
+        long hydrationGeneration,
+        long transitionGeneration,
+        bool anchorsBottom)
+    {
+        if (hydrationGeneration != _deferredExpandedContentHydrationGeneration)
+        {
+            return;
+        }
+
+        _deferredExpandedContentHydrationGeneration++;
+        if (_deferredContentHydrationFrameHandler is { } handler)
+        {
+            CompositionTarget.Rendering -= handler;
+            _deferredContentHydrationFrameHandler = null;
+        }
+
+        CancelTimer(ref _deferredContentHydrationFallbackTimer);
+        bool releaseTransitionHold = _isHoldingBoundsTransitionForDeferredHydration;
+        _isHoldingBoundsTransitionForDeferredHydration = false;
+
+        if (IsClosing ||
+            !_collapseInitialized ||
+            _targetCollapsed ||
+            _isCollapseAnimationRendering ||
+            transitionGeneration != _collapseAnimationGeneration)
+        {
+            if (releaseTransitionHold)
+            {
+                OnCompactBoundsTransitionActiveChanged(false);
+            }
+
+            return;
+        }
+
+        long hydrateStarted = Stopwatch.GetTimestamp();
+        try
+        {
+            EnsureCollapsedContentViewAttached();
+            WidgetShellControl.RevealDeferredExpandedContent(
+                animate: SystemAnimationsEnabled(),
+                anchorsBottom: anchorsBottom);
+        }
+        finally
+        {
+            if (releaseTransitionHold)
+            {
+                OnCompactBoundsTransitionActiveChanged(false);
+            }
+        }
+
+        if (WidgetShellControl.ShellContent is not null)
+        {
+            _isCompactExpansionWarmed = true;
+            _compactExpansionWarmupEpoch = App.MemoryCleanupEpoch;
+            _compactExpansionWorkingSetEpoch = App.WorkingSetTrimEpoch;
+        }
+
+        double hydrateMs = Stopwatch.GetElapsedTime(hydrateStarted).TotalMilliseconds;
+        PerformanceLogger.Mark(
+            "CompactDeferredContentHydrated",
+            $"hydrateMs={hydrateMs:F1} hasContent={WidgetShellControl.ShellContent is not null} " +
+            $"kind={Config.WidgetKind} id={Config.Id}");
+        App.LogVerbose(
+            $"[CompactPerf] DeferredContentHydrated kind={Config.WidgetKind} id={Config.Id} " +
+            $"hydrateMs={hydrateMs:F1} hasContent={WidgetShellControl.ShellContent is not null}");
+        OnCompactExpansionReady();
+    }
+
+    private void CancelDeferredExpandedContentHydration()
+    {
+        _deferredExpandedContentHydrationGeneration++;
+        _deferExpandedContentHydrationForActiveTransition = false;
+        if (_deferredContentHydrationFrameHandler is { } handler)
+        {
+            CompositionTarget.Rendering -= handler;
+            _deferredContentHydrationFrameHandler = null;
+        }
+
+        CancelTimer(ref _deferredContentHydrationFallbackTimer);
+        if (_isHoldingBoundsTransitionForDeferredHydration)
+        {
+            _isHoldingBoundsTransitionForDeferredHydration = false;
+            OnCompactBoundsTransitionActiveChanged(false);
+        }
+    }
+
+    protected void ApplyCompactSurfaceState()
     {
         ApplyBackdropPreference();
         ApplyCompactBorderVisuals();
@@ -4647,25 +5149,6 @@ public abstract partial class WidgetWindowBase
             return;
         }
 
-        // The compact placement must never describe the expanded panel: a
-        // panel-sized capture restores the capsule at the panel's anchor margin,
-        // which is exactly how a capsule came to be buried underneath the
-        // neighbour below the panel (DEF-065). Re-derive the capsule that such a
-        // rect belongs to before it is stored.
-        if (RestsCollapsed &&
-            !IsCompactBoundsStateActive &&
-            UsesCompactExpansionGeometry())
-        {
-            RectInt32 capsule = GetCompactBounds(bounds);
-            if (bounds.Height > capsule.Height * 1.5)
-            {
-                App.LogVerbose(
-                    $"[Compact] Panel-sized compact capture re-derived id={Config.Id} " +
-                    $"panelHeight={bounds.Height} capsuleHeight={capsule.Height} hwnd=0x{HWnd.ToInt64():X}");
-                bounds = capsule;
-            }
-        }
-
         _stableCompactBounds = bounds;
         WidgetCompactBoundsCalculator.CapturePlacement(
             Config,
@@ -4695,36 +5178,27 @@ public abstract partial class WidgetWindowBase
 
     private void MoveWindowWithoutPersisting(
         RectInt32 bounds,
-        bool discardCopiedPixels = false,
+        bool suppressRedraw = false,
         Action? committed = null,
         Action? commitFailed = null)
     {
         uint flags = Win32Helper.SWP_NOZORDER | Win32Helper.SWP_NOACTIVATE;
-        if (discardCopiedPixels)
+        if (suppressRedraw)
         {
-            // The compositor owns the content, so copying old client pixels
-            // adds no value. Keep normal invalidation: suppressing redraw also
-            // leaves newly exposed peer pixels and nonclient shadows stale,
-            // and a final same-size SetWindowPos cannot repair every region.
-            flags |= Win32Helper.SWP_NOCOPYBITS;
+            // During the per-frame morph the swapchain already holds the
+            // pre-laid-out content, so skip the internal BitBlt and the
+            // WM_PAINT invalidation that SetWindowPos would otherwise emit.
+            flags |= Win32Helper.SWP_NOREDRAW | Win32Helper.SWP_NOCOPYBITS;
         }
 
-        // Cached callbacks: this runs on every animation frame, and fresh
-        // closures here allocated four objects per frame per animating widget.
-        // The per-call committed/commitFailed pair rides in a field the same
-        // way the fallback bounds do, so the cached end-commit callback can
-        // dispatch it without a per-frame allocation.
-        _pendingBoundsMoveFallbackBounds = bounds;
-        _pendingBoundsCommitCallbacks = (committed, commitFailed);
         if (WidgetCompactAnimationCoordinator.TryQueueBoundsMove(
             HWnd,
             bounds,
             flags,
-            beforeCommit: _beginApplyingBoundsCallback ??= () => IsApplyingBounds = true,
-            afterCommit: _endApplyingBoundsCallback ??= success =>
+            beforeCommit: () => IsApplyingBounds = true,
+            afterCommit: success =>
             {
                 IsApplyingBounds = false;
-                (Action? committed, Action? commitFailed) = _pendingBoundsCommitCallbacks;
                 if (success)
                 {
                     committed?.Invoke();
@@ -4734,8 +5208,7 @@ public abstract partial class WidgetWindowBase
                     commitFailed?.Invoke();
                 }
             },
-            fallback: _pendingBoundsMoveFallbackCallback ??=
-                () => AppWindow.MoveAndResize(_pendingBoundsMoveFallbackBounds)))
+            fallback: () => AppWindow.MoveAndResize(bounds)))
         {
             return;
         }
@@ -4769,8 +5242,48 @@ public abstract partial class WidgetWindowBase
         committed?.Invoke();
     }
 
-    private void StopCollapseAnimation(bool cancelShellTransition = true, bool completeMetrics = true)
+    private void AttachCompactPerfLayoutHooks()
     {
+        if (_perfLayoutHooksAttached)
+        {
+            return;
+        }
+
+        _perfLayoutHooksAttached = true;
+        RootElement.SizeChanged += HandleCompactPerfRootSizeChanged;
+        RootElement.LayoutUpdated += HandleCompactPerfRootLayoutUpdated;
+    }
+
+    private void DetachCompactPerfLayoutHooks()
+    {
+        if (!_perfLayoutHooksAttached)
+        {
+            return;
+        }
+
+        _perfLayoutHooksAttached = false;
+        RootElement.SizeChanged -= HandleCompactPerfRootSizeChanged;
+        RootElement.LayoutUpdated -= HandleCompactPerfRootLayoutUpdated;
+    }
+
+    private void HandleCompactPerfRootSizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        _perfXamlSizeChanges++;
+    }
+
+    private void HandleCompactPerfRootLayoutUpdated(object? sender, object e)
+    {
+        _perfXamlLayouts++;
+    }
+
+    private void StopCollapseAnimation(
+        bool cancelShellTransition = true,
+        bool completeMetrics = true,
+        bool keepBoundsTransitionActive = false)
+    {
+        DetachCompactPerfLayoutHooks();
+        DetachCompactExpansionRenderWarmupFrameHook();
+        WidgetShellControl.AbortCompactExpansionRenderWarmup();
         CancelTimer(ref _collapseAnimationWatchdogTimer);
         if (completeMetrics)
         {
@@ -4778,27 +5291,48 @@ public abstract partial class WidgetWindowBase
         }
         if (!_isCollapseAnimationRendering && !_isShellTransitionActive)
         {
+            if (!keepBoundsTransitionActive && _isHoldingBoundsTransitionForDeferredHydration)
+            {
+                _isHoldingBoundsTransitionForDeferredHydration = false;
+                OnCompactBoundsTransitionActiveChanged(false);
+            }
+
+            if (cancelShellTransition)
+            {
+                _deferExpandedContentHydrationForActiveTransition = false;
+            }
+
             _collapseAnimationAnchor = null;
             return;
         }
 
-        OnCompactBoundsTransitionActiveChanged(false);
+        if (keepBoundsTransitionActive)
+        {
+            _isHoldingBoundsTransitionForDeferredHydration = true;
+        }
+        else
+        {
+            _isHoldingBoundsTransitionForDeferredHydration = false;
+            OnCompactBoundsTransitionActiveChanged(false);
+        }
+
         _isCollapseAnimationRendering = false;
         _collapseAnimationFrameRegistration?.Dispose();
         _collapseAnimationFrameRegistration = null;
+        if (cancelShellTransition) RestoreBackdropAfterInteraction();
         if (_isShellTransitionActive)
         {
             if (cancelShellTransition)
             {
+                _deferExpandedContentHydrationForActiveTransition = false;
                 WidgetShellControl.CancelCompactTransition();
             }
-
             _isShellTransitionActive = false;
         }
         _collapseAnimationAnchor = null;
     }
 
-    private void CompleteCompactAnimationMetrics(string outcome = "cancelled")
+    private void CompleteCompactAnimationMetrics(string outcome = "cancelled", bool deferPerfLog = false)
     {
         WidgetCompactAnimationFrameTracker? tracker = _compactAnimationFrameTracker;
         if (tracker is null)
@@ -4807,14 +5341,34 @@ public abstract partial class WidgetWindowBase
         }
 
         _compactAnimationFrameTracker = null;
+        string tickSeries = tracker.FormatTickIntervals();
         WidgetCompactAnimationFrameSummary summary = tracker.Complete(Stopwatch.GetTimestamp());
+        double wsEndMB = Environment.WorkingSet / (1024d * 1024d);
+        string perfSummary =
+            $"kind={Config.WidgetKind} id={Config.Id} collapsed={_targetCollapsed} outcome={outcome} " +
+            $"concurrent={_perfPeakConcurrent} warmed={_perfWasWarmed} holdMs={_perfDeferredHoldMs:F1} " +
+            $"wsMB={_perfWorkingSetStartMB:F1}->{wsEndMB:F1} " +
+            $"preMs={_perfSetStateRefreshMs:F1}/{_perfSetStateRaiseMs:F1}/{_perfSetStateResolveMs:F1} " +
+            $"prepMs={_perfFreezeLayoutMs:F1}/{_perfBorderAndDpiMs:F1}/{_perfPrepareShellMs:F1}/{_perfPostClockStartMs:F1} " +
+            $"ticks={summary.FrameCount} boundsUpdates={summary.BoundsUpdateCount} missed={summary.EstimatedDroppedFrames} " +
+            $"firstTickMs={summary.FirstFrameIntervalMilliseconds:F1} " +
+            $"maxTickMs={summary.MaximumFrameIntervalMilliseconds:F1}@{summary.MaximumFrameIntervalIndex} " +
+            $"maxWorkMs={summary.MaximumSubmissionWorkMilliseconds:F1} " +
+            $"elapsedMs={summary.ElapsedMilliseconds:F1}/{_collapseAnimationDurationMs} " +
+            $"xaml={_perfXamlSizeChanges}/{_perfXamlLayouts} " +
+            $"tickMs=[{tickSeries}]";
+        if (deferPerfLog)
+        {
+            _pendingCompactPerfLine = perfSummary;
+        }
+        else
+        {
+            _pendingCompactPerfLine = null;
+            App.Log($"[CompactPerf] {perfSummary} completeMs=0.0");
+            _perfDeferredHoldMs = 0;
+        }
         string details =
             $"kind={Config.WidgetKind} id={Config.Id} collapsed={_targetCollapsed} " +
-            $"refreshHz={summary.RefreshRateHz} frames={summary.FrameCount} " +
-            $"dropped={summary.EstimatedDroppedFrames} " +
-            $"maxFrameMs={summary.MaximumFrameIntervalMilliseconds:F1} " +
-            $"firstFrameMs={summary.FirstFrameMilliseconds:F1} " +
-            $"stalledMs={_collapseAnimationStalledMs:F1} " +
             $"outcome={outcome} initialRefreshHz={summary.RefreshRateHz} ticks={summary.FrameCount} " +
             $"boundsUpdates={summary.BoundsUpdateCount} " +
             $"estimatedMissedTicks={summary.EstimatedDroppedFrames} " +
@@ -5002,34 +5556,13 @@ public abstract partial class WidgetWindowBase
                     WS_MINIMIZE) == 0 &&
                 !App.Current.IsDeskBoxWindow(current))
             {
-                return WindowHasShellClass(current, ["Progman", "WorkerW"]);
+                return DesktopBlankHitTest.IsVerifiedDesktopShellWindow(current, allowDefView: true);
             }
 
             current = Win32Helper.GetWindow(current, Win32Helper.GW_HWNDNEXT);
         }
 
         return true;
-    }
-
-    private static bool WindowHasShellClass(IntPtr hWnd, string[] classNames)
-    {
-        var buffer = new System.Text.StringBuilder(256);
-        int length = Win32Helper.GetClassName(hWnd, buffer, buffer.Capacity);
-        if (length <= 0)
-        {
-            return false;
-        }
-
-        string actual = buffer.ToString();
-        foreach (string className in classNames)
-        {
-            if (string.Equals(actual, className, StringComparison.Ordinal))
-            {
-                return true;
-            }
-        }
-
-        return false;
     }
 
     private void ScheduleExpandedLayerRestoreAfterFrameCommit(long generation)
@@ -5056,18 +5589,29 @@ public abstract partial class WidgetWindowBase
 
     private void TryCompleteDeferredExpandedLayerRestore(bool deadlineElapsed)
     {
+        bool anyTransitionActive =
+            _isCollapseAnimationRendering ||
+            _isShellTransitionActive ||
+            WidgetCompactAnimationCoordinator.ActiveBoundsTransitionCount > 0;
         WidgetCompactLayerRestoreDecision decision =
             WidgetCompactLayerRestorePolicy.Decide(
                 IsClosing,
                 _collapseInitialized,
                 _targetCollapsed,
-                _isCollapseAnimationRendering || _isShellTransitionActive,
+                anyTransitionActive,
                 _collapseAnimationGeneration,
                 _compactLayerRestoreGeneration,
                 _compactLayerRestoreCommittedFrames,
                 deadlineElapsed);
         if (decision == WidgetCompactLayerRestoreDecision.WaitForFrameCommit)
         {
+            if (deadlineElapsed && anyTransitionActive)
+            {
+                ScheduleTimer(
+                    ref _compactLayerRestoreFallbackTimer,
+                    CompactLayerRestoreFallbackMs,
+                    () => TryCompleteDeferredExpandedLayerRestore(deadlineElapsed: true));
+            }
             return;
         }
 
@@ -5097,6 +5641,9 @@ public abstract partial class WidgetWindowBase
         bool restoreDesktopLayer = _restoreDesktopLayerAfterExpandedState;
         _isRaisedForExpandedState = false;
         _restoreDesktopLayerAfterExpandedState = false;
+        GuardHiddenExpandedLayerRestore(out bool abortRestore);
+        if (abortRestore) return;
+
         if (!restoreDesktopLayer)
         {
             ReleaseExpandedWidgetLayerLease("expanded-peer-layer-released");
@@ -5106,32 +5653,11 @@ public abstract partial class WidgetWindowBase
         KeepRaisedUntilDeactivate = false;
         RestoreDesktopLayerWhenIdle = false;
         IsAtDesktopLayer = true;
-        long restoreStarted = Stopwatch.GetTimestamp();
-        // The expand raise only lifts this widget above its peers (HWND_TOP with
-        // SWP_NOOWNERZORDER), so when the band is still physically under the
-        // desktop shell there is nothing to sink. That check is worth making:
-        // the HWND_BOTTOM sink is the one Z-order call that must let Windows
-        // move the shared Explorer owner (see ZOrderBottomFlags / DEF-058), and
-        // moving the owner re-stacks every widget attached to it, so all of them
-        // re-sample their acrylic backdrop - the whole group visibly dims for a
-        // frame at the end of every collapse. The peer normalization queued by
-        // the lease release puts this widget back into its position-derived slot
-        // with a single owner-preserving move instead.
-        bool sank = !IsPhysicallyAtDesktopBottom() &&
-            App.Current.WidgetManager?.TryReturnWidgetToRestingBand(HWnd) != true;
-        if (sank)
+        if (!IsPhysicallyAtDesktopBottom() &&
+            App.Current.WidgetManager?.TryReturnWidgetToRestingBand(HWnd) != true)
         {
-            WidgetLayerService.MoveToDesktopBottom(HWnd);
+            WidgetLayerService.MoveToDesktopBottom(HWnd, showWindow: false);
         }
-
-        if (PerformanceLogger.IsEnabled)
-        {
-            PerformanceLogger.Mark(
-                "CompactLayerRestore",
-                $"kind={Config.WidgetKind} sank={sank} " +
-                $"elapsedMs={Stopwatch.GetElapsedTime(restoreStarted).TotalMilliseconds:F1}");
-        }
-
         ReleaseExpandedWidgetLayerLease("expanded-state-restored");
     }
 
@@ -5249,14 +5775,48 @@ public abstract partial class WidgetWindowBase
             cursor.Y < bounds.Y + bounds.Height;
     }
 
+    private OneShotTimerPool<DispatcherQueueTimer> GetOrCreateOneShotTimerPool()
+    {
+        return _oneShotTimerPool ??= new OneShotTimerPool<DispatcherQueueTimer>(
+            createTimer: () =>
+            {
+                DispatcherQueueTimer timer = DispatcherQueue.CreateTimer();
+                timer.IsRepeating = false;
+                PerformanceLogger.RecordTransientUiTimerCreated();
+                return timer;
+            },
+            releaseTimer: static timer =>
+            {
+                timer.Stop();
+                PerformanceLogger.RecordTransientUiTimerReleased();
+            },
+            maxRetained: MaxPooledOneShotTimers);
+    }
+
+    private void ReturnOneShotTimerToPool(DispatcherQueueTimer timer)
+    {
+        bool forceRelease = IsClosing || !_collapseInitialized;
+        if (_oneShotTimerPool is { } pool)
+        {
+            pool.Return(timer, forceRelease);
+        }
+        else
+        {
+            timer.Stop();
+            PerformanceLogger.RecordTransientUiTimerReleased();
+        }
+    }
+
     private void ScheduleTimer(
         ref OwnedOneShotDispatcherTimer? field,
         int delayMs,
         Action action)
     {
         CancelTimer(ref field);
+        DispatcherQueueTimer pooledTimer = GetOrCreateOneShotTimerPool().Rent();
         var timer = new OwnedOneShotDispatcherTimer(
-            DispatcherQueue,
+            pooledTimer,
+            ReturnOneShotTimerToPool,
             TimeSpan.FromMilliseconds(delayMs),
             action);
         field = timer;
@@ -5270,28 +5830,30 @@ public abstract partial class WidgetWindowBase
     }
 
     /// <summary>
-    /// Owns both sides of a one-shot DispatcherQueueTimer subscription.
+    /// Owns both sides of a pooled one-shot DispatcherQueueTimer subscription.
     /// Stopping a WinRT timer is not enough to release its managed event source;
-    /// the Tick handler must also be detached or every compact interaction leaves
-    /// another timer and COM wrapper rooted for the rest of the process.
+    /// the Tick handler is detached and the underlying timer is returned to the
+    /// window's bounded pool so transient compact interactions allocate 0 OS handles.
     /// </summary>
     private sealed class OwnedOneShotDispatcherTimer : IDisposable
     {
         private readonly DispatcherQueueTimer _timer;
+        private readonly Action<DispatcherQueueTimer> _returnTimer;
         private Action? _action;
         private bool _isDisposed;
 
         public OwnedOneShotDispatcherTimer(
-            DispatcherQueue dispatcherQueue,
+            DispatcherQueueTimer timer,
+            Action<DispatcherQueueTimer> returnTimer,
             TimeSpan interval,
             Action action)
         {
+            _timer = timer;
+            _returnTimer = returnTimer;
             _action = action;
-            _timer = dispatcherQueue.CreateTimer();
             _timer.IsRepeating = false;
             _timer.Interval = interval;
             _timer.Tick += Timer_Tick;
-            PerformanceLogger.RecordTransientUiTimerCreated();
         }
 
         public void Start()
@@ -5313,14 +5875,38 @@ public abstract partial class WidgetWindowBase
             _timer.Stop();
             _timer.Tick -= Timer_Tick;
             _action = null;
-            PerformanceLogger.RecordTransientUiTimerReleased();
+            _returnTimer(_timer);
         }
 
         private void Timer_Tick(DispatcherQueueTimer sender, object args)
         {
             Action? action = _action;
             Dispose();
-            action?.Invoke();
+            if (action is null)
+            {
+                return;
+            }
+
+            try
+            {
+                action();
+            }
+            catch (Exception ex)
+            {
+                // CoreMessagingXP bypasses Application.UnhandledException and
+                // fail-fasts with 0xc000027b before any log queue flush when a
+                // DispatcherQueueTimer.Tick handler throws.
+                if (Application.Current is App app)
+                {
+                    app.ReportUnhandledUiCallbackException(
+                        "WidgetWindowBase.OwnedOneShotDispatcherTimer",
+                        ex);
+                }
+                else
+                {
+                    throw;
+                }
+            }
         }
     }
 

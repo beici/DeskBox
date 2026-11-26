@@ -1,8 +1,9 @@
 using System.Collections.Concurrent;
+using DeskBox.Helpers;
 using DeskBox.Models;
+using DeskBox.ViewModels;
 using DeskBox.Contracts;
 using Microsoft.UI.Dispatching;
-using DeskBox.Helpers;
 
 namespace DeskBox.Services;
 
@@ -16,7 +17,8 @@ public sealed record TodoReminderNotification(
 
 public sealed class TodoReminderService : IDisposable, ITodoReminderSession
 {
-    private static readonly TimeSpan ScanInterval = TimeSpan.FromSeconds(30);
+    internal static readonly TimeSpan MinimumWakeupDelay = TimeSpan.FromSeconds(1);
+    internal static readonly TimeSpan MaximumWakeupDelay = TimeSpan.FromMinutes(15);
     private static readonly TimeSpan StartupDelay = TimeSpan.FromSeconds(8);
     private static readonly TimeSpan MissedReminderGrace = TimeSpan.FromMinutes(1);
 
@@ -26,6 +28,13 @@ public sealed class TodoReminderService : IDisposable, ITodoReminderSession
     private readonly Func<TodoReminderNotification, Task<bool>> _notify;
     private readonly Func<string, TodoWidgetStore> _storeFactory;
     private readonly Func<DateTimeOffset> _clock;
+
+    // Deep review R15 (F5 audit): the reminder service and the widget VM are
+    // two uncoordinated full-file writers of todo.json — a notification-side
+    // mutation racing a live VM save silently rolled the other's change back.
+    // When the widget is materialized, route reminder mutations through its
+    // single-writer VM instead of the store.
+    private readonly Func<string, TodoWidgetViewModel?>? _tryGetLiveViewModel;
     // DEF-110: cleared on the UI thread (Start/Refresh) and written from
     // store mutate callbacks that resume on thread-pool threads
     // (TodoWidgetStore.MutateAsync awaits its gate with
@@ -47,6 +56,9 @@ public sealed class TodoReminderService : IDisposable, ITodoReminderSession
     /// </summary>
     public event Action<string, TodoItem?, TodoItem?>? TodoStoreChanged;
 
+
+    private int _wakeupSchedulePending;
+
     private DispatcherQueueTimer? _timer;
     private bool _isChecking;
     private bool _disposed;
@@ -64,15 +76,17 @@ public sealed class TodoReminderService : IDisposable, ITodoReminderSession
         SettingsService settingsService,
         LocalizationService localizationService,
         DispatcherQueue dispatcherQueue,
-        Func<TodoReminderNotification, Task<bool>> notify)
+        Func<TodoReminderNotification, Task<bool>> notify,
+        Func<string, TodoWidgetViewModel?>? tryGetLiveViewModel = null)
         : this(
             settingsService,
             localizationService,
             dispatcherQueue,
             notify,
             widgetId => new TodoWidgetStore(widgetId),
-            () => DateTimeOffset.Now)
-        {
+            () => DateTimeOffset.Now,
+            tryGetLiveViewModel)
+    {
     }
 
     internal TodoReminderService(
@@ -81,7 +95,8 @@ public sealed class TodoReminderService : IDisposable, ITodoReminderSession
         DispatcherQueue? dispatcherQueue,
         Func<TodoReminderNotification, Task<bool>> notify,
         Func<string, TodoWidgetStore> storeFactory,
-        Func<DateTimeOffset> clock)
+        Func<DateTimeOffset> clock,
+        Func<string, TodoWidgetViewModel?>? tryGetLiveViewModel = null)
     {
         _settingsService = settingsService;
         _localizationService = localizationService;
@@ -89,6 +104,8 @@ public sealed class TodoReminderService : IDisposable, ITodoReminderSession
         _notify = notify;
         _storeFactory = storeFactory;
         _clock = clock;
+        _tryGetLiveViewModel = tryGetLiveViewModel;
+        TodoWidgetStore.StoreChanged += OnTodoStoreChanged;
     }
 
     public void Start()
@@ -108,9 +125,8 @@ public sealed class TodoReminderService : IDisposable, ITodoReminderSession
         ResetSessionClaimedKeys();
 
         _timer = _dispatcherQueue.CreateTimer();
-        _timer.Interval = ScanInterval;
+        _timer.IsRepeating = false;
         _timer.Tick += Timer_Tick;
-        _timer.Start();
 
         _initialCheck = RunDelayedInitialCheckAsync(_lifetime.Token);
     }
@@ -135,10 +151,11 @@ public sealed class TodoReminderService : IDisposable, ITodoReminderSession
                 // period are no longer relevant.
                 ResetSessionClaimedKeys();
                 _timer = _dispatcherQueue.CreateTimer();
-                _timer.Interval = ScanInterval;
+                _timer.IsRepeating = false;
                 _timer.Tick += Timer_Tick;
-                _timer.Start();
             }
+
+            RequestWakeupReschedule();
         }
         else if (_timer is not null)
         {
@@ -154,8 +171,58 @@ public sealed class TodoReminderService : IDisposable, ITodoReminderSession
     private bool ShouldBeRunning()
     {
         var settings = _settingsService.Settings;
-        return settings.TodoReminderEnabled &&
-               FeatureWidgetSettings.IsEnabled(settings, WidgetKind.Todo);
+        if (!settings.TodoReminderEnabled)
+        {
+            return false;
+        }
+
+        return FeatureWidgetSettings.IsEnabled(settings, WidgetKind.Todo) ||
+               HasHeadlessDefaultTodoStore();
+    }
+
+    private bool HasHeadlessDefaultTodoStore()
+    {
+        try
+        {
+            string storePath = _storeFactory(CustomWidgetHostSnapshotService.FallbackTodoWidgetId).StorePath;
+            return CustomWidgetHostSnapshotService.HasStoreFileAtPath(storePath);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private List<WidgetConfig> GetActiveReminderWidgets(AppSettings settings)
+    {
+        if (FeatureWidgetSettings.IsEnabled(settings, WidgetKind.Todo))
+        {
+            var configured = settings.WidgetLayout.Widgets
+                .Where(widget =>
+                    widget.WidgetKind == WidgetKind.Todo &&
+                    !widget.IsDisabled &&
+                    !settings.WidgetLayout.DeletedWidgetIds.Contains(widget.Id))
+                .ToList();
+            if (configured.Count > 0)
+            {
+                return configured;
+            }
+        }
+
+        if (HasHeadlessDefaultTodoStore())
+        {
+            return
+            [
+                new WidgetConfig
+                {
+                    Id = CustomWidgetHostSnapshotService.FallbackTodoWidgetId,
+                    Name = _localizationService.T("Todo.Title"),
+                    WidgetKind = WidgetKind.Todo
+                }
+            ];
+        }
+
+        return [];
     }
 
     public Task<int> CheckNowAsync(DateTimeOffset now)
@@ -171,94 +238,68 @@ public sealed class TodoReminderService : IDisposable, ITodoReminderSession
     private async Task<int> CheckCoreAsync(DateTimeOffset now)
     {
         _isChecking = true;
+        List<TodoReminderCandidate> candidates = [];
+        bool notificationDisplayed = false;
         try
         {
             var settings = _settingsService.Settings;
-            if (!settings.TodoReminderEnabled ||
-                !FeatureWidgetSettings.IsEnabled(settings, WidgetKind.Todo))
-            {
-                return 0;
-            }
-
+            if (!settings.TodoReminderEnabled) return 0;
             int defaultOffsetMinutes = SettingsService.NormalizeTodoReminderOffsetMinutes(
                 settings.TodoDefaultReminderOffsetMinutes);
-            var widgets = settings.Widgets
-                .Where(widget =>
-                    widget.WidgetKind == WidgetKind.Todo &&
-                    !widget.IsDisabled &&
-                    !settings.DeletedWidgetIds.Contains(widget.Id))
-                .ToList();
-
+            bool allDayRemindersEnabled = settings.Todo.TodoAllDayReminderEnabled;
+            int allDayReminderTimeMinutes = SettingsService.NormalizeTodoAllDayReminderTimeMinutes(
+                settings.Todo.TodoAllDayReminderTimeMinutes);
+            var widgets = GetActiveReminderWidgets(settings);
             if (widgets.Count == 0)
             {
+                StopWakeupTimerOnUiThread();
                 return 0;
             }
 
-            List<TodoReminderCandidate> candidates = [];
-            try
+            DateTimeOffset? earliestNextWakeup = null;
+            foreach (var widget in widgets)
             {
-                foreach (var widget in widgets)
+                if (_disposed || !ShouldBeRunning()) return 0;
+                DateTimeOffset? widgetNextWakeup = await CollectWidgetCandidatesAsync(
+                    widget, now, defaultOffsetMinutes, allDayRemindersEnabled,
+                    allDayReminderTimeMinutes, candidates);
+                if (widgetNextWakeup is { } wakeupAt &&
+                    (earliestNextWakeup is null || wakeupAt < earliestNextWakeup.Value))
                 {
-                    if (_disposed || !ShouldBeRunning())
-                    {
-                        // Nothing was shown for the already-claimed keys; a
-                        // scan that dies mid-flight must release them so the
-                        // next scan can pick the same items up again.
-                        ReleaseCandidateKeys(candidates);
-                        return 0;
-                    }
-
-                    await CollectWidgetCandidatesAsync(widget, now, defaultOffsetMinutes, candidates);
+                    earliestNextWakeup = wakeupAt;
                 }
+            }
+            if (!_disposed && ShouldBeRunning()) ApplyNextWakeupSchedule(now, earliestNextWakeup);
+            if (candidates.Count == 0 || _disposed || !ShouldBeRunning()) return 0;
 
-                if (candidates.Count == 0 || _disposed || !ShouldBeRunning())
-                {
-                    ReleaseCandidateKeys(candidates);
-                    return 0;
-                }
-
-                // A reminder is only consumed (marks persisted) after the
-                // notification surface confirmed it was actually shown. When
-                // nothing could display it, the in-memory claims are released so
-                // the next scan retries until the missed-reminder grace window
-                // closes — instead of persisting ReminderDismissedForDueDate for
-                // a toast nobody ever saw.
-                bool shown;
-                try
-                {
-                    shown = await _notify(BuildNotification(candidates)).ConfigureAwait(false);
-                }
-                catch (Exception ex)
-                {
-                    App.Log($"[TodoReminder] Notification dispatch failed: {ex}");
-                    shown = false;
-                }
-
-                if (!shown)
-                {
-                    ReleaseCandidateKeys(candidates);
-                    App.Log(
-                        $"[TodoReminder] Reminder for {candidates.Count} item(s) could not be shown; " +
-                        "consumption was withheld and the next scan will retry.");
-                    return candidates.Count;
-                }
-
-                await PersistDisplayedRemindersAsync(candidates, now).ConfigureAwait(false);
+            // Persist consumption only after the notification surface confirms display.
+            // Keep the UI context: live widget mutations must use its single writer.
+            notificationDisplayed = await _notify(BuildNotification(candidates));
+            if (!notificationDisplayed)
+            {
+                App.Log($"[TodoReminder] Notification could not be shown for {candidates.Count} item(s); retrying.");
+                ApplyNextWakeupSchedule(now, now + MinimumWakeupDelay);
                 return candidates.Count;
             }
-            catch (Exception ex)
+            await PersistDisplayedRemindersAsync(candidates, now);
+            return candidates.Count;
+        }
+        catch (Exception ex)
+        {
+            if (notificationDisplayed)
             {
-                // The scan died mid-flight. Items whose marks were already
-                // persisted are protected by those persisted marks; every
-                // other claim belongs to a toast that was never shown (or a
-                // persist that never ran), so release them all for retry.
-                ReleaseCandidateKeys(candidates);
-                App.Log($"[TodoReminder] Check failed: {ex}");
-                return 0;
+                foreach (var candidate in candidates) _shownWithoutPersistKeys.TryAdd(candidate.ReminderKey, 0);
             }
+            else if (!_disposed && ShouldBeRunning())
+            {
+                ApplyNextWakeupSchedule(now, now + MinimumWakeupDelay);
+            }
+            App.Log($"[TodoReminder] Check failed: {ex}");
+            return 0;
         }
         finally
         {
+            if (!notificationDisplayed) ReleaseCandidateKeys(candidates);
             _isChecking = false;
         }
     }
@@ -282,10 +323,14 @@ public sealed class TodoReminderService : IDisposable, ITodoReminderSession
         _sessionNotifiedKeys.Clear();
     }
 
+    private IReadOnlySet<string> GetClaimedReminderKeys() =>
+        new HashSet<string>(_sessionNotifiedKeys.Keys.Concat(_shownWithoutPersistKeys.Keys), StringComparer.Ordinal);
+
     public void Dispose()
     {
         if (_disposed) return;
         _disposed = true;
+        TodoWidgetStore.StoreChanged -= OnTodoStoreChanged;
         _lifetime.Cancel();
         _lifetime.Dispose();
         if (_timer is not null)
@@ -307,9 +352,21 @@ public sealed class TodoReminderService : IDisposable, ITodoReminderSession
         return ShouldNotifyDue(item, now, reminderOffset);
     }
 
-    internal static bool ShouldNotify(TodoItem item, DateTimeOffset now, int defaultOffsetMinutes)
+    internal static bool ShouldNotify(
+        TodoItem item,
+        DateTimeOffset now,
+        int defaultOffsetMinutes,
+        bool allDayRemindersEnabled = true,
+        int allDayReminderTimeMinutes = TodoOptionKinds.DefaultAllDayReminderTimeMinutes)
     {
-        return TryGetReminderTrigger(item, now, defaultOffsetMinutes, out _, out _);
+        return TryGetReminderTrigger(
+            item,
+            now,
+            defaultOffsetMinutes,
+            allDayRemindersEnabled,
+            allDayReminderTimeMinutes,
+            out _,
+            out _);
     }
 
     public async Task<bool> SnoozeAsync(string? widgetId, string? itemId, TimeSpan snoozeFor)
@@ -342,6 +399,22 @@ public sealed class TodoReminderService : IDisposable, ITodoReminderSession
                 return false;
             }
 
+            // Single-writer routing (see CompleteAsync).
+            if (_tryGetLiveViewModel?.Invoke(widget.Id) is { } liveViewModel)
+            {
+                bool routed = await liveViewModel.SnoozeReminderUntilAsync(
+                    itemId,
+                    snoozedUntil,
+                    _clock(),
+                    rejectReminderOff: true);
+                if (routed)
+                {
+                    App.Log($"[TodoReminder] Snoozed via live VM widget={widgetId} item={itemId} until={snoozedUntil:O}");
+                }
+
+                return routed;
+            }
+
             var store = _storeFactory(widget.Id);
             TodoItem? changedItem = null;
             _ = await store.MutateAsync(current =>
@@ -349,7 +422,7 @@ public sealed class TodoReminderService : IDisposable, ITodoReminderSession
                 var item = current.Items.FirstOrDefault(entry =>
                     string.Equals(entry.Id, itemId, StringComparison.Ordinal));
                 if (item is null ||
-                    item.IsCompleted ||
+                    item.IsCompleted || item.IsDeleted ||
                     item.DueDate is null ||
                     TodoReminderOptions.IsReminderOff(item.ReminderOffsetMinutes))
                 {
@@ -394,6 +467,21 @@ public sealed class TodoReminderService : IDisposable, ITodoReminderSession
             if (!TryGetTodoReminderWidget(widgetId, requireReminderEnabled: false, out WidgetConfig? widget))
             {
                 return false;
+            }
+
+            // Single-writer routing (deep review R15, F5): when the widget
+            // VM is live, its in-memory graph is the freshest state and its
+            // save pipeline is the only writer — mutate through it so a
+            // concurrent VM save cannot roll this completion back.
+            if (_tryGetLiveViewModel?.Invoke(widget.Id) is { } liveViewModel)
+            {
+                bool routed = await liveViewModel.SetCompletedAsync(itemId, isCompleted: true);
+                if (routed)
+                {
+                    App.Log($"[TodoReminder] Completed via live VM widget={widgetId} item={itemId}");
+                }
+
+                return routed;
             }
 
             var store = _storeFactory(widget.Id);
@@ -488,17 +576,13 @@ public sealed class TodoReminderService : IDisposable, ITodoReminderSession
     {
         widget = null!;
         var settings = _settingsService.Settings;
-        if ((requireReminderEnabled && !settings.TodoReminderEnabled) ||
-            !FeatureWidgetSettings.IsEnabled(settings, WidgetKind.Todo))
+        if (requireReminderEnabled && !settings.TodoReminderEnabled)
         {
             return false;
         }
 
-        var match = settings.Widgets.FirstOrDefault(entry =>
-            entry.WidgetKind == WidgetKind.Todo &&
-            !entry.IsDisabled &&
-            !settings.DeletedWidgetIds.Contains(entry.Id) &&
-            string.Equals(entry.Id, widgetId, StringComparison.Ordinal));
+        var match = GetActiveReminderWidgets(settings).FirstOrDefault(entry =>
+            string.Equals(entry.Id, widgetId, StringComparison.OrdinalIgnoreCase));
         if (match is null)
         {
             return false;
@@ -513,66 +597,397 @@ public sealed class TodoReminderService : IDisposable, ITodoReminderSession
         await CheckNowAsync(_clock());
     }
 
-    private async Task CollectWidgetCandidatesAsync(
-        WidgetConfig widget,
-        DateTimeOffset now,
-        int defaultOffsetMinutes,
-        List<TodoReminderCandidate> candidates)
+    private void OnTodoStoreChanged(string storePath, string widgetId)
     {
-        var store = _storeFactory(widget.Id);
-
-        // Read-only selection under the store gate: nothing is persisted
-        // here. The consumption marks are written only after the
-        // notification was actually shown (PersistDisplayedRemindersAsync),
-        // so a display failure can never strand a due reminder as already
-        // consumed.
-        TodoWidgetData current = await store.LoadAsync().ConfigureAwait(false);
-
-        // The owner may disable the feature or dispose this service while
-        // the store gate is still being awaited (the check already
-        // captured its widget list). Producing candidates after that point
-        // would announce items for a notification nobody will ever show.
-        if (_disposed || !ShouldBeRunning())
+        if (_disposed || _dispatcherQueue is null)
         {
             return;
         }
 
-        foreach (var item in current.Items)
+        if (_timer is null && ShouldBeRunning())
         {
-            if (!TryGetReminderTrigger(item, now, defaultOffsetMinutes, out ReminderTriggerKind triggerKind, out int? effectiveOffsetMinutes))
+            if (_dispatcherQueue.HasThreadAccess)
             {
-                continue;
+                Refresh();
+            }
+            else
+            {
+                _dispatcherQueue.TryEnqueue(Refresh);
             }
 
-            string reminderKey = GetReminderKey(widget.Id, item, triggerKind, effectiveOffsetMinutes);
-            if (_shownWithoutPersistKeys.ContainsKey(reminderKey))
+            return;
+        }
+
+        RequestWakeupReschedule();
+    }
+
+    private void RequestWakeupReschedule()
+    {
+        if (_disposed || _dispatcherQueue is null)
+        {
+            return;
+        }
+
+        if (Interlocked.Exchange(ref _wakeupSchedulePending, 1) != 0)
+        {
+            return;
+        }
+
+        if (!_dispatcherQueue.TryEnqueue(async () =>
+        {
+            Interlocked.Exchange(ref _wakeupSchedulePending, 0);
+            if (_disposed || !ShouldBeRunning())
             {
-                continue;
+                StopWakeupTimerOnUiThread();
+                return;
             }
 
-            if (!_sessionNotifiedKeys.TryAdd(reminderKey, 0))
-            {
-                continue;
-            }
-
-            candidates.Add(new TodoReminderCandidate(
-                widget.Id,
-                widget.Name,
-                item,
-                reminderKey,
-                triggerKind,
-                item.DueDate,
-                item.SnoozedUntil));
+            await RefreshWakeupScheduleOnlyAsync(_clock());
+        }))
+        {
+            Interlocked.Exchange(ref _wakeupSchedulePending, 0);
         }
     }
 
-    /// <summary>
-    /// Persists the consumption marks for candidates whose notification was
-    /// confirmed as shown. Every candidate is guarded against concurrent
-    /// user edits (due-date change, re-snooze, completion, deletion, or a
-    /// notification-button action that already wrote the store): when a
-    /// guard fails, the user's own write wins and the mark is skipped.
-    /// </summary>
+    private async Task RefreshWakeupScheduleOnlyAsync(DateTimeOffset now)
+    {
+        if (_disposed || _isChecking || !ShouldBeRunning())
+        {
+            return;
+        }
+
+        try
+        {
+            var settings = _settingsService.Settings;
+            int defaultOffsetMinutes = SettingsService.NormalizeTodoReminderOffsetMinutes(
+                settings.Todo.TodoDefaultReminderOffsetMinutes);
+            bool allDayRemindersEnabled = settings.Todo.TodoAllDayReminderEnabled;
+            int allDayReminderTimeMinutes = SettingsService.NormalizeTodoAllDayReminderTimeMinutes(
+                settings.Todo.TodoAllDayReminderTimeMinutes);
+            var widgets = GetActiveReminderWidgets(settings);
+
+            DateTimeOffset? earliestNextWakeup = null;
+            foreach (WidgetConfig widget in widgets)
+            {
+                if (_disposed || !ShouldBeRunning())
+                {
+                    return;
+                }
+
+                IEnumerable<TodoItem> items;
+                if (_tryGetLiveViewModel?.Invoke(widget.Id) is { IsInitialized: true, IsDisposed: false } liveViewModel)
+                {
+                    items = liveViewModel.Items.Select(vm => vm.Item);
+                }
+                else
+                {
+                    TodoWidgetData snapshot = await _storeFactory(widget.Id).LoadReadOnlySnapshotAsync();
+                    items = snapshot.Items;
+                }
+
+                DateTimeOffset? widgetWakeup = FindEarliestNextWakeup(
+                    widget.Id,
+                    items,
+                    now,
+                    defaultOffsetMinutes,
+                    GetClaimedReminderKeys(),
+                    allDayRemindersEnabled,
+                    allDayReminderTimeMinutes);
+                if (widgetWakeup is { } wakeupAt &&
+                    (earliestNextWakeup is null || wakeupAt < earliestNextWakeup.Value))
+                {
+                    earliestNextWakeup = wakeupAt;
+                }
+            }
+
+            if (!_disposed && ShouldBeRunning())
+            {
+                ApplyNextWakeupSchedule(now, earliestNextWakeup);
+            }
+        }
+        catch (Exception ex)
+        {
+            App.Log($"[TodoReminder] Wakeup schedule refresh failed: {ex.Message}");
+        }
+    }
+
+    private void ApplyNextWakeupSchedule(DateTimeOffset now, DateTimeOffset? nextWakeupAt)
+    {
+        if (_dispatcherQueue is null || _timer is null)
+        {
+            return;
+        }
+
+        void UpdateTimer()
+        {
+            if (_disposed || _timer is null || !ShouldBeRunning())
+            {
+                _timer?.Stop();
+                return;
+            }
+
+            TimeSpan? delay = ComputeClampedWakeupDelay(now, nextWakeupAt);
+            if (delay is null)
+            {
+                _timer.Stop();
+                return;
+            }
+
+            _timer.Stop();
+            _timer.Interval = delay.Value;
+            _timer.Start();
+        }
+
+        if (_dispatcherQueue.HasThreadAccess)
+        {
+            UpdateTimer();
+        }
+        else
+        {
+            _dispatcherQueue.TryEnqueue(UpdateTimer);
+        }
+    }
+
+    private void StopWakeupTimerOnUiThread()
+    {
+        if (_dispatcherQueue is null || _timer is null)
+        {
+            return;
+        }
+
+        if (_dispatcherQueue.HasThreadAccess)
+        {
+            _timer.Stop();
+        }
+        else
+        {
+            _dispatcherQueue.TryEnqueue(() => _timer?.Stop());
+        }
+    }
+
+    internal static TimeSpan? ComputeClampedWakeupDelay(DateTimeOffset now, DateTimeOffset? nextWakeupAt)
+    {
+        if (nextWakeupAt is not { } target)
+        {
+            return null;
+        }
+
+        TimeSpan rawDelay = target - now;
+        if (rawDelay <= MinimumWakeupDelay)
+        {
+            return MinimumWakeupDelay;
+        }
+
+        return rawDelay > MaximumWakeupDelay
+            ? MaximumWakeupDelay
+            : rawDelay;
+    }
+
+    internal static DateTimeOffset? FindEarliestNextWakeup(
+        string widgetId,
+        IEnumerable<TodoItem> items,
+        DateTimeOffset now,
+        int defaultOffsetMinutes,
+        IReadOnlySet<string>? notifiedKeys = null,
+        bool allDayRemindersEnabled = true,
+        int allDayReminderTimeMinutes = TodoOptionKinds.DefaultAllDayReminderTimeMinutes)
+    {
+        int normalizedDefaultOffset = SettingsService.NormalizeTodoReminderOffsetMinutes(defaultOffsetMinutes);
+        int normalizedAllDayMinutes = SettingsService.NormalizeTodoAllDayReminderTimeMinutes(allDayReminderTimeMinutes);
+        DateTimeOffset? earliest = null;
+        foreach (TodoItem item in items)
+        {
+            if (!TryGetItemNextWakeup(
+                    widgetId,
+                    item,
+                    now,
+                    normalizedDefaultOffset,
+                    allDayRemindersEnabled,
+                    normalizedAllDayMinutes,
+                    notifiedKeys,
+                    out DateTimeOffset wakeupAt))
+            {
+                continue;
+            }
+
+            if (item.DueDate is { } itemDueDate &&
+                TodoRecurrenceService.IsDeferredOccurrence(item, now.ToLocalTime().Date))
+            {
+                DateTimeOffset unlockAt = ComputeAllDayReminderAt(
+                    itemDueDate,
+                    normalizedAllDayReminderTimeMinutes: 0,
+                    itemReminderOffsetMinutes: 0,
+                    out _);
+                if (wakeupAt < unlockAt)
+                {
+                    wakeupAt = unlockAt;
+                }
+            }
+
+            if (earliest is null || wakeupAt < earliest.Value)
+            {
+                earliest = wakeupAt;
+            }
+        }
+
+        return earliest;
+    }
+
+    private static bool TryGetItemNextWakeup(
+        string widgetId,
+        TodoItem item,
+        DateTimeOffset now,
+        int normalizedDefaultOffsetMinutes,
+        bool allDayRemindersEnabled,
+        int normalizedAllDayReminderTimeMinutes,
+        IReadOnlySet<string>? notifiedKeys,
+        out DateTimeOffset wakeupAt)
+    {
+        wakeupAt = default;
+        if (item.IsDeleted || item.IsCompleted || item.DueDate is not { } dueDate)
+        {
+            return false;
+        }
+
+        if (TodoReminderOptions.IsReminderOff(item.ReminderOffsetMinutes))
+        {
+            return false;
+        }
+
+        if (item.SnoozedUntil is { } snoozedUntil)
+        {
+            if (snoozedUntil > now)
+            {
+                wakeupAt = snoozedUntil;
+                return true;
+            }
+
+            string snoozeKey = GetReminderKey(widgetId, item, ReminderTriggerKind.Snooze, effectiveOffsetMinutes: null);
+            if (notifiedKeys is null || !notifiedKeys.Contains(snoozeKey))
+            {
+                wakeupAt = now;
+                return true;
+            }
+
+            return false;
+        }
+
+        if (item.ReminderDismissedForDueDate is { } dismissedForDueDate &&
+            DateTimeOffset.Equals(dismissedForDueDate, dueDate))
+        {
+            return false;
+        }
+
+        if (!item.HasDueTime)
+        {
+            if (!allDayRemindersEnabled)
+            {
+                return false;
+            }
+
+            DateTimeOffset allDayReminderAt = ComputeAllDayReminderAt(
+                dueDate,
+                normalizedAllDayReminderTimeMinutes,
+                item.ReminderOffsetMinutes,
+                out int allDayKeyMinutes);
+            if (allDayReminderAt > now)
+            {
+                wakeupAt = allDayReminderAt;
+                return true;
+            }
+
+            if (CanTriggerAllDayReminderNow(item, dueDate, allDayReminderAt, now))
+            {
+                string dueKey = GetReminderKey(widgetId, item, ReminderTriggerKind.Due, allDayKeyMinutes);
+                if (notifiedKeys is null || !notifiedKeys.Contains(dueKey))
+                {
+                    wakeupAt = now;
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        int? effectiveOffsetMinutes = TodoReminderOptions.NormalizeOffsetMinutes(item.ReminderOffsetMinutes) ??
+                                      normalizedDefaultOffsetMinutes;
+        if (TodoReminderOptions.IsReminderOff(effectiveOffsetMinutes))
+        {
+            return false;
+        }
+
+        DateTimeOffset reminderAt = dueDate - TimeSpan.FromMinutes(Math.Max(0, effectiveOffsetMinutes.Value));
+        if (reminderAt > now)
+        {
+            wakeupAt = reminderAt;
+            return true;
+        }
+
+        if (now <= dueDate + MissedReminderGrace)
+        {
+            string dueKey = GetReminderKey(widgetId, item, ReminderTriggerKind.Due, effectiveOffsetMinutes);
+            if (notifiedKeys is null || !notifiedKeys.Contains(dueKey))
+            {
+                wakeupAt = now;
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private async Task<DateTimeOffset?> CollectWidgetCandidatesAsync(
+        WidgetConfig widget,
+        DateTimeOffset now,
+        int defaultOffsetMinutes,
+        bool allDayRemindersEnabled,
+        int allDayReminderTimeMinutes,
+        List<TodoReminderCandidate> candidates)
+    {
+        IEnumerable<TodoItem> items;
+        if (_tryGetLiveViewModel?.Invoke(widget.Id) is { IsInitialized: true, IsDisposed: false } liveViewModel)
+        {
+            items = liveViewModel.Items.Select(vm => vm.Item).ToList();
+        }
+        else
+        {
+            items = (await _storeFactory(widget.Id).LoadReadOnlySnapshotAsync()).Items;
+        }
+        if (_disposed || !ShouldBeRunning()) return null;
+        foreach (TodoItem item in items)
+        {
+            if (!TryGetReminderTrigger(item, now, defaultOffsetMinutes,
+                    allDayRemindersEnabled, allDayReminderTimeMinutes,
+                    out ReminderTriggerKind triggerKind, out int? effectiveOffsetMinutes)) continue;
+            string reminderKey = GetReminderKey(widget.Id, item, triggerKind, effectiveOffsetMinutes);
+            if (_shownWithoutPersistKeys.ContainsKey(reminderKey) ||
+                !_sessionNotifiedKeys.TryAdd(reminderKey, 0)) continue;
+            candidates.Add(new TodoReminderCandidate(widget.Id, widget.Name, item,
+                reminderKey, triggerKind, item.DueDate, item.SnoozedUntil));
+        }
+        return FindEarliestNextWakeup(widget.Id, items, now, defaultOffsetMinutes,
+            GetClaimedReminderKeys(), allDayRemindersEnabled, allDayReminderTimeMinutes);
+    }
+
+    private static bool ApplyDisplayedMark(TodoItem item, TodoReminderCandidate candidate, DateTimeOffset now)
+    {
+        if (item.IsCompleted || item.IsDeleted ||
+            item.DueDate != candidate.DueDateAtSelection ||
+            item.SnoozedUntil != candidate.SnoozedUntilAtSelection) return false;
+        if (candidate.TriggerKind == ReminderTriggerKind.Snooze)
+        {
+            item.SnoozeLastNotifiedAt = now;
+            item.SnoozedUntil = null;
+        }
+        else
+        {
+            item.ReminderLastNotifiedAt = now;
+            item.ReminderDismissedForDueDate = item.DueDate;
+        }
+        item.UpdatedAt = now.ToUniversalTime();
+        return true;
+    }
+
     private async Task PersistDisplayedRemindersAsync(
         IReadOnlyList<TodoReminderCandidate> candidates,
         DateTimeOffset now)
@@ -581,6 +996,24 @@ public sealed class TodoReminderService : IDisposable, ITodoReminderSession
         {
             try
             {
+                if (_tryGetLiveViewModel?.Invoke(group.Key) is { IsInitialized: true, IsDisposed: false } liveViewModel)
+                {
+                    bool changed = false;
+                    foreach (var candidate in group)
+                    {
+                        var itemVm = liveViewModel.Items.FirstOrDefault(vm =>
+                            string.Equals(vm.Item.Id, candidate.Item.Id, StringComparison.Ordinal));
+                        if (itemVm is null || !ApplyDisplayedMark(itemVm.Item, candidate, now)) continue;
+                        if (candidate.TriggerKind == ReminderTriggerKind.Snooze) itemVm.SnoozedUntil = null;
+                        itemVm.UpdatedAt = now.ToUniversalTime();
+                        changed = true;
+                    }
+                    if (changed && !await liveViewModel.SaveAsync())
+                    {
+                        throw new IOException("Could not persist displayed reminder marks through the live widget.");
+                    }
+                    continue;
+                }
                 var store = _storeFactory(group.Key);
                 List<TodoItem> changedItems = [];
                 _ = await store.MutateAsync(current =>
@@ -590,38 +1023,14 @@ public sealed class TodoReminderService : IDisposable, ITodoReminderSession
                     {
                         var item = current.Items.FirstOrDefault(entry =>
                             string.Equals(entry.Id, candidate.Item.Id, StringComparison.Ordinal));
-                        if (item is null || item.IsCompleted || item.IsDeleted)
-                        {
-                            continue;
-                        }
-
-                        if (candidate.TriggerKind == ReminderTriggerKind.Snooze)
-                        {
-                            if (item.SnoozedUntil != candidate.SnoozedUntilAtSelection)
-                            {
-                                continue;
-                            }
-
-                            item.SnoozeLastNotifiedAt = now;
-                            item.SnoozedUntil = null;
-                        }
-                        else
-                        {
-                            if (item.DueDate != candidate.DueDateAtSelection)
-                            {
-                                continue;
-                            }
-
-                            item.ReminderLastNotifiedAt = now;
-                            item.ReminderDismissedForDueDate = item.DueDate;
-                        }
+                        if (item is null || !ApplyDisplayedMark(item, candidate, now)) continue;
 
                         changed = true;
                         changedItems.Add(item);
                     }
 
                     return changed;
-                }).ConfigureAwait(false);
+                });
 
                 foreach (var changedItem in changedItems)
                 {
@@ -721,7 +1130,7 @@ public sealed class TodoReminderService : IDisposable, ITodoReminderSession
             .OrderBy(candidate => candidate.Item.DueDate)
             .First();
         string title = _localizationService.T("Todo.Reminder.NotificationTitle");
-        string dueText = FormatDueDate(first.Item.DueDate!.Value);
+        string dueText = FormatDueDate(first.Item.DueDate!.Value, first.Item.HasDueTime);
         string itemText = NormalizeNotificationText(first.Item.Text);
         string message = candidates.Count == 1
             ? _localizationService.Format("Todo.Reminder.NotificationSingle", itemText, dueText)
@@ -740,10 +1149,26 @@ public sealed class TodoReminderService : IDisposable, ITodoReminderSession
             hasTodayDueItem);
     }
 
-    private string FormatDueDate(DateTimeOffset dueDate)
+    private string FormatDueDate(DateTimeOffset dueDate, bool hasDueTime)
     {
         DateTimeOffset localDueDate = dueDate.ToLocalTime();
         var today = _clock().Date;
+
+        if (!hasDueTime)
+        {
+            if (localDueDate.Date == today)
+            {
+                return _localizationService.T("Todo.Due.Today");
+            }
+
+            if (localDueDate.Date == today.AddDays(1))
+            {
+                return _localizationService.T("Todo.Due.Tomorrow");
+            }
+
+            return localDueDate.ToString("yyyy/M/d", DisplayCulture.GregorianCurrent);
+        }
+
         string time = localDueDate.Second == 0
             ? localDueDate.ToString("HH:mm", DisplayCulture.GregorianCurrent)
             : localDueDate.ToString("HH:mm:ss", DisplayCulture.GregorianCurrent);
@@ -787,13 +1212,17 @@ public sealed class TodoReminderService : IDisposable, ITodoReminderSession
         TodoItem item,
         DateTimeOffset now,
         int defaultOffsetMinutes,
+        bool allDayRemindersEnabled,
+        int allDayReminderTimeMinutes,
         out ReminderTriggerKind triggerKind,
         out int? effectiveOffsetMinutes)
     {
         triggerKind = ReminderTriggerKind.Due;
         effectiveOffsetMinutes = null;
 
-        if (item.IsCompleted || item.IsDeleted || item.DueDate is null)
+        if (item.IsCompleted || item.IsDeleted ||
+            item.DueDate is not { } dueDate ||
+            TodoRecurrenceService.IsDeferredOccurrence(item, now.ToLocalTime().Date))
         {
             return false;
         }
@@ -806,10 +1235,24 @@ public sealed class TodoReminderService : IDisposable, ITodoReminderSession
         if (item.SnoozedUntil is { } snoozedUntil)
         {
             triggerKind = ReminderTriggerKind.Snooze;
-            // Mirror the due-trigger grace window: a snooze reminder that
-            // could not be shown stops retrying after its moment has passed,
-            // instead of rescanning every 30 seconds for the whole session.
-            return now >= snoozedUntil && now <= snoozedUntil + MissedReminderGrace;
+            return now >= snoozedUntil;
+        }
+
+        if (!item.HasDueTime)
+        {
+            if (!allDayRemindersEnabled)
+            {
+                return false;
+            }
+
+            int normalizedAllDayMinutes = SettingsService.NormalizeTodoAllDayReminderTimeMinutes(allDayReminderTimeMinutes);
+            DateTimeOffset allDayReminderAt = ComputeAllDayReminderAt(
+                dueDate,
+                normalizedAllDayMinutes,
+                item.ReminderOffsetMinutes,
+                out int allDayKeyMinutes);
+            effectiveOffsetMinutes = allDayKeyMinutes;
+            return CanTriggerAllDayReminderNow(item, dueDate, allDayReminderAt, now);
         }
 
         int normalizedDefaultOffsetMinutes = SettingsService.NormalizeTodoReminderOffsetMinutes(defaultOffsetMinutes);
@@ -826,9 +1269,60 @@ public sealed class TodoReminderService : IDisposable, ITodoReminderSession
             TimeSpan.FromMinutes(Math.Max(0, effectiveOffsetMinutes.Value)));
     }
 
+    private static DateTimeOffset ComputeAllDayReminderAt(
+        DateTimeOffset dueDate,
+        int normalizedAllDayReminderTimeMinutes,
+        int? itemReminderOffsetMinutes,
+        out int effectiveKeyMinutes)
+    {
+        int explicitOffset = Math.Max(0, TodoReminderOptions.NormalizeOffsetMinutes(itemReminderOffsetMinutes) ?? 0);
+        effectiveKeyMinutes = normalizedAllDayReminderTimeMinutes - explicitOffset;
+
+        TimeZoneInfo localZone = TimeZoneInfo.Local;
+        DateTime unspecifiedLocal = DateTime.SpecifyKind(
+            dueDate.ToLocalTime().Date.AddMinutes(normalizedAllDayReminderTimeMinutes),
+            DateTimeKind.Unspecified);
+        if (localZone.IsInvalidTime(unspecifiedLocal))
+        {
+            unspecifiedLocal = unspecifiedLocal.AddHours(1);
+        }
+
+        TimeSpan offset = localZone.GetUtcOffset(unspecifiedLocal);
+        DateTimeOffset baseTrigger = new DateTimeOffset(unspecifiedLocal, offset);
+        return baseTrigger - TimeSpan.FromMinutes(explicitOffset);
+    }
+
+    private static bool CanTriggerAllDayReminderNow(
+        TodoItem item,
+        DateTimeOffset dueDate,
+        DateTimeOffset reminderAt,
+        DateTimeOffset now)
+    {
+        if (item.ReminderDismissedForDueDate is { } dismissedForDueDate &&
+            DateTimeOffset.Equals(dismissedForDueDate, dueDate))
+        {
+            return false;
+        }
+
+        if (now < reminderAt)
+        {
+            return false;
+        }
+
+        if (now <= reminderAt + MissedReminderGrace)
+        {
+            return true;
+        }
+
+        return now.ToLocalTime().Date == reminderAt.ToLocalTime().Date &&
+               item.CreatedAt <= reminderAt;
+    }
+
     private static bool ShouldNotifyDue(TodoItem item, DateTimeOffset now, TimeSpan reminderOffset)
     {
-        if (item.IsCompleted || item.IsDeleted || item.DueDate is not { } dueDate)
+        if (item.IsCompleted || item.IsDeleted ||
+            item.DueDate is not { } dueDate ||
+            TodoRecurrenceService.IsDeferredOccurrence(item, now.ToLocalTime().Date))
         {
             return false;
         }

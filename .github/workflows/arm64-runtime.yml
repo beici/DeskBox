@@ -93,7 +93,6 @@ jobs:
             .artifacts/arm64-stage7b-runtime/*.json
             .artifacts/arm64-stage7b-runtime/**/*.trx
             .artifacts/arm64-stage7b-runtime/native/*.dll
-            .artifacts/arm64-stage7b-runtime/search/*.dll
 
       - name: Upload ARM64 CRT distribution evidence
         if: always()

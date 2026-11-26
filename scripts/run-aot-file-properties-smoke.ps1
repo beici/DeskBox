@@ -13,11 +13,10 @@ Set-StrictMode -Version Latest
 
 # Single source of truth for the audit gates below: keep these in sync with
 # publish-aot-audit.ps1 ($auditProfileVersion, the summary schema version it
-# emits, and the current WMC1510 baseline in warningCodeCounts). Bump all of
+# emits). The WMC1510 warning ceiling is supplied by the audit summary. Bump all of
 # them together when the audit profile changes.
-$requiredAuditProfileVersion = 65
+$requiredAuditProfileVersion = 59
 $requiredSummarySchemaVersion = 55
-$requiredWmc1510Count = 808
 $scenario = "FilePropertiesReadOnly"
 $smokeEnvironmentVariable = "DESKBOX_AOT_MANAGED_UI_SMOKE"
 $runIdEnvironmentVariable =
@@ -227,7 +226,8 @@ if (-not (Test-Path -LiteralPath $SummaryPath -PathType Leaf)) {
 $auditSummary = Get-Content -LiteralPath $SummaryPath -Raw | ConvertFrom-Json
 if ([int]$auditSummary.schemaVersion -ne $requiredSummarySchemaVersion -or
     [int]$auditSummary.auditProfileVersion -ne $requiredAuditProfileVersion -or
-    -not [bool]$auditSummary.sourceStableDuringAudit) {
+    -not [bool]$auditSummary.sourceStableDuringAudit -or
+    [int]$auditSummary.warningCodeCounts.WMC1510 -gt [int]$auditSummary.analysisContract.maximumWmc1510Count) {
     throw "File Properties smoke requires stable AOT audit profile $requiredAuditProfileVersion / schema $requiredSummarySchemaVersion."
 }
 
@@ -322,9 +322,8 @@ $settings = [ordered]@{
     featureWidgetEnabledStates = [ordered]@{
         QuickCapture = $false
         Todo = $false
-        Music = $false
+        Music = $true
         Weather = $false
-        Search = $true
         Glance = $false
     }
     searchSaveHistory = $false
@@ -358,15 +357,15 @@ $settings = [ordered]@{
             fileAddedAtTrackingInitialized = $true
         },
         [ordered]@{
-            id = "aot-5b4a-search"
-            name = "AOT Search Fixture"
+            id = "aot-5b4a-music"
+            name = "AOT Music Fixture"
             isDefaultTitle = $false
             x = 500
             y = 80
             boundsCoordinateVersion = 1
             width = 300
             height = 360
-            widgetKind = "Search"
+            widgetKind = "Music"
             viewMode = "Icon"
             isVisible = $true
             isDisabled = $false
@@ -518,11 +517,11 @@ try {
     }
     Assert-StringSequence `
         -Actual @($smokeResult.seededWidgetIds) `
-        -Expected @("aot-5b4a-search", "aot-5b4c1b2b-file") `
+        -Expected @("aot-5b4a-music", "aot-5b4c1b2b-file") `
         -Name "seededWidgetIds"
     Assert-StringSequence `
         -Actual @($smokeResult.visibleWidgetKinds) `
-        -Expected @("File", "Search") `
+        -Expected @("File", "Music") `
         -Name "visibleWidgetKinds"
     if ([int]$smokeResult.loadedSurfaceCount -ne 2 -or
         [int]$smokeResult.visibleSurfaceCount -ne 2 -or

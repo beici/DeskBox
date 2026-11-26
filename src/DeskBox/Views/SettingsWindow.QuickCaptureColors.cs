@@ -1,4 +1,5 @@
 using DeskBox.Controls.WidgetContents;
+using DeskBox.Contracts;
 using DeskBox.Models;
 using DeskBox.Services;
 using Microsoft.UI.Xaml;
@@ -70,8 +71,14 @@ public sealed partial class SettingsWindow
             return;
         }
 
+        var draft = new WidgetConfig
+        {
+            Id = config.Id,
+            WidgetKind = config.WidgetKind,
+            Metadata = config.Metadata is null ? [] : new(config.Metadata)
+        };
         await QuickCaptureClipboardColorEditor.ShowAsync(
-            config,
+            draft,
             _settingsService,
             SettingsRoot.XamlRoot,
             _localizationService,
@@ -79,21 +86,49 @@ public sealed partial class SettingsWindow
             ResolveQuickCaptureEffectiveTextColor(config),
             ResolveQuickCaptureEffectiveBackgroundColor(config),
             isHoverText,
-            ResolveQuickCaptureEffectiveHoverTextColor(config));
-        App.Current.WidgetManager?.ApplyQuickCaptureClipboardColorsToLoadedWidgets();
+            ResolveQuickCaptureEffectiveHoverTextColor(config),
+            persistAsync: SaveQuickCaptureColorDraftAsync);
         RefreshQuickCaptureRecordColorButtonText();
     }
 
-    private void QuickCaptureRecordColorsReset_Click(object sender, RoutedEventArgs e)
+    private async void QuickCaptureRecordColorsReset_Click(object sender, RoutedEventArgs e)
     {
         if (ResolveQuickCaptureWidgetConfig() is not { } config)
         {
             return;
         }
 
-        QuickCaptureClipboardColorEditor.Reset(config, _settingsService);
-        App.Current.WidgetManager?.ApplyQuickCaptureClipboardColorsToLoadedWidgets();
+        try
+        {
+            bool saved = await _widgetActions.ApplyWidgetAppearanceOverridesAsync(new WidgetAppearanceOverridesChange(
+                config.Id, QuickCaptureClipboardColorMetadata: []));
+            if (!saved) ShowSaveFailedBanner();
+        }
+        catch (Exception ex)
+        {
+            App.Log($"[QuickCaptureColors] Reset failed: {ex}");
+            ShowSaveFailedBanner();
+        }
         RefreshQuickCaptureRecordColorButtonText();
+    }
+
+    private async Task<bool> SaveQuickCaptureColorDraftAsync(WidgetConfig draft)
+    {
+        string[] keys =
+        [
+            QuickCaptureClipboardColorSettings.TextModeOverrideMetadataKey,
+            QuickCaptureClipboardColorSettings.TextColorOverrideMetadataKey,
+            QuickCaptureClipboardColorSettings.BackgroundModeOverrideMetadataKey,
+            QuickCaptureClipboardColorSettings.BackgroundColorOverrideMetadataKey,
+            QuickCaptureClipboardColorSettings.HoverTextModeOverrideMetadataKey,
+            QuickCaptureClipboardColorSettings.HoverTextColorOverrideMetadataKey
+        ];
+        var colors = draft.Metadata?.Where(pair => keys.Contains(pair.Key, StringComparer.Ordinal))
+            .ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal) ?? [];
+        bool saved = await _widgetActions.ApplyWidgetAppearanceOverridesAsync(new WidgetAppearanceOverridesChange(
+            draft.Id, QuickCaptureClipboardColorMetadata: colors));
+        if (!saved) ShowSaveFailedBanner();
+        return saved;
     }
 
     /// <summary>

@@ -11,6 +11,8 @@ public sealed partial class FileSurfaceContent
     private bool _renderWindowCoverageQueued;
     private ScrollViewer? _gridRenderWindowScrollViewer;
     private ScrollViewer? _listRenderWindowScrollViewer;
+    private int _lastLayoutGrowRenderedCount = -1;
+    private double _lastLayoutGrowExtentHeight = -1;
 
     /// <summary>
     /// Grows the view model's render window as the user approaches the end of
@@ -41,6 +43,10 @@ public sealed partial class FileSurfaceContent
         ItemsGrid.Loaded -= ItemsView_LoadedForRenderWindow;
         ItemsList.Loaded -= ItemsView_LoadedForRenderWindow;
         FileItemsViewport.LayoutUpdated -= ItemsView_LayoutUpdatedForRenderWindow;
+        ItemsGrid.LayoutUpdated -= ItemsView_LayoutUpdatedForRenderWindow;
+        ItemsList.LayoutUpdated -= ItemsView_LayoutUpdatedForRenderWindow;
+        ItemsGrid.LayoutUpdated -= RetryRenderWindowScrollHook;
+        ItemsList.LayoutUpdated -= RetryRenderWindowScrollHook;
         ItemsGrid.SizeChanged -= ItemsView_SizeChangedForRenderWindow;
         ItemsList.SizeChanged -= ItemsView_SizeChangedForRenderWindow;
         ViewModel.PropertyChanged -= ViewModel_PropertyChangedForRenderWindow;
@@ -60,7 +66,7 @@ public sealed partial class FileSurfaceContent
     private void ViewModel_RenderWindowSourceChanged() =>
         QueueRenderWindowViewportCoverage();
 
-    private void QueueRenderWindowViewportCoverage()
+    internal void QueueRenderWindowViewportCoverage()
     {
         if (_isDisposed || _renderWindowCoverageQueued)
         {
@@ -79,7 +85,7 @@ public sealed partial class FileSurfaceContent
                     return;
                 }
 
-                ListViewBase itemsView = GetActiveItemsView();
+                ListViewBase itemsView = GetMainItemsView();
                 EnsureRenderWindowCoversViewport(itemsView);
             }
             finally
@@ -116,7 +122,7 @@ public sealed partial class FileSurfaceContent
     /// </summary>
     private void EnsureRenderWindowCoversViewport(ListViewBase? itemsView)
     {
-        if (_isDisposed || itemsView is null)
+        if (_isDisposed || itemsView is null || itemsView.ItemsSource is null)
         {
             return;
         }
@@ -173,7 +179,7 @@ public sealed partial class FileSurfaceContent
         HookRenderWindowScrollViewer(sender as ListViewBase);
     }
 
-    private void HookRenderWindowScrollViewer(ListViewBase? itemsView)
+    private void HookRenderWindowScrollViewer(ListViewBase? itemsView, bool retry = true)
     {
         if (_isDisposed || itemsView is null)
         {
@@ -183,9 +189,48 @@ public sealed partial class FileSurfaceContent
         if (FindDescendantScrollViewer(itemsView) is { } scrollViewer)
         {
             StoreRenderWindowScrollViewer(itemsView, scrollViewer);
+            if ((_gridRenderWindowScrollViewer is not null || !ItemsGrid.IsLoaded) &&
+                (_listRenderWindowScrollViewer is not null || !ItemsList.IsLoaded))
+            {
+                ItemsGrid.LayoutUpdated -= RetryRenderWindowScrollHook;
+                ItemsList.LayoutUpdated -= RetryRenderWindowScrollHook;
+            }
+            else
+            {
+                itemsView.LayoutUpdated -= RetryRenderWindowScrollHook;
+            }
+
             scrollViewer.ViewChanged -= ItemsView_ViewChangedForRenderWindow;
             scrollViewer.ViewChanged += ItemsView_ViewChangedForRenderWindow;
             QueueRenderWindowViewportCoverage();
+        }
+
+        if (retry)
+        {
+            // The templated ScrollViewer may not exist during the first
+            // Loaded pass; retry once layout has produced it.
+            itemsView.LayoutUpdated -= RetryRenderWindowScrollHook;
+            itemsView.LayoutUpdated += RetryRenderWindowScrollHook;
+        }
+    }
+
+    private void RetryRenderWindowScrollHook(object? sender, object e)
+    {
+        ItemsGrid.LayoutUpdated -= RetryRenderWindowScrollHook;
+        ItemsList.LayoutUpdated -= RetryRenderWindowScrollHook;
+        if (_isDisposed)
+        {
+            return;
+        }
+
+        if (_gridRenderWindowScrollViewer is null && ItemsGrid.IsLoaded)
+        {
+            HookRenderWindowScrollViewer(ItemsGrid, retry: false);
+        }
+
+        if (_listRenderWindowScrollViewer is null && ItemsList.IsLoaded)
+        {
+            HookRenderWindowScrollViewer(ItemsList, retry: false);
         }
     }
 
@@ -222,14 +267,14 @@ public sealed partial class FileSurfaceContent
     /// </summary>
     private void ItemsView_LayoutUpdatedForRenderWindow(object? sender, object e)
     {
-        if (_isDisposed || !IsLoaded)
+        if (_isDisposed || !IsLoaded || (!_isWindowVisible && _hasBeenWindowVisible))
         {
             return;
         }
 
         // WinUI always passes null for LayoutUpdated.sender. Subscribe once
         // for the viewport and explicitly select its active items view.
-        ListViewBase itemsView = GetActiveItemsView();
+        ListViewBase itemsView = GetMainItemsView();
         if (GetRenderWindowScrollViewer(itemsView) is null)
         {
             // The template may not exist during Loaded. Keep the retry on

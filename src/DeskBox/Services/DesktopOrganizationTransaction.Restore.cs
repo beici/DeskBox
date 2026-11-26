@@ -154,6 +154,11 @@ public sealed partial class DesktopOrganizationTransaction
             var candidates = new List<DesktopOrganizationRecoveryItem>();
             foreach (var item in journal.Items)
             {
+                if (item.ShortcutRebaseInProgress)
+                {
+                    Platform.ShellLinkVtableInterop.CleanupStagedShortcutTempFiles(item.DestinationPath);
+                }
+
                 if (!EntryExists(item.DestinationPath))
                 {
                     // The object is gone (user moved/deleted it after the
@@ -409,12 +414,18 @@ public sealed partial class DesktopOrganizationTransaction
             string suppressionId = Guid.NewGuid().ToString("N");
             var plans = batch.Select(item => new FileService.FileTransferPlan(item.DestinationPath, item.RestorePath!)).ToList();
             AutoOrganizationSuppressions?.BeginOperation(suppressionId, plans);
+            var batchRestored = new List<FileService.FileTransferResult>();
             void Record(FileService.FileTransferResult result)
             {
+                var item = batch.FirstOrDefault(candidate => string.Equals(candidate.DestinationPath, result.SourcePath, StringComparison.OrdinalIgnoreCase));
+                if (item is null || item.Completed) return;
                 if (!FileService.IsCompletedShellMove(result.SourcePath, result.DestinationPath)) return;
-                var item = batch.First(candidate => string.Equals(candidate.DestinationPath, result.SourcePath, StringComparison.OrdinalIgnoreCase));
                 item.RestorePath = result.DestinationPath;
                 item.Completed = true;
+                item.ShortcutRebaseInProgress = false;
+                batchRestored.Add(new FileService.FileTransferResult(
+                    item.DestinationPath,
+                    result.DestinationPath));
                 // The undo journal's receipts also carry the restored object's
                 // identity so a later reconcile can verify them the same way.
                 RecordDestinationIdentity(item, result.DestinationPath);
@@ -438,7 +449,16 @@ public sealed partial class DesktopOrganizationTransaction
                     batch.Where(item => item.Completed).Select(item => item.RestorePath!)
                         .Concat(plans.Select(plan => plan.DestinationPath)));
             }
+
+            if (DesktopIconPositions is not null && batchRestored.Count > 0)
+            {
+                await DesktopIconPositions.RestoreAfterMoveToDesktopAsync(batchRestored);
+            }
         }
+
+        await RebaseCompletedShortcutsAndSaveJournalAsync(
+            journal,
+            isRestore: true);
     }
 
     private static void ApplyUndoReceipts(OrganizationHistoryEntry history, DesktopOrganizationRecoveryJournal journal)
@@ -496,10 +516,22 @@ public sealed partial class DesktopOrganizationTransaction
             return false;
         }
 
-        return FileService.TryCaptureSourceIdentity(path) is { } current &&
-            current.FileId is { } currentId &&
-            currentId == new FileService.FileId128(identity.FileIdHigh, identity.FileIdLow) &&
-            current.VolumeSerialNumber == identity.VolumeSerialNumber &&
+        if (FileService.TryCaptureSourceIdentity(path) is not { } current ||
+            current.FileId is not { } currentId ||
+            current.VolumeSerialNumber != identity.VolumeSerialNumber)
+        {
+            return false;
+        }
+
+        if (item.ShortcutRebaseInProgress &&
+            !Directory.Exists(path) &&
+            Path.GetExtension(path).Equals(".lnk", StringComparison.OrdinalIgnoreCase) &&
+            current.Length >= 76)
+        {
+            return true;
+        }
+
+        return currentId == new FileService.FileId128(identity.FileIdHigh, identity.FileIdLow) &&
             (!item.Size.HasValue || current.Length == item.Size.Value) &&
             (!item.LastWriteTimeUtc.HasValue ||
                 current.LastWriteTimeUtc == item.LastWriteTimeUtc.Value);

@@ -9,6 +9,7 @@ TestResults/
 native/target/
 
 *.log
+*.binlog
 stdout.txt
 stderr.txt
 build_*.txt
@@ -65,11 +66,18 @@ backups/
 # Local Microsoft Store listing artboards
 store-assets-html/
 
+# Store asset production tree (deep review R13-4, E14 audit): contains the
+# real-user-data snapshot backup-20261023/ and ~29MB of rendered output —
+# never enters the repository; this line is the mechanical guard for what
+# was previously convention only.
+store-assets/
+
 # Development debug screenshots and scripts
 shots/
 
 # Local product-video workspace and rendered previews
 /video-shotcraft/
+/promo-video/
 
 # Auto-generated code audit reports
 docs/audit/
@@ -124,3 +132,23 @@ __pycache__/
 .env
 .env.*
 !.env.example
+
+# Local-only repository archives, internal architecture/ops docs, prebuilt native cache, and local tooling
+docs/archive/
+docs/acceptance/
+docs/press-kit/
+docs/baselines/
+scripts/*-protocol.md
+scripts/publish_widget_catalog.py
+scripts/store-*.py
+native/prebuilt/
+/CLAUDE.md
+/.zcodeignore
+/deskbox-aot-curve-samples.csv
+.agents/
+.cursor/
+.gemini/
+
+# Python bytecode cache (scripts run locally)
+__pycache__/
+*.pyc

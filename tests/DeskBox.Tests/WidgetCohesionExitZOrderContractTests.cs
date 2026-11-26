@@ -19,7 +19,7 @@ public sealed class WidgetCohesionExitZOrderContractTests
     }
 
     [Fact]
-    public void CohesionExitNormalization_BypassesTheDropShadowPolicy()
+    public void CohesionExitNormalization_RunsEvenInDesktopPinnedModeWhileIdlePassesDoNot()
     {
         string manager = File.ReadAllText(TestPaths.FromRepository(
             "src/DeskBox/Services/WidgetManager.ZOrder.cs"));
@@ -27,19 +27,18 @@ public sealed class WidgetCohesionExitZOrderContractTests
         string queue = SliceMethod(
             manager,
             "internal void QueueIdleWidgetZOrderNormalization",
-            "private long TrackTemporarilyRaisedWidgets");
-        Assert.Contains("!requirePeerOrderRestore", queue, StringComparison.Ordinal);
+            "// ── Interaction-leak watchdog");
+        Assert.Contains("if (!requirePeerOrderRestore && WidgetLayerService.UsesDesktopPinnedMode())", queue, StringComparison.Ordinal);
 
         string normalize = SliceMethod(
             manager,
             "private bool NormalizeIdleWidgetZOrder",
             "private static IReadOnlyList<IDesktopWidgetWindow> GetWindowsInIdleHighestFirstOrder");
-        // The shadow gate stays conditional so an idle request is still
-        // dropped when the system disables window drop shadows.
-        Assert.Contains(
-            "(!requirePeerOrderRestore && (_widgetsRaisedFromTray ||\r\n                !IdleWidgetZOrderPolicy.ShouldNormalizeIdlePeerOrder(dropShadowEnabled)))",
-            normalize.ReplaceLineEndings("\r\n"),
-            StringComparison.Ordinal);
+        int ordinaryPassBail = normalize.IndexOf("if (!requirePeerOrderRestore)", StringComparison.Ordinal);
+        int peerApply = normalize.IndexOf("ApplyPeerOrderWithinCurrentBands", StringComparison.Ordinal);
+        Assert.True(ordinaryPassBail >= 0 && peerApply > ordinaryPassBail,
+            "only an explicit peer-repair obligation may reorder resting peers");
+        Assert.DoesNotContain("ShouldNormalizeIdlePeerOrder", manager, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -50,8 +49,7 @@ public sealed class WidgetCohesionExitZOrderContractTests
         string normalize = SliceMethod(
             manager,
             "private bool NormalizeIdleWidgetZOrder",
-            "private static IReadOnlyList<IDesktopWidgetWindow> GetWindowsInIdleHighestFirstOrder")
-            .ReplaceLineEndings("\r\n");
+            "private static IReadOnlyList<IDesktopWidgetWindow> GetWindowsInIdleHighestFirstOrder");
 
         Assert.Contains(
             "if (candidates.Any(window => window.IsBoundsTransitionActive))",

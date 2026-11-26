@@ -3,7 +3,7 @@ using System.Text.Json.Serialization;
 using DeskBox.Services;
 
 // Local persistence machinery (the atomic marker file), so this store sits in
-// the Core.Persistence namespace beside WidgetLayoutStore — the module
+// Core.Persistence beside WidgetLayoutStore — the module
 // boundary keeps destructive file operations out of plain Services code.
 namespace DeskBox.Core.Persistence;
 

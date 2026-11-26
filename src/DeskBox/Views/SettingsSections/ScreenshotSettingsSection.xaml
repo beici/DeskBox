@@ -1,10 +1,6 @@
 <?xml version="1.0" encoding="utf-8" ?>
-<!--
-  Screenshot capture settings. The per-feature ScreenshotSettingsStore owns
-  the state (see docs/forks/screenshot-capture-design.md); this section is
-  pure code-behind on that store, following GlanceWidgetSettingsSection's
-  store-first pattern instead of the frozen SettingsViewModel facade.
--->
+<!-- Screenshot preferences are edited as a local draft and persisted by the
+     resident process through the feature-store and hotkey ports. -->
 <UserControl
     x:Class="DeskBox.Views.SettingsSections.ScreenshotSettingsSection"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
@@ -24,6 +20,7 @@
     </UserControl.Resources>
 
     <StackPanel Style="{StaticResource SectionPanelStyle}">
+        <InfoBar x:Name="PersistenceStatus" IsOpen="False" Severity="Error" />
         <toolkit:SettingsExpander
             x:Name="ScreenshotHotkeyExpander"
             HorizontalContentAlignment="Stretch"

@@ -1,12 +1,14 @@
 using CommunityToolkit.Mvvm.ComponentModel;
 using DeskBox.Contracts;
 using DeskBox.Models;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace DeskBox.Features.Music;
 
 /// <summary>
 /// Music-section settings editor. Owns the section's XAML binding surface
-/// (display mode combo and the two presentation toggles): reads project
+/// (display mode combo, presentation toggles, and synchronized lyrics options): reads project
 /// through the read snapshot of <see cref="IFeatureWidgetsSettings"/>, user
 /// edits write through the same coordinator ports the legacy shell used,
 /// and external refresh paths (settings broadcasts, feature-card default
@@ -38,20 +40,62 @@ public sealed partial class MusicSettingsViewModel : ObservableObject
         "Settings.Music.DisplayMode.RecordHorizontal"
     ];
 
+    private static readonly string[] SpectrumStyles =
+    [
+        MusicSpectrumStyles.Auto,
+        MusicSpectrumStyles.SymmetricWave,
+        MusicSpectrumStyles.WaveformScrub,
+        MusicSpectrumStyles.PeakHoldBars,
+        MusicSpectrumStyles.AuroraSilk,
+        MusicSpectrumStyles.MatrixLed,
+        MusicSpectrumStyles.VinylRadialHalo,
+        MusicSpectrumStyles.Off
+    ];
+
+    private static readonly string[] SpectrumStyleNameKeys =
+    [
+        "Settings.Music.SpectrumStyle.Auto",
+        "Settings.Music.SpectrumStyle.SymmetricWave",
+        "Settings.Music.SpectrumStyle.WaveformScrub",
+        "Settings.Music.SpectrumStyle.PeakHoldBars",
+        "Settings.Music.SpectrumStyle.AuroraSilk",
+        "Settings.Music.SpectrumStyle.MatrixLed",
+        "Settings.Music.SpectrumStyle.VinylRadialHalo",
+        "Settings.Music.SpectrumStyle.Off"
+    ];
+
     private readonly IFeatureWidgetsSettings _settings;
     private readonly Func<string, string> _localize;
+    private readonly ISettingsFeatureStoreActions? _featureStores;
+    private readonly Action<Action> _dispatch;
+    private readonly Action<Exception>? _reportError;
+    private Task _featureStoreSaveTask = Task.CompletedTask;
+    private int _featureStoreGeneration;
+    private int _pendingFeatureStoreSaves;
+    private bool _hasFeatureStoreSnapshot;
+    private bool _featureStoreDraftDirty;
     private bool _isSyncingPresentation;
     private string[]? _cachedDisplayModeNames;
+    private string[]? _cachedSpectrumStyleNames;
     private string _displayMode = MusicDisplayModes.Auto;
+    private string _spectrumStyle = MusicSpectrumStyles.Auto;
 
     public MusicSettingsViewModel(
         IFeatureWidgetsSettings settings,
-        Func<string, string> localize)
+        Func<string, string> localize,
+        ISettingsFeatureStoreActions? featureStores = null,
+        Action<Action>? dispatch = null,
+        Action<Exception>? reportError = null)
     {
         _settings = settings;
         _localize = localize;
+        _featureStores = featureStores;
+        _dispatch = dispatch ?? (action => action());
+        _reportError = reportError;
         SyncPresentation();
     }
+
+    public event Action? SaveFailed;
 
     [ObservableProperty]
     public partial bool UseArtworkBackdrop { get; set; } = true;
@@ -60,7 +104,8 @@ public sealed partial class MusicSettingsViewModel : ObservableObject
     {
         if (!_isSyncingPresentation)
         {
-            _settings.SetMusicUseArtworkBackdrop(value);
+            if (_featureStores is null) _settings.SetMusicUseArtworkBackdrop(value);
+            else QueueFeatureStoreSave();
         }
     }
 
@@ -71,7 +116,8 @@ public sealed partial class MusicSettingsViewModel : ObservableObject
     {
         if (!_isSyncingPresentation)
         {
-            _settings.SetMusicEnableCoverHoverMotion(value);
+            if (_featureStores is null) _settings.SetMusicEnableCoverHoverMotion(value);
+            else QueueFeatureStoreSave();
         }
     }
 
@@ -85,6 +131,48 @@ public sealed partial class MusicSettingsViewModel : ObservableObject
             _settings.SetMusicHideTimelineWhenUnavailable(value);
         }
     }
+
+    [ObservableProperty]
+    public partial bool ShowLyrics { get; set; } = true;
+
+    partial void OnShowLyricsChanged(bool value)
+    {
+        if (!_isSyncingPresentation)
+        {
+            _settings.SetMusicShowLyrics(value);
+        }
+    }
+
+    [ObservableProperty]
+    public partial bool ShowCapsuleLyrics { get; set; } = true;
+
+    partial void OnShowCapsuleLyricsChanged(bool value)
+    {
+        if (!_isSyncingPresentation)
+        {
+            _settings.SetMusicShowCapsuleLyrics(value);
+        }
+    }
+
+    [ObservableProperty]
+    public partial string LocalLyricsFolder { get; set; } = string.Empty;
+
+    partial void OnLocalLyricsFolderChanged(string value)
+    {
+        if (!_isSyncingPresentation)
+        {
+            _settings.SetMusicLocalLyricsFolder(value);
+        }
+
+        OnPropertyChanged(nameof(HasLocalLyricsFolder));
+        OnPropertyChanged(nameof(LocalLyricsFolderDisplayText));
+    }
+
+    public bool HasLocalLyricsFolder => !string.IsNullOrWhiteSpace(LocalLyricsFolder);
+
+    public string LocalLyricsFolderDisplayText => HasLocalLyricsFolder
+        ? LocalLyricsFolder
+        : _localize("Settings.Music.LocalLyricsFolder.Unset");
 
     public string DisplayMode
     {
@@ -101,7 +189,8 @@ public sealed partial class MusicSettingsViewModel : ObservableObject
 
             if (!_isSyncingPresentation)
             {
-                _settings.SetMusicDisplayMode(value);
+                if (_featureStores is null) _settings.SetMusicDisplayMode(value);
+                else QueueFeatureStoreSave();
             }
         }
     }
@@ -124,6 +213,38 @@ public sealed partial class MusicSettingsViewModel : ObservableObject
         }
     }
 
+    public string SpectrumStyle
+    {
+        get => _spectrumStyle;
+        set
+        {
+            if (!SetProperty(ref _spectrumStyle, value))
+            {
+                return;
+            }
+
+            if (!_isSyncingPresentation)
+            {
+                _settings.SetMusicSpectrumStyle(value);
+            }
+        }
+    }
+
+    public IReadOnlyList<SettingsOption> AvailableSpectrumStyleOptions
+    {
+        get
+        {
+            _cachedSpectrumStyleNames ??= SpectrumStyleNameKeys.Select(key => _localize(key)).ToArray();
+            var options = new SettingsOption[SpectrumStyles.Length];
+            for (int index = 0; index < SpectrumStyles.Length; index++)
+            {
+                options[index] = new SettingsOption(SpectrumStyles[index], _cachedSpectrumStyleNames[index]);
+            }
+
+            return options;
+        }
+    }
+
     /// <summary>
     /// Re-projects the persisted music presentation state onto the binding
     /// surface without writing back. Called on construction, settings
@@ -135,14 +256,102 @@ public sealed partial class MusicSettingsViewModel : ObservableObject
         _isSyncingPresentation = true;
         try
         {
-            UseArtworkBackdrop = snapshot.UseArtworkBackdrop;
-            EnableCoverHoverMotion = snapshot.EnableCoverHoverMotion;
-            DisplayMode = snapshot.DisplayMode;
+            if (!_hasFeatureStoreSnapshot && _pendingFeatureStoreSaves == 0 && !_featureStoreDraftDirty)
+            {
+                UseArtworkBackdrop = snapshot.UseArtworkBackdrop;
+                EnableCoverHoverMotion = snapshot.EnableCoverHoverMotion;
+                DisplayMode = snapshot.DisplayMode;
+            }
+            SpectrumStyle = snapshot.SpectrumStyle;
             HideTimelineWhenUnavailable = snapshot.HideTimelineWhenUnavailable;
+            ShowLyrics = snapshot.ShowLyrics;
+            ShowCapsuleLyrics = snapshot.ShowCapsuleLyrics;
+            LocalLyricsFolder = snapshot.LocalLyricsFolder ?? string.Empty;
         }
         finally
         {
             _isSyncingPresentation = false;
+        }
+
+        OnPropertyChanged(nameof(HasLocalLyricsFolder));
+        OnPropertyChanged(nameof(LocalLyricsFolderDisplayText));
+        if (_featureStores is not null && _pendingFeatureStoreSaves == 0 && !_featureStoreDraftDirty)
+        {
+            _ = RefreshFeatureStoreSnapshotAsync(++_featureStoreGeneration);
+        }
+    }
+
+    private void QueueFeatureStoreSave()
+    {
+        if (_featureStores is null) return;
+        int generation = ++_featureStoreGeneration;
+        _featureStoreDraftDirty = true;
+        _pendingFeatureStoreSaves++;
+        var snapshot = new MusicFeatureStoreSnapshot
+        {
+            UseArtworkBackdrop = UseArtworkBackdrop,
+            EnableCoverHoverMotion = EnableCoverHoverMotion,
+            DisplayMode = DisplayMode
+        };
+        string json = JsonSerializer.Serialize(snapshot, MusicFeatureStoreJsonContext.Default.Snapshot);
+        _featureStoreSaveTask = SaveFeatureStoreSnapshotAsync(_featureStoreSaveTask, json, generation);
+    }
+
+    private async Task SaveFeatureStoreSnapshotAsync(Task previous, string json, int generation)
+    {
+        bool saved = false;
+        try
+        {
+            await previous.ConfigureAwait(false);
+            saved = await _featureStores!.SaveSnapshotAsync("music", json).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _reportError?.Invoke(ex);
+        }
+        finally
+        {
+            _dispatch(() =>
+            {
+                _pendingFeatureStoreSaves--;
+                if (!saved) SaveFailed?.Invoke();
+                if (saved && _pendingFeatureStoreSaves == 0 && generation == _featureStoreGeneration)
+                {
+                    _featureStoreDraftDirty = false;
+                    _ = RefreshFeatureStoreSnapshotAsync(generation);
+                }
+            });
+        }
+    }
+
+    private async Task RefreshFeatureStoreSnapshotAsync(int generation)
+    {
+        try
+        {
+            string json = await _featureStores!.GetSnapshotAsync("music").ConfigureAwait(false);
+            MusicFeatureStoreSnapshot? snapshot = JsonSerializer.Deserialize(
+                json, MusicFeatureStoreJsonContext.Default.Snapshot);
+            if (snapshot is null) return;
+            _dispatch(() =>
+            {
+                if (generation != _featureStoreGeneration || _pendingFeatureStoreSaves != 0 || _featureStoreDraftDirty) return;
+                _isSyncingPresentation = true;
+                try
+                {
+                    UseArtworkBackdrop = snapshot.UseArtworkBackdrop;
+                    EnableCoverHoverMotion = snapshot.EnableCoverHoverMotion;
+                    DisplayMode = snapshot.DisplayMode;
+                    _hasFeatureStoreSnapshot = true;
+                }
+                finally
+                {
+                    _isSyncingPresentation = false;
+                }
+            });
+        }
+        catch (Exception ex)
+        {
+            _reportError?.Invoke(ex);
         }
     }
 
@@ -153,6 +362,38 @@ public sealed partial class MusicSettingsViewModel : ObservableObject
     public void RefreshLocalization()
     {
         _cachedDisplayModeNames = null;
-        OnPropertyChanged(nameof(AvailableDisplayModeOptions));
+        _cachedSpectrumStyleNames = null;
+        string prevDisplayMode = DisplayMode;
+        string prevSpectrumStyle = SpectrumStyle;
+        _isSyncingPresentation = true;
+        try
+        {
+            OnPropertyChanged(nameof(AvailableDisplayModeOptions));
+            OnPropertyChanged(nameof(AvailableSpectrumStyleOptions));
+            DisplayMode = prevDisplayMode;
+            SpectrumStyle = prevSpectrumStyle;
+            OnPropertyChanged(nameof(DisplayMode));
+            OnPropertyChanged(nameof(SpectrumStyle));
+        }
+        finally
+        {
+            _isSyncingPresentation = false;
+        }
+
+        OnPropertyChanged(nameof(LocalLyricsFolderDisplayText));
     }
+}
+
+internal sealed class MusicFeatureStoreSnapshot
+{
+    public int SchemaVersion { get; set; } = 1;
+    public bool UseArtworkBackdrop { get; set; } = true;
+    public bool EnableCoverHoverMotion { get; set; } = true;
+    public string DisplayMode { get; set; } = MusicDisplayModes.Auto;
+}
+
+[JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase)]
+[JsonSerializable(typeof(MusicFeatureStoreSnapshot), TypeInfoPropertyName = "Snapshot")]
+internal sealed partial class MusicFeatureStoreJsonContext : JsonSerializerContext
+{
 }

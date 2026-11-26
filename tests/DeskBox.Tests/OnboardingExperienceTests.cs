@@ -8,31 +8,51 @@ public sealed class OnboardingExperienceTests
     [
         "Onboarding.SkipAll",
         "Onboarding.Start",
-        "Onboarding.Task.SkipPractice",
-        "Onboarding.Task.Continue",
-        "Onboarding.Task.Step3.Title",
-        "Onboarding.Task.Step3.Body",
-        "Onboarding.Task.Step3.StatusCompleted",
-        "Onboarding.Task.Step4.Title",
-        "Onboarding.Task.Step4.Body",
-        "Onboarding.Task.Step4.ToggleBody",
-        "Onboarding.Task.Step4.StatusHidden",
-        "Onboarding.Task.Step4.StatusShown",
-        "Onboarding.Task.Step4.StatusCompleted",
-        "Onboarding.Task.Step4.TrayTitle",
-        "Onboarding.Task.Step4.TrayBody",
-        "Onboarding.Task.Step4.TrayButton",
-        "Onboarding.Task.Step4.ManagedEntry",
-        "Onboarding.Task.Step4.MappedEntry",
-        "Onboarding.Task.Step5.Title",
-        "Onboarding.Task.Step5.Body",
-        "Onboarding.Task.Step5.TodoDescription",
-        "Onboarding.Task.Step5.QuickCaptureDescription",
-        "Onboarding.Task.Step5.SearchDescription",
-        "Onboarding.Task.Step5.WeatherDescription",
-        "Onboarding.Task.Step5.MusicDescription",
-        "Onboarding.Task.Step5.OptionalBody",
-        "Widget.Empty.ActionsHint"
+        "Onboarding.Step1.Title",
+        "Onboarding.Step1.Body",
+        "Onboarding.Step1.Hint",
+        "Onboarding.Step2.Title",
+        "Onboarding.Step2.Body",
+        "Onboarding.Step2.ChangeInSettings",
+        "Onboarding.Step2.ChooseFolder",
+        "Onboarding.Step2.MoveExplain",
+        "Onboarding.Step2.CopyExplain",
+        "Onboarding.Step2.WarningTitle",
+        "Onboarding.Step2.WarningBody",
+        "Onboarding.Kind.Managed.Title",
+        "Onboarding.Kind.Managed.Body",
+        "Onboarding.Kind.Mapped.Title",
+        "Onboarding.Kind.Mapped.Body",
+        "Onboarding.Step3.ChangeHotkey",
+        "Onboarding.Step4.QuickSettings",
+        "Onboarding.Skip",
+        "Onboarding.Scene.DesktopLabel",
+        "Onboarding.Scene.FileName1",
+        "Onboarding.Scene.FileName2",
+        "Onboarding.Scene.FileName3",
+        "Onboarding.Step3.Title",
+        "Onboarding.Step3.Body",
+        "Onboarding.Step3.Try",
+        "Onboarding.Step3.StatusReady",
+        "Onboarding.Step3.StatusShown",
+        "Onboarding.Step3.StatusHidden",
+        "Onboarding.Step3.StatusDone",
+        "Onboarding.Step3.Hint",
+        "Onboarding.Step4.Title",
+        "Onboarding.Step4.Body",
+        "Onboarding.Step4.OpenMenu",
+        "Onboarding.Step4.Hint",
+        "Onboarding.Step5.Title",
+        "Onboarding.Step5.Body",
+        "Onboarding.Step5.OptionalBody",
+        "Onboarding.Feature.Todo",
+        "Onboarding.Feature.QuickCapture",
+        "Onboarding.Feature.Search",
+        "Onboarding.Feature.Weather",
+        "Onboarding.Feature.Music",
+        "Onboarding.Scene.MoveBadge",
+        "Widget.Empty.FolderEmpty",
+        "Widget.Empty.ElevatedWarning"
     ];
 
     [Fact]
@@ -68,10 +88,127 @@ public sealed class OnboardingExperienceTests
         Assert.Contains("0 when !_hasCompletedFilePractice", codeBehind, StringComparison.Ordinal);
         Assert.Contains("1 when !_hasCompletedVisibilityPractice", codeBehind, StringComparison.Ordinal);
 
-        string activeFlow = xaml[xaml.IndexOf(
-            "x:Name=\"TaskStep2Panel\"",
-            StringComparison.Ordinal)..xaml.IndexOf(
-            "x:Name=\"FooterNav\"",
+        // The scene stage is mounted once; each step owns one hero illustration.
+        Assert.Contains("x:Name=\"ScenePanel\"", xaml, StringComparison.Ordinal);
+        Assert.Contains("x:Name=\"SceneStage\"", xaml, StringComparison.Ordinal);
+        Assert.Contains("x:Name=\"SceneHalo\"", xaml, StringComparison.Ordinal);
+        Assert.Contains("x:Name=\"SceneMark\"", xaml, StringComparison.Ordinal);
+        Assert.Contains("x:Name=\"SceneDropBox\"", xaml, StringComparison.Ordinal);
+        Assert.Contains("x:Name=\"SceneFileToken\"", xaml, StringComparison.Ordinal);
+        Assert.Contains("x:Name=\"SceneKeycapHost\"", xaml, StringComparison.Ordinal);
+        Assert.Contains("x:Name=\"SceneTrayMenu\"", xaml, StringComparison.Ordinal);
+        Assert.Contains("x:Name=\"SceneFeatureTiles\"", xaml, StringComparison.Ordinal);
+
+        Assert.Contains("Click=\"Step3Try_Click\"", xaml, StringComparison.Ordinal);
+        Assert.Contains("Click=\"Step4OpenMenu_Click\"", xaml, StringComparison.Ordinal);
+        Assert.Contains("x:Name=\"Step4OrganizeRow\" Style=\"{StaticResource QuickSettingRowButton}\" Click=\"Step4Organize_Click\"", xaml, StringComparison.Ordinal);
+        Assert.DoesNotContain("Tag=\"DesktopOrganizationSettings\"", xaml, StringComparison.Ordinal);
+        foreach (string kind in new[] { "Todo", "QuickCapture", "Clipboard", "Weather", "Music", "Glance" })
+        {
+            Assert.Contains(
+                $"Tag=\"{kind}\" Toggled=\"Step5FeatureToggle_Toggled\"",
+                xaml,
+                StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public void Scene_MorphsBetweenStepsWithCompositorMotionAndHonorsReducedMotion()
+    {
+        string root = FindRepositoryRoot();
+        string scene = File.ReadAllText(Path.Combine(
+            root,
+            "src/DeskBox/Views/OnboardingWindow.Scene.cs"));
+        string codeBehind = File.ReadAllText(Path.Combine(
+            root,
+            "src/DeskBox/Views/OnboardingWindow.xaml.cs"));
+
+        Assert.Contains("ApplySceneState(int step, bool animate)", scene, StringComparison.Ordinal);
+        Assert.Contains("StartSceneLoops(int step)", scene, StringComparison.Ordinal);
+        Assert.Contains("StartFileFlightLoop", scene, StringComparison.Ordinal);
+        Assert.Contains("StartKeycapPressLoop", scene, StringComparison.Ordinal);
+        Assert.Contains("StartTrayHaloLoop", scene, StringComparison.Ordinal);
+        Assert.Contains("StartFeatureFloatLoop", scene, StringComparison.Ordinal);
+        Assert.Contains("AnimationIterationBehavior.Forever", scene, StringComparison.Ordinal);
+        Assert.Contains(
+            "WindowsCompatibilityService.AreAnimationsEnabled",
+            scene,
+            StringComparison.Ordinal);
+        Assert.Contains(
+            "WindowsCompatibilityService.AreAnimationsEnabled",
+            codeBehind,
+            StringComparison.Ordinal);
+        Assert.Contains("PlayTextColumnSwap", codeBehind, StringComparison.Ordinal);
+        Assert.Contains("ElementCompositionPreview", codeBehind, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void SummonAndTraySteps_DriveTheRealEntryPoints()
+    {
+        string root = FindRepositoryRoot();
+        string steps = File.ReadAllText(Path.Combine(
+            root,
+            "src/DeskBox/Views/OnboardingWindow.Steps.cs"));
+        string windowCode = File.ReadAllText(Path.Combine(
+            root,
+            "src/DeskBox/Views/OnboardingWindow.xaml.cs"));
+
+        Assert.Contains("ToggleWidgetsForOnboardingAsync", steps, StringComparison.Ordinal);
+        Assert.Contains("ShowTrayContextMenuForOnboarding", steps, StringComparison.Ordinal);
+        Assert.Contains("_showDesktopOrganization?.Invoke()", steps, StringComparison.Ordinal);
+        Assert.Contains("OnOnboardingWidgetsVisibilityChanged", steps, StringComparison.Ordinal);
+        Assert.Contains(
+            "OnboardingWidgetsVisibilityChanged += OnOnboardingWidgetsVisibilityChanged",
+            windowCode,
+            StringComparison.Ordinal);
+        Assert.Contains(
+            "OnboardingWidgetsVisibilityChanged -= OnOnboardingWidgetsVisibilityChanged",
+            windowCode,
+            StringComparison.Ordinal);
+        Assert.Contains("FormatActivation", steps, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("ja-JP.json", "グリッド")]
+    [InlineData("de-DE.json", "Raster")]
+    [InlineData("pt-BR.json", "grade")]
+    public void TaskFlow_UsesWidgetTermInsteadOfLayoutGrid(
+        string fileName,
+        string forbiddenTerm)
+    {
+        string root = FindRepositoryRoot();
+        using JsonDocument strings = JsonDocument.Parse(File.ReadAllText(Path.Combine(
+            root,
+            "src/DeskBox/Strings",
+            fileName)));
+
+        foreach (JsonProperty property in strings.RootElement.EnumerateObject()
+                     .Where(property => property.Name.StartsWith(
+                         "Onboarding.",
+                         StringComparison.Ordinal)))
+        {
+            Assert.DoesNotContain(
+                forbiddenTerm,
+                property.Value.GetString(),
+                StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
+    [Fact]
+    public void Onboarding_IsCompletedOnlyByTheWindowAndPersistsProgress()
+    {
+        string root = FindRepositoryRoot();
+        string appCode = File.ReadAllText(Path.Combine(
+            root,
+            "src/DeskBox/App.xaml.cs"));
+        string windowCode = File.ReadAllText(Path.Combine(
+            root,
+            "src/DeskBox/Views/OnboardingWindow.xaml.cs"));
+
+        string ensureMethod = appCode[appCode.IndexOf(
+            "private async Task<bool> EnsureOnboardingAsync",
+            StringComparison.Ordinal)..appCode.IndexOf(
+            "public void ShowOnboarding",
             StringComparison.Ordinal)];
         Assert.DoesNotContain("Onboarding.Task.Step4.FeatureEntry", activeFlow, StringComparison.Ordinal);
         Assert.Contains("Click=\"TaskStep4OpenTrayMenu_Click\"", activeFlow, StringComparison.Ordinal);
@@ -86,7 +223,61 @@ public sealed class OnboardingExperienceTests
     }
 
     [Fact]
-    public void StorageEntryChoices_AreInTheActiveFlowAndRequireUserActions()
+    public void FinalFeatureSwitches_PersistImmediatelyAndFinishWaitsForSynchronization()
+    {
+        string root = FindRepositoryRoot();
+        string steps = File.ReadAllText(Path.Combine(
+            root,
+            "src/DeskBox/Views/OnboardingWindow.Steps.cs"));
+        string windowCode = File.ReadAllText(Path.Combine(
+            root,
+            "src/DeskBox/Views/OnboardingWindow.xaml.cs"));
+
+        Assert.Contains("PersistFeatureWidgetSelectionAfterAsync", steps, StringComparison.Ordinal);
+        Assert.Contains("reveal: enabled", steps, StringComparison.Ordinal);
+        Assert.Contains("SynchronizeFeatureTogglesFromSettings", steps, StringComparison.Ordinal);
+        Assert.Contains("_settingsService.SettingsChanged += OnFeatureWidgetSettingsChanged", windowCode, StringComparison.Ordinal);
+        Assert.Contains("_settingsService.SettingsChanged -= OnFeatureWidgetSettingsChanged", windowCode, StringComparison.Ordinal);
+
+        string completionMethod = windowCode[windowCode.IndexOf(
+            "private async Task CompleteOnboardingAsync",
+            StringComparison.Ordinal)..windowCode.IndexOf(
+            "private void NavigateToStep",
+            StringComparison.Ordinal)];
+        Assert.True(
+            completionMethod.IndexOf("await _featureWidgetSelectionUpdateTask", StringComparison.Ordinal) <
+            completionMethod.IndexOf("Close();", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void FeatureWidgetEnableOperations_AreSerializedAndShowingRestoresVisibility()
+    {
+        string root = FindRepositoryRoot();
+        string manager = File.ReadAllText(Path.Combine(
+            root,
+            "src/DeskBox/Services/WidgetManager.cs"));
+        string featureManager = File.ReadAllText(Path.Combine(
+            root,
+            "src/DeskBox/Services/WidgetManager.FeatureWidgets.cs"));
+        string quickCaptureCoordinator = File.ReadAllText(Path.Combine(
+            root,
+            "src/DeskBox/Services/QuickCaptureSettingsCoordinator.cs"));
+        string quickCaptureEditor = File.ReadAllText(Path.Combine(
+            root,
+            "src/DeskBox/Features/QuickCapture/QuickCaptureSettingsViewModel.cs"));
+
+        Assert.Contains("_featureWidgetUpdateLocks", featureManager, StringComparison.Ordinal);
+        Assert.Contains("await updateLock.WaitAsync()", featureManager, StringComparison.Ordinal);
+        Assert.Contains("updateLock.Release()", featureManager, StringComparison.Ordinal);
+        Assert.Contains("config.IsVisible = true;", manager, StringComparison.Ordinal);
+        Assert.Contains("_settings.SetEnabledAsync(value, reveal: value)",
+            quickCaptureEditor, StringComparison.Ordinal);
+        Assert.Contains("await _widgetGate.WaitAsync(linked.Token)",
+            quickCaptureCoordinator, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void EmptyFileWidget_UsesMinimalExplorerTextWithoutButtonsOrHelpIcon()
     {
         string root = FindRepositoryRoot();
         string xaml = File.ReadAllText(Path.Combine(
@@ -102,44 +293,14 @@ public sealed class OnboardingExperienceTests
             root,
             "src/DeskBox/Services/ManagedStorageDesktopShortcutService.cs"));
 
-        string activeFlow = xaml[xaml.IndexOf(
-            "x:Name=\"TaskStep2Panel\"",
-            StringComparison.Ordinal)..xaml.IndexOf(
-            "x:Name=\"FooterNav\"",
-            StringComparison.Ordinal)];
-        Assert.Contains("Onboarding.Step4.PinTitle", activeFlow, StringComparison.Ordinal);
-        Assert.Contains("Settings.ManagedPath.DesktopShortcut.Title", activeFlow, StringComparison.Ordinal);
-        Assert.Contains("CreateAsync()", taskFlow, StringComparison.Ordinal);
-        Assert.Contains("RemoveAsync()", taskFlow, StringComparison.Ordinal);
-        Assert.Contains("ManagedStorageDesktopShortcutService.SyncAsync()", appCode, StringComparison.Ordinal);
-        Assert.Contains("preference instead of resurrecting", shortcutService, StringComparison.Ordinal);
-        Assert.DoesNotContain("ShouldMaintainShortcut", shortcutService, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void Practices_CompleteOnlyAfterRealFileAndVisibilityOperations()
-    {
-        string root = FindRepositoryRoot();
-        string taskFlow = File.ReadAllText(Path.Combine(
-            root,
-            "src/DeskBox/Views/OnboardingWindow.TaskFlow.cs"));
-        string appCode = File.ReadAllText(Path.Combine(
-            root,
-            "src/DeskBox/App.xaml.cs"));
-        string fileSurfaceCode = File.ReadAllText(Path.Combine(
-            root,
-            "src/DeskBox/Controls/WidgetContents/FileSurfaceContent.xaml.cs"));
-
-        Assert.Contains("OnOnboardingFileImportCompleted", taskFlow, StringComparison.Ordinal);
-        Assert.Contains("_hasHiddenWidgetsDuringPractice", taskFlow, StringComparison.Ordinal);
-        Assert.Contains("OnboardingFileImportCompleted", appCode, StringComparison.Ordinal);
-        Assert.Contains("NotifyOnboardingFileImportCompleted", fileSurfaceCode, StringComparison.Ordinal);
-        Assert.Contains("ReleaseOnboardingFileWidgetRaise", taskFlow, StringComparison.Ordinal);
-        Assert.Contains("SetWidgetOnboardingTopMost", appCode, StringComparison.Ordinal);
-        Assert.DoesNotContain("PlaceWindowForWidgetPractice", taskFlow, StringComparison.Ordinal);
-        Assert.DoesNotContain("_hasCompletedFilePractice = true", taskFlow[..taskFlow.IndexOf(
-            "OnOnboardingFileImportCompleted",
-            StringComparison.Ordinal)], StringComparison.Ordinal);
+        Assert.Contains("x:Name=\"EmptyState\"", xaml, StringComparison.Ordinal);
+        Assert.Contains("Text=\"{Binding EmptyStateTitle}\"", xaml, StringComparison.Ordinal);
+        Assert.Contains("IsHitTestVisible=\"False\"", xaml, StringComparison.Ordinal);
+        Assert.DoesNotContain("EmptyAddButton", xaml, StringComparison.Ordinal);
+        Assert.DoesNotContain("EmptyStateHelpButton", xaml, StringComparison.Ordinal);
+        Assert.DoesNotContain("EmptyStateElevatedBar", xaml, StringComparison.Ordinal);
+        Assert.DoesNotContain("Widget.Empty.ActionsHint", xaml, StringComparison.Ordinal);
+        Assert.DoesNotContain("Text=\"{Binding EmptyStateText}\"", xaml, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -466,6 +627,118 @@ public sealed class OnboardingExperienceTests
             "Text=\"{Binding EmptyStateText}\"",
             xaml,
             StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void MoveStep_MakesThePathConsequenceExplicitAndEditableInPlace()
+    {
+        string root = FindRepositoryRoot();
+        string xaml = File.ReadAllText(Path.Combine(root, "src/DeskBox/Views/OnboardingWindow.xaml"));
+        string steps = File.ReadAllText(Path.Combine(root, "src/DeskBox/Views/OnboardingWindow.Steps.cs"));
+        string scene = File.ReadAllText(Path.Combine(root, "src/DeskBox/Views/OnboardingWindow.Scene.cs"));
+        string code = File.ReadAllText(Path.Combine(root, "src/DeskBox/Views/OnboardingWindow.xaml.cs"));
+        using JsonDocument strings = JsonDocument.Parse(File.ReadAllText(Path.Combine(
+            root,
+            "src/DeskBox/Strings/zh-CN.json")));
+
+        // The move consequence is the headline, and the warning names the
+        // safe alternatives (folder mapping, Alt-drop shortcut).
+        Assert.Contains("移动", strings.RootElement.GetProperty("Onboarding.Step2.Title").GetString(), StringComparison.Ordinal);
+        string warning = strings.RootElement.GetProperty("Onboarding.Step2.WarningBody").GetString()!;
+        Assert.Contains("映射", warning, StringComparison.Ordinal);
+        Assert.Contains("Alt", warning, StringComparison.Ordinal);
+
+        // Step 2 stays focused on path safety and storage location without
+        // forcing a drag-mode decision during onboarding; external Settings
+        // changes still update the stage animation live.
+        Assert.DoesNotContain("Step2DropMode_Checked", xaml, StringComparison.Ordinal);
+        Assert.DoesNotContain("Step2MoveRadio", xaml, StringComparison.Ordinal);
+        Assert.DoesNotContain("Step2CopyRadio", xaml, StringComparison.Ordinal);
+        Assert.Contains("Severity=\"Warning\"", xaml, StringComparison.Ordinal);
+        Assert.Contains("Settings.FileWidget", steps, StringComparison.Ordinal);
+        Assert.Contains("SetDropSceneMode(copy, replay: true)", steps, StringComparison.Ordinal);
+        Assert.Contains("x:Name=\"ScenePathStrike\"", xaml, StringComparison.Ordinal);
+        Assert.Contains("x:Name=\"SceneFileGhost1\"", xaml, StringComparison.Ordinal);
+        Assert.Contains("\"Scale.X\"", scene, StringComparison.Ordinal);
+
+        // Skipping is only offered after the move/path safety step.
+        Assert.Contains("FirstSkippableStep = 2", code, StringComparison.Ordinal);
+        // Skipping is only offered after the move/path safety step.
+        Assert.Contains("FirstSkippableStep = 2", code, StringComparison.Ordinal);
+        Assert.Contains("Click=\"SkipButton_Click\"", xaml, StringComparison.Ordinal);
+
+        // Storage drive quick-switch and folder picker operate directly in Step 2.
+        Assert.Contains("x:Name=\"Step2DriveButtonsHost\"", xaml, StringComparison.Ordinal);
+        Assert.Contains("svc:Localized.Key=\"Onboarding.Step2.ChooseFolder\"", xaml, StringComparison.Ordinal);
+        Assert.Contains("TrySwitchEmptyManagedStorageRootAsync", steps, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Stage_AnswersRealInputAndHonorsReducedMotionWithStaticFrames()
+    {
+        string root = FindRepositoryRoot();
+        string steps = File.ReadAllText(Path.Combine(root, "src/DeskBox/Views/OnboardingWindow.Steps.cs"));
+        string scene = File.ReadAllText(Path.Combine(root, "src/DeskBox/Views/OnboardingWindow.Scene.cs"));
+        string code = File.ReadAllText(Path.Combine(root, "src/DeskBox/Views/OnboardingWindow.xaml.cs"));
+
+        // Real F7/tray toggles take over the summon scene.
+        Assert.Contains("MirrorSummonScene(hasVisibleWidgets)", steps, StringComparison.Ordinal);
+        // Feature switches pop their stage tiles.
+        Assert.Contains("ApplyFeatureTileState(kind, toggle.IsOn, animate: true)", steps, StringComparison.Ordinal);
+        // Direction-aware hand-off and staggered copy reveal.
+        Assert.Contains("ApplySceneState(newStep, animate: true, direction)", code, StringComparison.Ordinal);
+        Assert.Contains("PlayTextReveal", code, StringComparison.Ordinal);
+        // Reduced motion lands on a meaningful end frame, not a blank stage.
+        Assert.Contains("PrepareStepPose(step, finalFrame: !MotionEnabled)", scene, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void SummonStep_SurfacesLiveGlobalSearchHotkeyCardWithoutAddingSteps()
+    {
+        string root = FindRepositoryRoot();
+        string xaml = File.ReadAllText(Path.Combine(root, "src/DeskBox/Views/OnboardingWindow.xaml"));
+        string steps = File.ReadAllText(Path.Combine(root, "src/DeskBox/Views/OnboardingWindow.Steps.cs"));
+        string code = File.ReadAllText(Path.Combine(root, "src/DeskBox/Views/OnboardingWindow.xaml.cs"));
+
+        Assert.Contains("private const int StepCount = 5;", code, StringComparison.Ordinal);
+        Assert.Contains("x:Name=\"Step3SearchHotkeyCard\"", xaml, StringComparison.Ordinal);
+        Assert.Contains("x:Name=\"Step3SearchHotkeyBadgeButton\"", xaml, StringComparison.Ordinal);
+        Assert.Contains("x:Name=\"Step3SearchHotkeyBadgeText\"", xaml, StringComparison.Ordinal);
+        Assert.Contains("x:Name=\"Step3SearchHotkeyToggle\"", xaml, StringComparison.Ordinal);
+        Assert.Contains("svc:Localized.Key=\"Onboarding.Step3.SearchTitle\"", xaml, StringComparison.Ordinal);
+        Assert.Contains("svc:Localized.Key=\"Onboarding.Step3.SearchBody\"", xaml, StringComparison.Ordinal);
+        Assert.Contains("_settingsService.Settings.Search.SearchHotkeyActivationKind", steps, StringComparison.Ordinal);
+        Assert.Contains("_settingsService.Settings.Search.SearchHotkeyEnabled", steps, StringComparison.Ordinal);
+        Assert.Contains("hotkeyService.SetEnabled(requested)", steps, StringComparison.Ordinal);
+        Assert.Contains("Step3SearchHotkeyWarningIcon", xaml, StringComparison.Ordinal);
+        Assert.Contains("OpenSettingsSection(\"SearchSettings\")", steps, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Onboarding_NeverReferencesSettingsKeysTheResidentHostFiltersOut()
+    {
+        // The main process drops pure settings-UI strings to save memory; the
+        // guide runs there, so a filtered key would render as its raw name.
+        string root = FindRepositoryRoot();
+        string viewsDirectory = Path.Combine(root, "src/DeskBox/Views");
+        IEnumerable<string> sources =
+        [
+            Path.Combine(viewsDirectory, "OnboardingWindow.xaml"),
+            .. Directory.GetFiles(viewsDirectory, "OnboardingWindow*.cs")
+        ];
+        foreach (string source in sources)
+        {
+            foreach (System.Text.RegularExpressions.Match match in
+                     System.Text.RegularExpressions.Regex.Matches(
+                         File.ReadAllText(source),
+                         "\"(Settings\\.[A-Za-z0-9.]+)\""))
+            {
+                string key = match.Groups[1].Value;
+                Assert.False(
+                    DeskBox.Services.LocalizationService.IsPureSettingsUiKey(key),
+                    $"{Path.GetFileName(source)} references filtered key {key}.");
+            }
+        }
     }
 
     private static string FindRepositoryRoot()

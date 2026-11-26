@@ -12,7 +12,7 @@ public sealed class StoreStartupService : IStartupService
     // on first access, then reused for all subsequent calls.
     private StartupTask? _cachedTask;
     private readonly object _cacheLock = new();
-    private Task? _enableRequestInFlight;
+    private Task<StartupOperationResult>? _enableRequestInFlight;
 
     // Set when Disable stops waiting for a still-settling enable request
     // (consent dialog left open past the wait bound): the off-intent could
@@ -21,6 +21,7 @@ public sealed class StoreStartupService : IStartupService
     // Interlocked so racing settle continuations apply it exactly once and
     // cannot act on a stale read after a newer Enable cleared it.
     private int _disableIntentAwaitingEnableSettle;
+    private long _latestIntentVersion;
 
     public StartupRegistrationState GetState()
     {
@@ -44,12 +45,29 @@ public sealed class StoreStartupService : IStartupService
         }
     }
 
+    public StartupOperationResult GetStatus() => new(GetState());
+
+    public async Task<StartupOperationResult> GetStatusAsync()
+    {
+        try
+        {
+            StartupTask task = await StartupTask.GetAsync(StartupTaskId).AsTask().ConfigureAwait(false);
+            return new StartupOperationResult(MapState(task.State));
+        }
+        catch (Exception ex)
+        {
+            global::DeskBox.App.Log($"[StoreStartupService] Failed to query startup state: {ex.Message}");
+            return new StartupOperationResult(StartupRegistrationState.BlockedOrFailed, ex.Message);
+        }
+    }
+
     public bool IsEnabled() => GetState() == StartupRegistrationState.Enabled;
 
     public string? GetRunValue() => null;
 
     public StartupOperationResult Enable()
     {
+        long intentVersion = PublishIntent(enabled: true);
         try
         {
             var task = GetCachedOrFreshTask();
@@ -66,7 +84,7 @@ public sealed class StoreStartupService : IStartupService
                 // cached handle only after the request settles — a synchronous
                 // refresh here would still observe the pre-request Disabled
                 // state and keep reporting stale results.
-                Task request;
+                Task<StartupOperationResult> request;
                 lock (_cacheLock)
                 {
                     // Start and publish inside the lock: registering only
@@ -75,31 +93,20 @@ public sealed class StoreStartupService : IStartupService
                     // wait, and acts on the stale Disabled state while this
                     // enable is still landing. The new request also supersedes
                     // any off-intent a timed-out Disable wait deferred.
-                    Volatile.Write(ref _disableIntentAwaitingEnableSettle, 0);
-                    _enableRequestInFlight = null;
-                    request = RequestEnableAndRefreshAsync(task);
+                    if (intentVersion != _latestIntentVersion)
+                    {
+                        return new StartupOperationResult(MapState(task.State));
+                    }
+                    request = _enableRequestInFlight is { IsCompleted: false } pending
+                        ? pending
+                        : RequestEnableAndRefreshAsync(task);
                     _enableRequestInFlight = request;
                 }
                 _ = request;
                 return new StartupOperationResult(StartupRegistrationState.Pending);
             }
 
-            if (task.State == StartupTaskState.DisabledByUser)
-            {
-                const string message =
-                    "Windows Startup apps has disabled the DeskBox startup task.";
-                global::DeskBox.App.Log($"[StoreStartupService] {message}");
-                return new StartupOperationResult(
-                    StartupRegistrationState.DisabledByUser,
-                    message);
-            }
-
-            string failure =
-                $"StartupTask cannot be enabled from app state: {task.State}";
-            global::DeskBox.App.Log($"[StoreStartupService] {failure}");
-            return new StartupOperationResult(
-                StartupRegistrationState.BlockedOrFailed,
-                failure);
+            return MapNonEnableableState(task.State);
         }
         catch (Exception ex)
         {
@@ -110,24 +117,55 @@ public sealed class StoreStartupService : IStartupService
         }
     }
 
+    public async Task<StartupOperationResult> EnableAsync()
+    {
+        long intentVersion = PublishIntent(enabled: true);
+        try
+        {
+            StartupTask task = await StartupTask.GetAsync(StartupTaskId).AsTask().ConfigureAwait(false);
+            Task<StartupOperationResult>? request = null;
+            lock (_cacheLock)
+            {
+                if (intentVersion != _latestIntentVersion)
+                {
+                    return new StartupOperationResult(MapState(task.State));
+                }
+                _cachedTask = task;
+                if (_enableRequestInFlight is { IsCompleted: false } pending)
+                    request = pending;
+                else if (task.State == StartupTaskState.Disabled)
+                    request = _enableRequestInFlight = RequestEnableAndRefreshAsync(task);
+            }
+            if (request is not null) return await request.ConfigureAwait(false);
+            return task.State is StartupTaskState.Enabled or StartupTaskState.EnabledByPolicy
+                ? new StartupOperationResult(StartupRegistrationState.Enabled)
+                : MapNonEnableableState(task.State);
+        }
+        catch (Exception ex)
+        {
+            global::DeskBox.App.Log($"[StoreStartupService] Failed to enable startup: {ex.Message}");
+            return new StartupOperationResult(StartupRegistrationState.BlockedOrFailed, ex.Message);
+        }
+    }
+
     public StartupOperationResult Disable()
     {
+        long intentVersion = PublishIntent(enabled: false);
         try
         {
             // If an enable request is still settling (consent dialog open),
             // let it finish first: otherwise the stale Disabled handle makes
             // the check below skip task.Disable() and the pending enable
             // lands Enabled, contradicting the user's latest intent.
-            WaitForPendingEnableRequest();
+            WaitForPendingEnableRequest(intentVersion);
             var task = GetCachedOrFreshTask();
-            if (task.State == StartupTaskState.Enabled)
+            lock (_cacheLock)
             {
-                task.Disable();
-                // Disable() has no consent dialog, so the state change is
-                // complete when it returns; swap in a fresh handle so the
-                // result below (and later GetState calls) do not depend on
-                // whether StartupTask.State updates in place.
-                RefreshCache();
+                if (intentVersion == _latestIntentVersion && task.State == StartupTaskState.Enabled)
+                {
+                    task.Disable();
+                    RefreshCache();
+                }
             }
 
             return new StartupOperationResult(GetState());
@@ -141,14 +179,110 @@ public sealed class StoreStartupService : IStartupService
         }
     }
 
-    public StartupOperationResult SetEnabled(bool enabled)
+    public async Task<StartupOperationResult> DisableAsync()
     {
-        if (enabled)
+        long intentVersion = PublishIntent(enabled: false);
+        try
         {
-            return Enable();
+            Task? pending;
+            lock (_cacheLock)
+            {
+                pending = _enableRequestInFlight;
+            }
+            if (pending is { IsCompleted: false })
+            {
+                try { await pending.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false); }
+                catch (TimeoutException)
+                {
+                    _ = DisableAfterEnableRequestSettlesAsync(pending, intentVersion);
+                    return new StartupOperationResult(StartupRegistrationState.Pending);
+                }
+            }
+            StartupTask task = await StartupTask.GetAsync(StartupTaskId).AsTask().ConfigureAwait(false);
+            lock (_cacheLock)
+            {
+                // Keep intent validation and the synchronous mutation together:
+                // a newer enable cannot land between this check and Disable().
+                if (intentVersion == _latestIntentVersion &&
+                    Interlocked.Exchange(ref _disableIntentAwaitingEnableSettle, 0) != 0)
+                {
+                    if (task.State == StartupTaskState.Enabled) task.Disable();
+                    _cachedTask = null;
+                }
+            }
+            StartupOperationResult status = await GetStatusAsync().ConfigureAwait(false);
+            StartupService.NotifyStateChanged();
+            return status;
+        }
+        catch (Exception ex)
+        {
+            global::DeskBox.App.Log($"[StoreStartupService] Failed to disable startup: {ex.Message}");
+            return new StartupOperationResult(StartupRegistrationState.BlockedOrFailed, ex.Message);
+        }
+    }
+
+    public StartupOperationResult SetEnabled(bool enabled) =>
+        enabled ? Enable() : Disable();
+
+    public Task<StartupOperationResult> SetEnabledAsync(bool enabled) =>
+        enabled ? EnableAsync() : DisableAsync();
+
+    internal static StartupRegistrationState MapState(StartupTaskState state) =>
+        state switch
+        {
+            StartupTaskState.Enabled => StartupRegistrationState.Enabled,
+            StartupTaskState.EnabledByPolicy => StartupRegistrationState.Enabled,
+            StartupTaskState.DisabledByUser => StartupRegistrationState.DisabledByUser,
+            StartupTaskState.Disabled => StartupRegistrationState.NotRegistered,
+            StartupTaskState.DisabledByPolicy => StartupRegistrationState.BlockedOrFailed,
+            _ => StartupRegistrationState.BlockedOrFailed
+        };
+
+    internal static StartupOperationResult MapRequestedEnableState(StartupTaskState requestedState) =>
+        requestedState switch
+        {
+            StartupTaskState.Enabled or StartupTaskState.EnabledByPolicy =>
+                new StartupOperationResult(StartupRegistrationState.Enabled),
+            StartupTaskState.DisabledByUser =>
+                new StartupOperationResult(StartupRegistrationState.DisabledByUser),
+            StartupTaskState.Disabled =>
+                new StartupOperationResult(
+                    StartupRegistrationState.NotRegistered,
+                    "Windows did not enable the DeskBox startup task."),
+            StartupTaskState.DisabledByPolicy =>
+                new StartupOperationResult(
+                    StartupRegistrationState.BlockedOrFailed,
+                    "Windows policy has disabled the DeskBox startup task."),
+            _ => new StartupOperationResult(
+                StartupRegistrationState.BlockedOrFailed,
+                $"Unexpected StartupTask state: {requestedState}")
+        };
+
+    private static StartupOperationResult MapNonEnableableState(StartupTaskState state)
+    {
+        if (state == StartupTaskState.DisabledByUser)
+        {
+            const string message =
+                "Windows Startup apps has disabled the DeskBox startup task.";
+            global::DeskBox.App.Log($"[StoreStartupService] {message}");
+            return new StartupOperationResult(StartupRegistrationState.DisabledByUser);
         }
 
-        return Disable();
+        string failure = $"StartupTask cannot be enabled from app state: {state}";
+        global::DeskBox.App.Log($"[StoreStartupService] {failure}");
+        return new StartupOperationResult(StartupRegistrationState.BlockedOrFailed, failure);
+    }
+
+    private static async Task<StartupTaskState> RequestEnableOnUiOrCurrentAsync(StartupTask task)
+    {
+        if (DeskBox.Platform.UiDispatch.Phase == DeskBox.Platform.UiDispatch.PhaseKind.Ready &&
+            !DeskBox.Platform.UiDispatch.HasAccess)
+        {
+            return await DeskBox.Platform.UiDispatch.RunAsync(
+                async () => await task.RequestEnableAsync().AsTask()).ConfigureAwait(false);
+        }
+
+        return await task.RequestEnableAsync().AsTask().ConfigureAwait(false);
     }
 
     /// <summary>
@@ -179,16 +313,19 @@ public sealed class StoreStartupService : IStartupService
     /// handle with a fresh query so later GetState() calls observe the
     /// post-request state.
     /// </summary>
-    private async Task RequestEnableAndRefreshAsync(StartupTask task)
+    private async Task<StartupOperationResult> RequestEnableAndRefreshAsync(StartupTask task)
     {
+        StartupOperationResult operationResult;
         try
         {
-            var result = await task.RequestEnableAsync().AsTask();
+            var result = await RequestEnableOnUiOrCurrentAsync(task).ConfigureAwait(false);
+            operationResult = MapRequestedEnableState(result);
             global::DeskBox.App.Log($"[StoreStartupService] StartupTask enable requested: {result}");
         }
         catch (Exception ex)
         {
             global::DeskBox.App.Log($"[StoreStartupService] StartupTask enable failed: {ex.Message}");
+            operationResult = new StartupOperationResult(StartupRegistrationState.BlockedOrFailed, ex.Message);
         }
 
         try
@@ -203,6 +340,8 @@ public sealed class StoreStartupService : IStartupService
         {
             global::DeskBox.App.Log($"[StoreStartupService] Failed to refresh cached startup task: {ex.Message}");
         }
+        StartupService.NotifyStateChanged();
+        return operationResult;
     }
 
     /// <summary>
@@ -238,7 +377,7 @@ public sealed class StoreStartupService : IStartupService
     /// off-intent to the request's settle continuation instead of freezing
     /// the caller for as long as the dialog stays open.
     /// </summary>
-    private void WaitForPendingEnableRequest()
+    private void WaitForPendingEnableRequest(long intentVersion)
     {
         Task? pending;
         lock (_cacheLock)
@@ -263,8 +402,7 @@ public sealed class StoreStartupService : IStartupService
             // worse than a late disable: proceed on the pre-enable state and
             // let the settle continuation re-apply the off-intent (a newer
             // Enable clears it — latest intent wins).
-            Volatile.Write(ref _disableIntentAwaitingEnableSettle, 1);
-            _ = DisableAfterEnableRequestSettlesAsync(pending);
+            _ = DisableAfterEnableRequestSettlesAsync(pending, intentVersion);
         }
         catch
         {
@@ -273,7 +411,7 @@ public sealed class StoreStartupService : IStartupService
         }
     }
 
-    private async Task DisableAfterEnableRequestSettlesAsync(Task enableRequest)
+    private async Task DisableAfterEnableRequestSettlesAsync(Task enableRequest, long intentVersion)
     {
         try
         {
@@ -284,10 +422,6 @@ public sealed class StoreStartupService : IStartupService
             // Same observation-only catch as WaitForPendingEnableRequest.
         }
 
-        if (Interlocked.Exchange(ref _disableIntentAwaitingEnableSettle, 0) == 0)
-        {
-            return;
-        }
         try
         {
             // Apply directly instead of re-entering Disable(): an enable
@@ -295,16 +429,34 @@ public sealed class StoreStartupService : IStartupService
             // and win, and Disable's wait would suppress it. The settled
             // request has already refreshed the cached handle, so this
             // observes the post-enable state.
-            var task = GetCachedOrFreshTask();
-            if (task.State == StartupTaskState.Enabled)
+            lock (_cacheLock)
             {
-                task.Disable();
-                RefreshCache();
+                if (intentVersion != _latestIntentVersion ||
+                    Interlocked.Exchange(ref _disableIntentAwaitingEnableSettle, 0) == 0)
+                {
+                    return;
+                }
+                var task = GetCachedOrFreshTask();
+                if (task.State == StartupTaskState.Enabled)
+                {
+                    task.Disable();
+                    RefreshCache();
+                }
             }
+            StartupService.NotifyStateChanged();
         }
         catch (Exception ex)
         {
             global::DeskBox.App.Log($"[StoreStartupService] Deferred disable after enable settle failed: {ex.Message}");
+        }
+    }
+
+    private long PublishIntent(bool enabled)
+    {
+        lock (_cacheLock)
+        {
+            Volatile.Write(ref _disableIntentAwaitingEnableSettle, enabled ? 0 : 1);
+            return ++_latestIntentVersion;
         }
     }
 

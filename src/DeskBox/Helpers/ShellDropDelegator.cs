@@ -1,5 +1,4 @@
 using DeskBox.Platform;
-using System.Runtime.InteropServices;
 
 namespace DeskBox.Helpers;
 
@@ -94,4 +93,3 @@ internal static class ShortcutDropOutcomePolicy
     internal static bool ShouldContinueAsImport(ShellDropLaunchOutcome outcome) =>
         outcome == ShellDropLaunchOutcome.NotAttempted;
 }
-

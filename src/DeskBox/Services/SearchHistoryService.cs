@@ -13,10 +13,23 @@ public sealed partial class SearchHistoryService
 {
     private const int MaxHistoryEntries = 20;
     private const int MaxRecentResultEntries = 12;
+    private const int MaxFrecencyPoolEntries = 48;
+
+    private readonly record struct FrecencyEntry(
+        int UseCount,
+        long LastUsedUtcTicks,
+        int RankIndex);
+
+    private static readonly Dictionary<string, FrecencyEntry> EmptyFrecencySnapshot =
+        new(0, StringComparer.OrdinalIgnoreCase);
 
     private readonly string _storePath;
     private readonly object _gate = new();
+    private readonly SemaphoreSlim _writeGate = new(1, 1);
+    private long _saveVersion;
+    private long _flushedVersion;
     private PersistedData _data = new();
+    private volatile Dictionary<string, FrecencyEntry> _frecencySnapshot = EmptyFrecencySnapshot;
 
     // Serial write chain shared by every store instance (the default
     // constructor path always points at the same file, and tests add
@@ -42,6 +55,9 @@ public sealed partial class SearchHistoryService
     /// <summary>Raised whenever the recent-query list changes (record/clear).</summary>
     public event Action? RecentQueriesChanged;
 
+    /// <summary>Raised whenever any history list changes (recent, favorites, or recently opened items).</summary>
+    public event Action? HistoryChanged;
+
     /// <summary>Most recent queries, newest first.</summary>
     public IReadOnlyList<string> RecentQueries
     {
@@ -61,9 +77,59 @@ public sealed partial class SearchHistoryService
         {
             lock (_gate)
             {
-                return _data.RecentResults.Select(item => item.ToRecommendation()).ToList();
+                return _data.RecentResults
+                    .Take(MaxRecentResultEntries)
+                    .Select(item => item.ToRecommendation())
+                    .ToList();
             }
         }
+    }
+
+    /// <summary>
+    /// Computes a lightweight Frecency (frequency × recency) score boost (0..32)
+    /// for a candidate result identity based on user launches in this workspace.
+    /// </summary>
+    public double GetFrecencyBoost(string? identityKey) =>
+        GetFrecencyBoost(identityKey, DateTimeOffset.UtcNow);
+
+    internal double GetFrecencyBoost(string? identityKey, DateTimeOffset nowUtc)
+    {
+        if (string.IsNullOrWhiteSpace(identityKey))
+        {
+            return 0;
+        }
+
+        if (!_frecencySnapshot.TryGetValue(identityKey, out FrecencyEntry matched))
+        {
+            return 0;
+        }
+
+        int useCount = matched.UseCount;
+        long lastUsedUtcTicks = matched.LastUsedUtcTicks;
+        int rankIndex = matched.RankIndex;
+
+        double frequencyFactor = Math.Min(16.0, 5.0 + (Math.Log2(useCount) * 4.5));
+        double recencyMultiplier;
+        if (lastUsedUtcTicks > 0)
+        {
+            double ageHours = Math.Max(0, (nowUtc.UtcTicks - lastUsedUtcTicks) / (double)TimeSpan.TicksPerHour);
+            recencyMultiplier = ageHours switch
+            {
+                <= 4.0 => 2.0,
+                <= 24.0 => 1.65,
+                <= 72.0 => 1.35,
+                <= 168.0 => 1.1,
+                <= 720.0 => 0.8,
+                _ => 0.5
+            };
+        }
+        else
+        {
+            // Legacy records without timestamps fall back to ordinal position decay.
+            recencyMultiplier = Math.Max(0.6, 1.5 - (rankIndex * 0.08));
+        }
+
+        return Math.Clamp(frequencyFactor * recencyMultiplier, 0.0, 32.0);
     }
 
     /// <summary>
@@ -99,35 +165,54 @@ public sealed partial class SearchHistoryService
         {
             Save();
             RecentQueriesChanged?.Invoke();
+            HistoryChanged?.Invoke();
         }
     }
 
     /// <summary>
     /// Records a result only after the user executes it. File modification time is not
     /// treated as usage; this keeps the empty state free of downloads and cache churn.
+    /// Clipboard items are excluded so copied secrets or transient text never leak into search-history.json.
     /// </summary>
     public void RecordResult(SearchResultItem? item)
     {
-        if (item is null || item.Kind is SearchResultKind.Action or SearchResultKind.History or SearchResultKind.Favorite)
+        if (item is null ||
+            item.Kind is SearchResultKind.Action or
+                         SearchResultKind.History or
+                         SearchResultKind.Favorite or
+                         SearchResultKind.Clipboard)
         {
             return;
         }
 
         var stored = PersistedResult.From(item);
+        long nowTicks = DateTimeOffset.UtcNow.UtcTicks;
         lock (_gate)
         {
-            _data.RecentResults.RemoveAll(existing =>
+            int existingIndex = _data.RecentResults.FindIndex(existing =>
                 string.Equals(existing.Identity, stored.Identity, StringComparison.OrdinalIgnoreCase));
+            int nextUseCount = 1;
+            if (existingIndex >= 0)
+            {
+                nextUseCount = Math.Min(10_000, Math.Max(1, _data.RecentResults[existingIndex].UseCount) + 1);
+                _data.RecentResults.RemoveAt(existingIndex);
+            }
+
+            stored.UseCount = nextUseCount;
+            stored.LastUsedUtcTicks = nowTicks;
             _data.RecentResults.Insert(0, stored);
-            if (_data.RecentResults.Count > MaxRecentResultEntries)
+            if (_data.RecentResults.Count > MaxFrecencyPoolEntries)
             {
                 _data.RecentResults.RemoveRange(
-                    MaxRecentResultEntries,
-                    _data.RecentResults.Count - MaxRecentResultEntries);
+                    MaxFrecencyPoolEntries,
+                    _data.RecentResults.Count - MaxFrecencyPoolEntries);
             }
+
+            RebuildFrecencySnapshotUnderGate();
         }
 
         Save();
+        HistoryChanged?.Invoke();
     }
 
     /// <summary>
@@ -155,6 +240,7 @@ public sealed partial class SearchHistoryService
 
         Save();
         RecentQueriesChanged?.Invoke();
+        HistoryChanged?.Invoke();
         return true;
     }
 
@@ -187,6 +273,7 @@ public sealed partial class SearchHistoryService
         }
 
         Save();
+        HistoryChanged?.Invoke();
         return isFavorite;
     }
 
@@ -222,6 +309,7 @@ public sealed partial class SearchHistoryService
 
         Save();
         RecentQueriesChanged?.Invoke();
+        HistoryChanged?.Invoke();
     }
 
     public void ClearAllHistory()
@@ -231,10 +319,37 @@ public sealed partial class SearchHistoryService
             _data.Recent.Clear();
             _data.Favorites.Clear();
             _data.RecentResults.Clear();
+            _frecencySnapshot = EmptyFrecencySnapshot;
         }
 
         Save();
         RecentQueriesChanged?.Invoke();
+        HistoryChanged?.Invoke();
+    }
+
+    private void RebuildFrecencySnapshotUnderGate()
+    {
+        int count = _data.RecentResults.Count;
+        if (count == 0)
+        {
+            _frecencySnapshot = EmptyFrecencySnapshot;
+            return;
+        }
+
+        var map = new Dictionary<string, FrecencyEntry>(count, StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < count; i++)
+        {
+            PersistedResult entry = _data.RecentResults[i];
+            if (!string.IsNullOrWhiteSpace(entry.Identity) && !map.ContainsKey(entry.Identity))
+            {
+                map[entry.Identity] = new FrecencyEntry(
+                    Math.Max(1, entry.UseCount),
+                    entry.LastUsedUtcTicks,
+                    i);
+            }
+        }
+
+        _frecencySnapshot = map.Count == 0 ? EmptyFrecencySnapshot : map;
     }
 
     private void Load()
@@ -252,6 +367,7 @@ public sealed partial class SearchHistoryService
                     "SearchHistory"))
             .GetAwaiter()
             .GetResult();
+        RebuildFrecencySnapshotUnderGate();
     }
 
     private static PersistedData DeserializeStore(string json)
@@ -263,49 +379,91 @@ public sealed partial class SearchHistoryService
         data.Recent ??= [];
         data.Favorites ??= [];
         data.RecentResults ??= [];
+        data.Recent.RemoveAll(string.IsNullOrWhiteSpace);
+        data.Favorites.RemoveAll(string.IsNullOrWhiteSpace);
+        data.RecentResults.RemoveAll(static result => result is null || string.IsNullOrWhiteSpace(result.Title));
+        foreach (PersistedResult result in data.RecentResults) result.Identity ??= string.Empty;
         return data;
     }
 
     private void Save()
     {
-        string json;
-        lock (_gate)
-        {
-            json = JsonSerializer.Serialize(
-                new PersistedData
-                {
-                    Recent = [.. _data.Recent],
-                    Favorites = [.. _data.Favorites],
-                    RecentResults = [.. _data.RecentResults]
-                },
-                SearchHistoryJsonContext.Default.PersistedData);
-        }
-
-        // Atomic replace + backup through the shared resilient store, on
-        // the serial write chain. Persistence policy is per-write: the
-        // payload is tiny and every mutation is a discrete user action
-        // (a search executed, a result opened, a favorite toggled), so
-        // there is no burst to coalesce and no debounce layer sits on
-        // top of the chain. Enqueueing never blocks the caller — the
-        // previous Task.Run(...).GetAwaiter().GetResult() bridge froze
-        // the UI thread for a full disk write on every search — and the
-        // chain link swallows its own failures so the chain never faults.
+        long version = Interlocked.Increment(ref _saveVersion);
+        Task pending;
         lock (s_chainLock)
         {
             Task predecessor = s_writeChain;
-            s_writeChain = Task.Run(async () =>
+            pending = s_writeChain = Task.Run(async () =>
             {
-                try
-                {
-                    await predecessor;
-                    await ResilientJsonStore.SaveAsync(_storePath, json);
-                }
-                catch (Exception ex)
-                {
-                    App.Log($"[SearchHistory] Failed to save history: {ex.Message}");
-                }
+                await predecessor.ConfigureAwait(false);
+                await FlushPendingSaveAsync(version).ConfigureAwait(false);
             });
         }
+        // UI callers enqueue; synchronous callers retain an observable durable commit.
+        // Both paths share the shutdown drain and the same write ordering.
+        if (!TryShouldOffloadSaveFromUiThread()) pending.GetAwaiter().GetResult();
+    }
+
+    private static bool TryShouldOffloadSaveFromUiThread()
+    {
+        try
+        {
+            return Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread() is not null;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private async Task FlushPendingSaveAsync(long requestedVersion)
+    {
+        await _writeGate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            if (requestedVersion <= Volatile.Read(ref _flushedVersion))
+            {
+                return;
+            }
+
+            long latestVersion = Volatile.Read(ref _saveVersion);
+            PersistHistoryToDisk(CaptureSnapshot());
+            Volatile.Write(ref _flushedVersion, latestVersion);
+        }
+        catch (Exception ex)
+        {
+            App.Log($"[SearchHistory] Failed to save history: {ex.Message}");
+        }
+        finally
+        {
+            _writeGate.Release();
+        }
+    }
+
+    private PersistedData CaptureSnapshot()
+    {
+        lock (_gate)
+        {
+            return new PersistedData
+            {
+                Recent = [.. _data.Recent],
+                Favorites = [.. _data.Favorites],
+                RecentResults = [.. _data.RecentResults]
+            };
+        }
+    }
+
+    private void PersistHistoryToDisk(PersistedData snapshot)
+    {
+        ResilientJsonStore.SaveAsync(_storePath, async tempPath =>
+        {
+            await using var stream = new FileStream(tempPath, FileMode.Create,
+                FileAccess.Write, FileShare.None, 4096, FileOptions.Asynchronous);
+            await JsonSerializer.SerializeAsync(stream, snapshot,
+                SearchHistoryJsonContext.Default.PersistedData).ConfigureAwait(false);
+            await stream.FlushAsync().ConfigureAwait(false);
+            stream.Flush(flushToDisk: true);
+        }).GetAwaiter().GetResult();
     }
 
     /// <summary>
@@ -345,6 +503,10 @@ public sealed partial class SearchHistoryService
         public string? TodoWidgetId { get; set; }
         public string? TodoItemId { get; set; }
         public string? QuickCaptureItemId { get; set; }
+        public string? CustomWidgetId { get; set; }
+        public string? CustomWidgetItemId { get; set; }
+        public int UseCount { get; set; } = 1;
+        public long LastUsedUtcTicks { get; set; }
 
         public static PersistedResult From(SearchResultItem item) => new()
         {
@@ -356,7 +518,9 @@ public sealed partial class SearchHistoryService
             Glyph = item.Glyph,
             TodoWidgetId = item.TodoWidgetId,
             TodoItemId = item.TodoItemId,
-            QuickCaptureItemId = item.QuickCaptureItemId
+            QuickCaptureItemId = item.QuickCaptureItemId,
+            CustomWidgetId = item.CustomWidgetId,
+            CustomWidgetItemId = item.CustomWidgetItemId
         };
 
         public SearchRecommendationItem ToRecommendation() => new()
@@ -368,7 +532,9 @@ public sealed partial class SearchHistoryService
             Glyph = Glyph,
             TodoWidgetId = TodoWidgetId,
             TodoItemId = TodoItemId,
-            QuickCaptureItemId = QuickCaptureItemId
+            QuickCaptureItemId = QuickCaptureItemId,
+            CustomWidgetId = CustomWidgetId,
+            CustomWidgetItemId = CustomWidgetItemId
         };
     }
 

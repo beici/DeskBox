@@ -9,9 +9,9 @@ namespace DeskBox.Services;
 
 /// <summary>
 /// Manages the global hotkey for invoking the search popup. Ordinary gestures
-/// use the standard Win32 RegisterHotKey + WM_HOTKEY mechanism; the opt-in
-/// Alt+Space preset rides the reserved low-level hook, matching how the main
-/// hotkey handles system-reserved gestures.
+/// use the standard Win32 RegisterHotKey + WM_HOTKEY mechanism; system-reserved
+/// and modifier-tap activations ride the reserved low-level hook, matching how
+/// the main hotkey handles reserved gestures.
 /// </summary>
 public sealed class SearchHotkeyService : IDisposable, IHookHealthProbeTarget, IHookRegistrationMaintenanceTarget, ISearchHotkeyController
 {
@@ -20,6 +20,7 @@ public sealed class SearchHotkeyService : IDisposable, IHookHealthProbeTarget, I
     private const uint ModAlt = 0x0001;
     private const uint ModControl = 0x0002;
     private const uint ModShift = 0x0004;
+    private const uint ModWin = 0x0008;
     private const uint ModNoRepeat = 0x4000;
     private static readonly UIntPtr SubclassId = new(0x4444);
 
@@ -28,13 +29,13 @@ public sealed class SearchHotkeyService : IDisposable, IHookHealthProbeTarget, I
     private readonly Func<Task> _invokeAsync;
     private readonly Win32Helper.SubclassProc _subclassProc;
     private readonly ReservedHotkeyHookService _reservedHotkeyHook = new();
+    private readonly DoubleTapChordGate _doubleTapChordGate = new();
     private IntPtr _windowHandle;
-    // Volatile: written on the RegisterHotkey/subclass callback threads,
-    // read on the UI thread — a stale read drops or double-fires the hotkey.
     private volatile bool _isSubclassInstalled;
     private volatile bool _isRegistered;
     private volatile bool _usesReservedHook;
     private volatile bool _isInvoking;
+    private volatile bool _pendingInvoke;
     private volatile bool _suspendedForRecording;
     private long _receivedSequence;
     private long _invocationSequence;
@@ -55,16 +56,25 @@ public sealed class SearchHotkeyService : IDisposable, IHookHealthProbeTarget, I
         _subclassProc = CallbackDepth.WrapSubclassProc(WindowSubclassProc);
     }
 
+    public event Action? RegistrationChanged;
+
     public bool IsRegistered => _isRegistered &&
         (!_usesReservedHook || _reservedHotkeyHook.IsActive);
     public bool UsesReservedHook => _usesReservedHook && IsRegistered;
+    public bool IsSuspendedForRecording => _suspendedForRecording;
+    public string? LastError { get; private set; }
     public long ReceivedCount => Interlocked.Read(ref _receivedSequence);
     public long InvocationCount => Interlocked.Read(ref _invocationSequence);
     public long DispatchFailureCount => Interlocked.Read(ref _dispatchFailureSequence);
 
-    public GlobalHotkeyGesture CurrentGesture => GlobalHotkeyService.NormalizeGesture(
-        _settingsService.Settings.SearchHotkeyModifiers,
-        _settingsService.Settings.SearchHotkeyKey);
+    public GlobalHotkeyActivation CurrentActivation => GlobalHotkeyService.NormalizeActivation(
+        _settingsService.Settings.Search.SearchHotkeyActivationKind,
+        _settingsService.Settings.Search.SearchHotkeyModifiers,
+        _settingsService.Settings.Search.SearchHotkeyKey);
+
+    public GlobalHotkeyGesture CurrentGesture => CurrentActivation.Gesture;
+
+    public string CurrentGestureText => GlobalHotkeyService.FormatActivation(CurrentActivation, _localizationService);
 
     public void Attach(IntPtr windowHandle)
     {
@@ -87,20 +97,7 @@ public sealed class SearchHotkeyService : IDisposable, IHookHealthProbeTarget, I
 
     public void RefreshRegistration()
     {
-        // Blocking twin of RefreshRegistrationAsync; see the async variant.
-        // The core's only await completes synchronously on this path.
-        RefreshRegistrationCore(useAsyncHandshake: false).GetAwaiter().GetResult();
-    }
-
-    /// <summary>
-    /// DEF-087: non-blocking twin of <see cref="RefreshRegistration"/>. The
-    /// reserved Alt+Space hook handshake blocks for up to 1.5 s on the
-    /// synchronous path, so lifecycle recovery awaits this variant instead.
-    /// Semantics are identical to the synchronous form.
-    /// </summary>
-    public async Task RefreshRegistrationAsync()
-    {
-        await RefreshRegistrationCore(useAsyncHandshake: true).ConfigureAwait(true);
+        RefreshRegistrationCore(quiet: false, allowWhileSuspended: false).GetAwaiter().GetResult();
     }
 
     /// <summary>
@@ -109,11 +106,19 @@ public sealed class SearchHotkeyService : IDisposable, IHookHealthProbeTarget, I
     /// used by the watchdog heartbeat so a healthy periodic refresh does not
     /// flood the log.
     /// </summary>
-    private async Task RefreshRegistrationCore(bool useAsyncHandshake = false, bool quiet = false)
+    public Task RefreshRegistrationAsync() => RefreshRegistrationCore(quiet: false, useAsyncHandshake: true);
+
+    private async Task RefreshRegistrationCore(bool quiet, bool allowWhileSuspended = false, bool useAsyncHandshake = false)
     {
         Unregister();
+        LastError = null;
 
-        if (_windowHandle == IntPtr.Zero || !_settingsService.Settings.SearchHotkeyEnabled)
+        if (_suspendedForRecording && !allowWhileSuspended)
+        {
+            return;
+        }
+
+        if (_windowHandle == IntPtr.Zero || !_settingsService.Settings.Search.SearchHotkeyEnabled)
         {
             RemoveSubclass();
             return;
@@ -128,48 +133,66 @@ public sealed class SearchHotkeyService : IDisposable, IHookHealthProbeTarget, I
                 UIntPtr.Zero);
             if (!_isSubclassInstalled)
             {
+                LastError = _localizationService.T("Settings.GlobalHotkey.Status.Unavailable");
                 App.Log("[SearchHotkey] Failed to install tray window subclass");
                 return;
             }
         }
 
-        var gesture = CurrentGesture;
-        if (gesture.Equals(AltSpaceGesture))
+        GlobalHotkeyActivation activation = CurrentActivation;
+        if (!GlobalHotkeyService.IsValidActivation(activation))
         {
-            await ApplyReservedAltSpaceGestureCoreAsync(useAsyncHandshake).ConfigureAwait(true);
+            LastError = _localizationService.T("Settings.GlobalHotkey.Status.Invalid");
             return;
         }
 
-        if (gesture.Modifiers.HasFlag(HotkeyModifierKeys.Windows) ||
-            !GlobalHotkeyService.IsValidGesture(gesture))
+        if (IsActivationOwnedByMainHotkey(activation))
         {
+            LastError = _localizationService.T("Settings.Search.Hotkey.Status.GlobalHotkeyConflict");
+            App.Log($"[SearchHotkey] Activation {CurrentGestureText} is owned by the main hotkey; staying unregistered");
             return;
         }
 
-        if (Register(_windowHandle, gesture))
+        if (TryGetReservedSearchHookMode(activation, out ReservedHotkeyMode reservedMode))
+        {
+            await ApplyReservedHookModeAsync(reservedMode, quiet, useAsyncHandshake).ConfigureAwait(true);
+            return;
+        }
+
+        if (Register(_windowHandle, activation.Gesture))
         {
             _isRegistered = true;
             if (!quiet)
             {
-                App.Log($"[SearchHotkey] Registered gesture={FormatGesture(gesture)}");
+                App.Log($"[SearchHotkey] Registered gesture={CurrentGestureText}");
             }
 
             return;
         }
 
-        App.Log($"[SearchHotkey] Failed to register gesture={FormatGesture(gesture)} (may be in use by another app)");
+        LastError = _localizationService.T("Settings.GlobalHotkey.Status.Conflict");
+        App.Log($"[SearchHotkey] Failed to register gesture={CurrentGestureText} (may be in use by another app)");
     }
 
-    private async Task ApplyReservedAltSpaceGestureCoreAsync(bool useAsyncHandshake)
+    private static bool TryGetReservedSearchHookMode(
+        GlobalHotkeyActivation activation,
+        out ReservedHotkeyMode mode)
     {
-        if (IsGestureOwnedByMainHotkey())
+        if (activation.Kind == HotkeyActivationKind.Chord &&
+            activation.Gesture.Equals(AltSpaceGesture))
         {
-            App.Log("[SearchHotkey] Alt+Space is owned by the main hotkey; staying unregistered");
-            return;
+            mode = ReservedHotkeyMode.AltSpace;
+            return true;
         }
 
+        return GlobalHotkeyService.TryResolveReservedHookMode(activation, out mode);
+    }
+
+    private async Task ApplyReservedHookModeAsync(ReservedHotkeyMode reservedMode, bool quiet, bool useAsyncHandshake)
+    {
         if (IsReservedHookDisabledByEnvironment())
         {
+            LastError = _localizationService.T("Settings.GlobalHotkey.Status.Unavailable");
             App.Log("[SearchHotkey] Reserved hotkey hook disabled by environment");
             return;
         }
@@ -181,24 +204,23 @@ public sealed class SearchHotkeyService : IDisposable, IHookHealthProbeTarget, I
             if (useAsyncHandshake)
             {
                 hookStarted = await _reservedHotkeyHook.TryStartAsync(
-                    _windowHandle,
-                    WmReservedSearchHotkey,
-                    ReservedHotkeyMode.AltSpace).ConfigureAwait(true);
+                    _windowHandle, WmReservedSearchHotkey, reservedMode).ConfigureAwait(true);
                 hookError = hookStarted ? 0 : _reservedHotkeyHook.LastErrorCode;
             }
             else
             {
-                hookStarted = _reservedHotkeyHook.TryStart(
-                    _windowHandle,
-                    WmReservedSearchHotkey,
-                    ReservedHotkeyMode.AltSpace,
-                    out hookError);
+            hookStarted = _reservedHotkeyHook.TryStart(
+                _windowHandle,
+                WmReservedSearchHotkey,
+                reservedMode,
+                out hookError);
             }
         }
         catch (Exception ex)
         {
             hookStarted = false;
             hookError = Marshal.GetHRForException(ex);
+            _reservedHotkeyHook.Stop();
             App.Log($"[SearchHotkey] Reserved hook startup threw: {ex}");
         }
 
@@ -206,10 +228,15 @@ public sealed class SearchHotkeyService : IDisposable, IHookHealthProbeTarget, I
         {
             _isRegistered = true;
             _usesReservedHook = true;
-            App.Log("[SearchHotkey] Registered reserved gesture=Alt + Space mode=hook");
+            if (!quiet)
+            {
+                App.Log($"[SearchHotkey] Registered reserved gesture={CurrentGestureText} mode=hook");
+            }
+
             return;
         }
 
+        LastError = _localizationService.T("Settings.GlobalHotkey.Status.Unavailable");
         App.Log($"[SearchHotkey] Reserved hook registration failed error={hookError}");
     }
 
@@ -220,9 +247,37 @@ public sealed class SearchHotkeyService : IDisposable, IHookHealthProbeTarget, I
 
     public bool IsGestureOwnedByMainHotkey(GlobalHotkeyGesture gesture)
     {
-        return App.Current?.GlobalHotkeyService?.CurrentActivation is
-            { Kind: HotkeyActivationKind.Chord } activation &&
-            activation.Gesture.Equals(gesture);
+        return IsActivationOwnedByMainHotkey(GlobalHotkeyActivation.FromChord(gesture));
+    }
+
+    public bool IsActivationOwnedByMainHotkey(GlobalHotkeyActivation activation)
+    {
+        if (!_settingsService.Settings.Core.GlobalHotkeyEnabled)
+        {
+            return false;
+        }
+
+        GlobalHotkeyActivation mainActivation = App.Current?.GlobalHotkeyService?.CurrentActivation
+            ?? GlobalHotkeyService.NormalizeActivation(
+                _settingsService.Settings.Core.GlobalHotkeyActivationKind,
+                _settingsService.Settings.Core.GlobalHotkeyModifiers,
+                _settingsService.Settings.Core.GlobalHotkeyKey);
+        return GlobalHotkeyService.DoActivationsConflict(activation, mainActivation);
+    }
+
+    public bool IsActivationOwnedByClipboardHotkey(GlobalHotkeyActivation activation)
+    {
+        var settings = _settingsService.Settings;
+        if (!settings.Clipboard.ClipboardHotkeyEnabled)
+        {
+            return false;
+        }
+
+        GlobalHotkeyActivation clipboardActivation = GlobalHotkeyService.NormalizeActivation(
+            settings.Clipboard.ClipboardHotkeyActivationKind,
+            settings.Clipboard.ClipboardHotkeyModifiers,
+            settings.Clipboard.ClipboardHotkeyKey);
+        return GlobalHotkeyService.DoActivationsConflict(activation, clipboardActivation);
     }
 
     private static bool IsReservedHookDisabledByEnvironment()
@@ -239,43 +294,63 @@ public sealed class SearchHotkeyService : IDisposable, IHookHealthProbeTarget, I
 
     public bool TryApplyGesture(GlobalHotkeyGesture gesture, out string? error)
     {
+        return TryApplyActivation(GlobalHotkeyActivation.FromChord(gesture), out error);
+    }
+
+    public bool TryApplyActivation(GlobalHotkeyActivation activation, out string? error)
+    {
         error = null;
-        gesture = GlobalHotkeyService.NormalizeGesture((int)gesture.Modifiers, gesture.VirtualKey);
-        if (gesture.Modifiers.HasFlag(HotkeyModifierKeys.Windows) ||
-            !GlobalHotkeyService.IsValidGesture(gesture))
+        activation = GlobalHotkeyService.NormalizeActivation(
+            activation.Kind,
+            (int)activation.Gesture.Modifiers,
+            activation.Gesture.VirtualKey);
+        if (!GlobalHotkeyService.IsValidActivation(activation))
         {
             error = _localizationService.T("Settings.GlobalHotkey.Status.Invalid");
             return false;
         }
 
-        if (IsGestureOwnedByMainHotkey(gesture))
+        if (IsActivationOwnedByMainHotkey(activation))
         {
             error = _localizationService.T("Settings.Search.Hotkey.Status.GlobalHotkeyConflict");
             return false;
         }
 
+        if (IsActivationOwnedByClipboardHotkey(activation))
+        {
+            error = _localizationService.T("Settings.Clipboard.Hotkey.Status.ClipboardHotkeyConflict");
+            return false;
+        }
+
         var settings = _settingsService.Settings;
-        int previousModifiers = settings.SearchHotkeyModifiers;
-        int previousVirtualKey = settings.SearchHotkeyKey;
-        var previousGesture = GlobalHotkeyService.NormalizeGesture(
+        HotkeyActivationKind previousKind = settings.Search.SearchHotkeyActivationKind;
+        int previousModifiers = settings.Search.SearchHotkeyModifiers;
+        int previousVirtualKey = settings.Search.SearchHotkeyKey;
+        GlobalHotkeyActivation previousActivation = GlobalHotkeyService.NormalizeActivation(
+            previousKind,
             previousModifiers,
             previousVirtualKey);
-        bool isCurrentGesture = gesture.Equals(previousGesture);
-        bool shouldBeActive = _windowHandle != IntPtr.Zero && settings.SearchHotkeyEnabled;
+        bool isCurrentActivation = activation.Equals(previousActivation);
+        bool shouldBeActive = _windowHandle != IntPtr.Zero && settings.Search.SearchHotkeyEnabled;
 
-        if (isCurrentGesture)
+        if (isCurrentActivation)
         {
             if (shouldBeActive && !IsRegistered)
             {
-                RefreshRegistration();
-                return IsRegistered;
+                RefreshRegistrationCore(quiet: false, allowWhileSuspended: true).GetAwaiter().GetResult();
+                if (!IsRegistered)
+                {
+                    error = LastError ?? _localizationService.T("Settings.GlobalHotkey.Status.Conflict");
+                    return false;
+                }
             }
 
             return true;
         }
 
-        settings.SearchHotkeyModifiers = (int)gesture.Modifiers;
-        settings.SearchHotkeyKey = gesture.VirtualKey;
+        settings.Search.SearchHotkeyActivationKind = activation.Kind;
+        settings.Search.SearchHotkeyModifiers = (int)activation.Gesture.Modifiers;
+        settings.Search.SearchHotkeyKey = activation.Gesture.VirtualKey;
 
         if (!shouldBeActive)
         {
@@ -286,62 +361,43 @@ public sealed class SearchHotkeyService : IDisposable, IHookHealthProbeTarget, I
         // As with the main hotkey, the real RegisterHotKey call is the commit
         // point. Restore both settings and registration if the requested
         // gesture is already owned by another process or hotkey id.
-        RefreshRegistration();
+        RefreshRegistrationCore(quiet: false, allowWhileSuspended: true).GetAwaiter().GetResult();
         if (IsRegistered)
         {
             _settingsService.SaveDebounced();
+            RegistrationChanged?.Invoke();
             return true;
         }
 
+        string registrationError = LastError ??
+            _localizationService.T("Settings.GlobalHotkey.Status.Conflict");
+        settings.Search.SearchHotkeyActivationKind = previousKind;
         settings.SearchHotkeyModifiers = previousModifiers;
         settings.SearchHotkeyKey = previousVirtualKey;
         RefreshRegistration();
-        if (!IsRegistered)
+        if (!_suspendedForRecording && !IsRegistered)
         {
             App.Log(
                 $"[SearchHotkey] Rollback registration failed previousGesture=" +
-                $"{FormatGesture(previousGesture)}");
+                $"{FormatGesture(previousActivation.Gesture)}");
         }
 
+        RegistrationChanged?.Invoke();
+        error = registrationError;
         return false;
     }
 
     public void SetEnabled(bool enabled)
     {
-        if (!ApplyEnabledSetting(enabled))
+        if (_settingsService.Settings.Search.SearchHotkeyEnabled == enabled)
         {
             return;
         }
 
-        RefreshRegistration();
-    }
-
-    /// <summary>
-    /// Async twin of <see cref="SetEnabled"/> for UI event handlers: awaits
-    /// <see cref="RefreshRegistrationAsync"/> so the reserved-hook handshake
-    /// (up to ~1.5 s) cannot freeze the UI thread. Callers that need the
-    /// registration outcome synchronously keep the blocking twin.
-    /// </summary>
-    public async Task SetEnabledAsync(bool enabled)
-    {
-        if (!ApplyEnabledSetting(enabled))
-        {
-            return;
-        }
-
-        await RefreshRegistrationAsync().ConfigureAwait(true);
-    }
-
-    private bool ApplyEnabledSetting(bool enabled)
-    {
-        if (_settingsService.Settings.SearchHotkeyEnabled == enabled)
-        {
-            return false;
-        }
-
-        _settingsService.Settings.SearchHotkeyEnabled = enabled;
+        _settingsService.Settings.Search.SearchHotkeyEnabled = enabled;
         _settingsService.SaveDebounced();
-        return true;
+        RefreshRegistration();
+        RegistrationChanged?.Invoke();
     }
 
     /// <summary>
@@ -350,6 +406,21 @@ public sealed class SearchHotkeyService : IDisposable, IHookHealthProbeTarget, I
     /// the keys being recorded. Settings are untouched;
     /// <see cref="ResumeAfterRecording"/> restores registration from them.
     /// </summary>
+    public async Task SetEnabledAsync(bool enabled)
+    {
+        if (_settingsService.Settings.Search.SearchHotkeyEnabled == enabled) return;
+        _settingsService.Settings.Search.SearchHotkeyEnabled = enabled;
+        _settingsService.SaveDebounced();
+        await RefreshRegistrationAsync().ConfigureAwait(true);
+        RegistrationChanged?.Invoke();
+    }
+
+    public async Task ResumeAfterRecordingAsync()
+    {
+        _suspendedForRecording = false;
+        await RefreshRegistrationAsync().ConfigureAwait(true);
+    }
+
     public void SuspendForRecording()
     {
         _suspendedForRecording = true;
@@ -360,17 +431,6 @@ public sealed class SearchHotkeyService : IDisposable, IHookHealthProbeTarget, I
     {
         _suspendedForRecording = false;
         RefreshRegistration();
-    }
-
-    /// <summary>
-    /// Async twin of <see cref="ResumeAfterRecording"/>: awaits
-    /// <see cref="RefreshRegistrationAsync"/> so closing the recorder dialog
-    /// cannot freeze the UI thread on the reserved-hook handshake.
-    /// </summary>
-    public async Task ResumeAfterRecordingAsync()
-    {
-        _suspendedForRecording = false;
-        await RefreshRegistrationAsync().ConfigureAwait(true);
     }
 
     string IHookHealthProbeTarget.ProbeName => "search-hotkey";
@@ -386,18 +446,15 @@ public sealed class SearchHotkeyService : IDisposable, IHookHealthProbeTarget, I
 
     void IHookHealthProbeTarget.RecoverHook() => RefreshRegistration();
 
-    // Async twin for the watchdog's UI-dispatcher recovery path; see the
-    // matching implementation on GlobalHotkeyService.
-    async Task IHookHealthProbeTarget.RecoverHookAsync()
-        => await RefreshRegistrationAsync().ConfigureAwait(true);
+    Task IHookHealthProbeTarget.RecoverHookAsync() => RefreshRegistrationAsync();
 
     string IHookRegistrationMaintenanceTarget.MaintenanceName => "search-hotkey-registration";
 
     bool IHookRegistrationMaintenanceTarget.RegistrationMaintenanceWanted =>
         !_suspendedForRecording &&
         _windowHandle != IntPtr.Zero &&
-        _settingsService.Settings.SearchHotkeyEnabled &&
-        UsesRegisterHotKeyChord(CurrentGesture);
+        _settingsService.Settings.Search.SearchHotkeyEnabled &&
+        UsesRegisterHotKeyChord(CurrentActivation);
 
     bool IHookRegistrationMaintenanceTarget.RegistrationHealthy => IsRegistered;
 
@@ -412,95 +469,104 @@ public sealed class SearchHotkeyService : IDisposable, IHookHealthProbeTarget, I
         }
 
         bool wasRegistered = IsRegistered;
-        // Blocking twin for the same reason as RefreshRegistration: the core's
-        // only await completes synchronously on this path, and the log line
-        // below must observe the post-refresh registration state.
-        RefreshRegistrationCore(quiet: true).GetAwaiter().GetResult();
+        RefreshRegistrationCore(quiet: true, allowWhileSuspended: false).GetAwaiter().GetResult();
         if (IsRegistered != wasRegistered)
         {
             // A silent unregister path (handle lost while disabled) can leave
             // IsRegistered false without an error line; the flip itself is the
             // signal worth the default log level.
             App.Log(
-                $"[SearchHotkey] Heartbeat refreshed gesture={FormatGesture(CurrentGesture)} " +
+                $"[SearchHotkey] Heartbeat refreshed gesture={CurrentGestureText} " +
                 $"registered={IsRegistered}");
+            RegistrationChanged?.Invoke();
         }
         else
         {
             App.LogVerbose(
-                $"[SearchHotkey] Heartbeat refreshed gesture={FormatGesture(CurrentGesture)} " +
+                $"[SearchHotkey] Heartbeat refreshed gesture={CurrentGestureText} " +
                 $"registered={IsRegistered}");
         }
     }
 
     /// <summary>
-    /// True when the gesture rides the plain RegisterHotKey path (the one the
-    /// watchdog heartbeat keeps alive); Alt+Space rides the reserved
-    /// low-level hook that the liveness probe covers instead, and
-    /// Win-modifier/invalid gestures can never register.
+    /// True when the activation rides the plain RegisterHotKey path (the one the
+    /// watchdog heartbeat keeps alive); reserved system chords and modifier-tap
+    /// modes ride the low-level hook that the liveness probe covers instead.
     /// </summary>
+    internal static bool UsesRegisterHotKeyChord(GlobalHotkeyActivation activation)
+    {
+        return GlobalHotkeyService.UsesRegisterHotKeyChord(activation);
+    }
+
     internal static bool UsesRegisterHotKeyChord(GlobalHotkeyGesture gesture)
     {
-        return !gesture.Equals(AltSpaceGesture) &&
-            !gesture.Modifiers.HasFlag(HotkeyModifierKeys.Windows) &&
-            GlobalHotkeyService.IsValidGesture(gesture);
+        return GlobalHotkeyService.UsesRegisterHotKeyChord(
+            GlobalHotkeyActivation.FromChord(gesture));
     }
 
     private IntPtr WindowSubclassProc(IntPtr hWnd, uint message, UIntPtr wParam, IntPtr lParam, UIntPtr uIdSubclass, UIntPtr dwRefData)
     {
         if (message == WmReservedSearchHotkey && _usesReservedHook)
         {
-            long reservedReceivedId = Interlocked.Increment(ref _receivedSequence);
-            // The Alt+Space hook path owns its Alt key-up state and never
-            // injects synthetic modifier releases.
-            if (App.UiDispatcherQueue.TryEnqueue(() =>
-            {
-                _ = InvokeAsync();
-            }))
-            {
-                return IntPtr.Zero;
-            }
-
-            Interlocked.Increment(ref _dispatchFailureSequence);
-            App.Log($"[SearchHotkey] UI dispatch rejected id={reservedReceivedId}");
+            QueueHotkeyInvocation(releaseStandardModifiers: false);
             return IntPtr.Zero;
         }
 
         if (message == GlobalHotkeyService.WmHotkey &&
             wParam.ToUInt32() == SearchHotkeyId)
         {
-            long receivedId = Interlocked.Increment(ref _receivedSequence);
-            // Immediately release all modifier keys to clear any stuck state.
-            // In RDP sessions, the modifier key-up event can be lost or delayed,
-            // leaving the system thinking Alt is still held.  This would cause
-            // every subsequent press of the gesture key (e.g. 'D') to be
-            // intercepted as Alt+D by RegisterHotKey, making the key appear dead.
-            // Deliberately synchronous (callback-isolation exemption, input
-            // family, not window family — see GlobalHotkeyService for the full
-            // rationale): deferring to "before the next input" would release a
-            // combination the user is actively holding.
-            Win32Helper.ReleaseAllModifiers();
-
-            if (App.UiDispatcherQueue.TryEnqueue(() =>
-            {
-                _ = InvokeAsync();
-            }))
-            {
-                return IntPtr.Zero;
-            }
-
-            Interlocked.Increment(ref _dispatchFailureSequence);
-            App.Log($"[SearchHotkey] UI dispatch rejected id={receivedId}");
+            QueueHotkeyInvocation(releaseStandardModifiers: true);
             return IntPtr.Zero;
         }
 
         return Win32Helper.DefSubclassProc(hWnd, message, wParam, lParam);
     }
 
+    private void QueueHotkeyInvocation(bool releaseStandardModifiers)
+    {
+        long receivedId = Interlocked.Increment(ref _receivedSequence);
+        GlobalHotkeyActivation currentActivation = CurrentActivation;
+
+        if (currentActivation.Kind == HotkeyActivationKind.DoubleTap &&
+            !currentActivation.IsModifierOnlyDoubleTap &&
+            !currentActivation.IsStandaloneSpaceDoubleTap &&
+            !_doubleTapChordGate.RecordPressAndShouldTrigger(currentActivation.Gesture, Environment.TickCount64))
+        {
+            return;
+        }
+
+        if (releaseStandardModifiers)
+        {
+            // Clear Ctrl/Alt/Shift states that can become stuck in RDP.
+            // Deliberately synchronous (callback-isolation exemption, input
+            // family, not window family — see GlobalHotkeyService for the full
+            // rationale): deferring to "before the next input" would release a
+            // combination the user is actively holding.
+            Win32Helper.ReleaseAllModifiers();
+        }
+
+        if (App.UiDispatcherQueue.TryEnqueue(() =>
+        {
+            _ = InvokeAsync();
+        }))
+        {
+            return;
+        }
+
+        Interlocked.Increment(ref _dispatchFailureSequence);
+        App.Log($"[SearchHotkey] UI dispatch rejected id={receivedId}");
+    }
+
     private async Task InvokeAsync()
     {
         if (_isInvoking)
         {
+            // Deep review R15 (F6 audit): dropping a concurrent press broke
+            // the toggle semantic — a quick double-tap (show then hide) had
+            // its second half silently swallowed while the first invoke was
+            // still in flight across its await yield. Coalesce instead: one
+            // pending re-run max, drained when the current invoke completes.
+            _pendingInvoke = true;
             return;
         }
 
@@ -509,7 +575,12 @@ public sealed class SearchHotkeyService : IDisposable, IHookHealthProbeTarget, I
         App.Log($"[SearchHotkey] Triggered id={invocationId}");
         try
         {
-            await _invokeAsync();
+            do
+            {
+                _pendingInvoke = false;
+                await _invokeAsync();
+            }
+            while (_pendingInvoke);
         }
         catch (Exception ex)
         {
@@ -523,6 +594,8 @@ public sealed class SearchHotkeyService : IDisposable, IHookHealthProbeTarget, I
 
     private void Unregister()
     {
+        _doubleTapChordGate.Reset();
+
         if (_usesReservedHook || _reservedHotkeyHook.IsActive)
         {
             try
@@ -580,12 +653,22 @@ public sealed class SearchHotkeyService : IDisposable, IHookHealthProbeTarget, I
             value |= ModShift;
         }
 
+        if (modifiers.HasFlag(HotkeyModifierKeys.Windows))
+        {
+            value |= ModWin;
+        }
+
         return value;
     }
 
     private static string FormatGesture(GlobalHotkeyGesture gesture)
     {
         var parts = new List<string>();
+        if (gesture.Modifiers.HasFlag(HotkeyModifierKeys.Windows))
+        {
+            parts.Add("Win");
+        }
+
         if (gesture.Modifiers.HasFlag(HotkeyModifierKeys.Control))
         {
             parts.Add("Ctrl");

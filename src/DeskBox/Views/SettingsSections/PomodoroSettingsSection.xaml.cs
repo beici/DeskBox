@@ -1,3 +1,5 @@
+using DeskBox.Contracts;
+using System.Text.Json;
 using DeskBox.Models;
 using DeskBox.Services;
 using Microsoft.UI.Xaml;
@@ -6,16 +8,22 @@ using Microsoft.UI.Xaml.Controls;
 
 namespace DeskBox.Views.SettingsSections;
 
-/// <summary>
-/// 番茄钟的全局节奏设置。数值写入 data/pomodoro/settings.json 的
-/// per-kind 存储,并由与计时状态机一致的钳制范围限制合法值
-/// (bupocc 原版走 AppSettings + PomodoroSettingsPolicy,这里按
-/// MusicSettingsStore 先例改为独立小存储,不触碰冻结的设置 schema)。
-/// </summary>
+/// <summary>Edits a draft; the main process owns durable per-feature settings.</summary>
 public sealed partial class PomodoroSettingsSection : UserControl
 {
-    private readonly PomodoroSettingsStore _settingsStore = new();
-    private bool _isLoading;
+    private ISettingsFeatureStoreActions? _featureStores;
+    private LocalizationService? _localization;
+    private PomodoroWidgetSettings _draft = new();
+    private readonly SemaphoreSlim _saveGate = new(1, 1);
+    private bool _isLoading = true;
+    private bool _isDirty;
+    private long _editVersion;
+
+    public void Configure(ISettingsFeatureStoreActions featureStores, LocalizationService localization)
+    {
+        _featureStores = featureStores;
+        _localization = localization;
+    }
 
     public PomodoroSettingsSection()
     {
@@ -24,7 +32,7 @@ public sealed partial class PomodoroSettingsSection : UserControl
         Loaded += OnLoaded;
     }
 
-    private LocalizationService Localization => App.Current.LocalizationService;
+    private LocalizationService Localization => _localization ?? App.Current.LocalizationService;
 
     private void OnLoaded(object sender, RoutedEventArgs e)
     {
@@ -46,9 +54,32 @@ public sealed partial class PomodoroSettingsSection : UserControl
     /// <summary>
     /// 重新读取当前设置,并同步页面中的数值、摘要与无障碍文本。
     /// </summary>
-    public void RefreshFromSettings()
+    public void RefreshFromSettings() => _ = RefreshFromSettingsAsync();
+
+    private async Task RefreshFromSettingsAsync()
     {
-        PomodoroWidgetSettings settings = _settingsStore.Load();
+        if (_featureStores is null) return;
+        try
+        {
+            if (!_isDirty)
+            {
+                long version = _editVersion;
+                string json = await _featureStores.GetSnapshotAsync("pomodoro");
+                if (_isDirty || version != _editVersion) return;
+                _draft = JsonSerializer.Deserialize(json, PomodoroSettingsJsonContext.Default.Settings) ?? new();
+            }
+            ApplyDraftToControls();
+        }
+        catch (Exception ex)
+        {
+            App.Log($"[PomodoroSettings] Refresh failed: {ex}");
+            PersistenceStatus.IsOpen = true;
+        }
+    }
+
+    private void ApplyDraftToControls()
+    {
+        PomodoroWidgetSettings settings = _draft;
         _isLoading = true;
         try
         {
@@ -77,6 +108,8 @@ public sealed partial class PomodoroSettingsSection : UserControl
 
     private void RefreshLocalizedContent()
     {
+        PersistenceStatus.Title = Localization.T("Settings.Persistence.SaveFailedTitle");
+        PersistenceStatus.Message = Localization.T("Settings.Persistence.SaveFailedBody");
         AutomationProperties.SetName(
             RoundCountNumberBox,
             Localization.T("Settings.Pomodoro.RoundCount.Title"));
@@ -114,7 +147,7 @@ public sealed partial class PomodoroSettingsSection : UserControl
             CompletionNotificationToggle,
             Localization.T("Settings.Pomodoro.CompletionNotification.Description"));
 
-        PomodoroWidgetSettings settings = _settingsStore.Load();
+        PomodoroWidgetSettings settings = _draft;
         ScheduleSummaryText.Text = Localization.Format(
             "Settings.Pomodoro.Summary",
             PomodoroSettingsStore.NormalizeFocusMinutes(settings.FocusMinutes),
@@ -129,52 +162,52 @@ public sealed partial class PomodoroSettingsSection : UserControl
         NumberBox sender,
         NumberBoxValueChangedEventArgs args)
     {
-        PomodoroWidgetSettings settings = _settingsStore.Load();
+        PomodoroWidgetSettings settings = _draft;
         CommitValue(
             sender,
             args.NewValue,
             settings.RoundCount,
             PomodoroSettingsStore.NormalizeRoundCount,
-            value => _settingsStore.Update(s => s.RoundCount = value));
+            value => UpdateDraft(s => s.RoundCount = value));
     }
 
     private void FocusMinutesNumberBox_ValueChanged(
         NumberBox sender,
         NumberBoxValueChangedEventArgs args)
     {
-        PomodoroWidgetSettings settings = _settingsStore.Load();
+        PomodoroWidgetSettings settings = _draft;
         CommitValue(
             sender,
             args.NewValue,
             settings.FocusMinutes,
             PomodoroSettingsStore.NormalizeFocusMinutes,
-            value => _settingsStore.Update(s => s.FocusMinutes = value));
+            value => UpdateDraft(s => s.FocusMinutes = value));
     }
 
     private void ShortBreakMinutesNumberBox_ValueChanged(
         NumberBox sender,
         NumberBoxValueChangedEventArgs args)
     {
-        PomodoroWidgetSettings settings = _settingsStore.Load();
+        PomodoroWidgetSettings settings = _draft;
         CommitValue(
             sender,
             args.NewValue,
             settings.ShortBreakMinutes,
             PomodoroSettingsStore.NormalizeShortBreakMinutes,
-            value => _settingsStore.Update(s => s.ShortBreakMinutes = value));
+            value => UpdateDraft(s => s.ShortBreakMinutes = value));
     }
 
     private void LongBreakMinutesNumberBox_ValueChanged(
         NumberBox sender,
         NumberBoxValueChangedEventArgs args)
     {
-        PomodoroWidgetSettings settings = _settingsStore.Load();
+        PomodoroWidgetSettings settings = _draft;
         CommitValue(
             sender,
             args.NewValue,
             settings.LongBreakMinutes,
             PomodoroSettingsStore.NormalizeLongBreakMinutes,
-            value => _settingsStore.Update(s => s.LongBreakMinutes = value));
+            value => UpdateDraft(s => s.LongBreakMinutes = value));
     }
 
     private void CompletionSoundToggle_Toggled(
@@ -186,13 +219,13 @@ public sealed partial class PomodoroSettingsSection : UserControl
             return;
         }
 
-        PomodoroWidgetSettings settings = _settingsStore.Load();
+        PomodoroWidgetSettings settings = _draft;
         if (settings.CompletionSoundEnabled == CompletionSoundToggle.IsOn)
         {
             return;
         }
 
-        _settingsStore.Update(s => s.CompletionSoundEnabled = CompletionSoundToggle.IsOn);
+        UpdateDraft(s => s.CompletionSoundEnabled = CompletionSoundToggle.IsOn);
     }
 
     private void CompletionNotificationToggle_Toggled(
@@ -204,14 +237,14 @@ public sealed partial class PomodoroSettingsSection : UserControl
             return;
         }
 
-        PomodoroWidgetSettings settings = _settingsStore.Load();
+        PomodoroWidgetSettings settings = _draft;
         if (settings.CompletionNotificationEnabled ==
             CompletionNotificationToggle.IsOn)
         {
             return;
         }
 
-        _settingsStore.Update(
+        UpdateDraft(
             s => s.CompletionNotificationEnabled = CompletionNotificationToggle.IsOn);
     }
 
@@ -254,4 +287,33 @@ public sealed partial class PomodoroSettingsSection : UserControl
 
         RefreshLocalizedContent();
     }
+    private void UpdateDraft(Action<PomodoroWidgetSettings> update)
+    {
+        update(_draft);
+        _isDirty = true;
+        _editVersion++;
+        RefreshLocalizedContent();
+        _ = SaveDraftAsync();
+    }
+
+    private async Task SaveDraftAsync()
+    {
+        await _saveGate.WaitAsync();
+        try
+        {
+            if (!_isDirty || _featureStores is null) return;
+            long version = _editVersion;
+            string json = JsonSerializer.Serialize(_draft, PomodoroSettingsJsonContext.Default.Settings);
+            bool saved = await _featureStores.SaveSnapshotAsync("pomodoro", json);
+            if (saved && version == _editVersion) _isDirty = false;
+            PersistenceStatus.IsOpen = !saved;
+        }
+        catch (Exception ex)
+        {
+            App.Log($"[PomodoroSettings] Save failed; draft retained: {ex}");
+            PersistenceStatus.IsOpen = true;
+        }
+        finally { _saveGate.Release(); }
+    }
+
 }

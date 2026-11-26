@@ -1,4 +1,7 @@
 <Project>
+  <PropertyGroup>
+    <NuGetLockFilePath Condition="'$(PublishAot)' == 'true'">$(MSBuildProjectDirectory)\packages.aot.lock.json</NuGetLockFilePath>
+  </PropertyGroup>
   <ItemGroup Condition="'$(PublishAot)' == 'true'">
     <KnownILCompilerPack Update="Microsoft.DotNet.ILCompiler">
       <ILCompilerPackVersion Condition="'%(KnownILCompilerPack.TargetFramework)' == 'net10.0'">$(DeskBoxAotRuntimeVersion)</ILCompilerPackVersion>

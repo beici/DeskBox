@@ -1,6 +1,8 @@
+using System.Collections.Concurrent;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
-using System.Collections.Concurrent;
 using DeskBox.Models;
 
 namespace DeskBox.Services;
@@ -29,10 +31,29 @@ public sealed class GlanceWidgetStore
 
     internal static int CachedWidgetStoreCount => WidgetStores.Count;
 
+    private readonly record struct FileStamp(
+        bool Exists,
+        DateTime LastWriteTimeUtc,
+        long Length);
+
     private readonly SemaphoreSlim _gate = new(1, 1);
+    private readonly string _widgetId;
     private readonly string _storePath;
     private readonly string? _legacyStorePath;
     private GlanceWidgetData? _cached;
+    private FileStamp _cachedStamp;
+
+    /// <summary>
+    /// Settings-host relay (batch R8): in the two-process world the settings
+    /// section runs in the host process, but this store's live Changed
+    /// listeners (the desktop Glance widgets) and the store file both belong
+    /// to the MAIN process. When set (settings-host boot only), SaveAsync
+    /// forwards the serialized data over the settings IPC pipe instead of
+    /// writing disk — the main process stays the sole writer and its store
+    /// instance raises Changed so open widgets update live. Null in the main
+    /// process and the in-process settings harness: direct disk semantics.
+    /// </summary>
+    public static Func<string, string, Task>? SaveRelay { get; set; }
 
     public GlanceWidgetStore()
         : this(Path.Combine(DeskBoxDataPathService.Current.DataDirectory, "glance"))
@@ -40,22 +61,24 @@ public sealed class GlanceWidgetStore
     }
 
     internal GlanceWidgetStore(string dataDirectory)
-        : this(Path.Combine(dataDirectory, "glance.json"), legacyStorePath: null, exactPath: true)
+        : this(string.Empty, Path.Combine(dataDirectory, "glance.json"), legacyStorePath: null, exactPath: true)
     {
     }
 
     internal GlanceWidgetStore(string dataDirectory, string widgetId)
         : this(
+            widgetId,
             Path.Combine(dataDirectory, $"{GetSafeWidgetFileName(widgetId)}.json"),
             legacyStorePath: null,
             exactPath: true)
     {
     }
 
-    private GlanceWidgetStore(string storePath, string? legacyStorePath, bool exactPath)
+    private GlanceWidgetStore(string widgetId, string storePath, string? legacyStorePath, bool exactPath)
     {
         _ = exactPath;
         Directory.CreateDirectory(Path.GetDirectoryName(storePath)!);
+        _widgetId = widgetId;
         _storePath = storePath;
         _legacyStorePath = legacyStorePath;
     }
@@ -73,6 +96,7 @@ public sealed class GlanceWidgetStore
                     DeskBoxDataPathService.Current.DataDirectory,
                     "glance");
                 return new GlanceWidgetStore(
+                    id,
                     Path.Combine(
                         glanceDirectory,
                         "widgets",
@@ -84,19 +108,36 @@ public sealed class GlanceWidgetStore
 
     public event EventHandler? Changed;
 
+    private bool _hasUnparseableFutureSchema;
+
+    private GlanceWidgetData DeserializeGlanceDocument(string json)
+    {
+        GlanceWidgetData data = ResilientJsonStore.DeserializeWithFutureSchemaFallback(
+            _storePath,
+            json,
+            GlanceWidgetData.CurrentVersion,
+            raw => JsonSerializer.Deserialize(raw, GlancePreferencesJsonContext.Default.Preferences),
+            static d => d.Version,
+            Normalize,
+            static ver => new GlanceWidgetData { Version = ver },
+            out bool unparseable);
+        _hasUnparseableFutureSchema = unparseable;
+        return data;
+    }
+
     public async Task<GlanceWidgetData> LoadAsync()
     {
         await _gate.WaitAsync();
         try
         {
             await MigrateLegacyStoreIfNeededLockedAsync();
+            InvalidateCacheIfStaleLocked();
             _cached ??= await ResilientJsonStore.LoadAsync(
                 _storePath,
-                json => Normalize(JsonSerializer.Deserialize(
-                    json,
-                    GlancePreferencesJsonContext.Default.Preferences)),
+                DeserializeGlanceDocument,
                 () => new GlanceWidgetData(),
                 nameof(GlanceWidgetStore));
+            _cachedStamp = ReadFileStamp(_storePath);
             return Clone(_cached);
         }
         finally
@@ -108,10 +149,84 @@ public sealed class GlanceWidgetStore
     public async Task SaveAsync(GlanceWidgetData data)
     {
         ArgumentNullException.ThrowIfNull(data);
+        if (SaveRelay is { } relay && _widgetId.Length > 0)
+        {
+            GlanceWidgetData? previousCache;
+            FileStamp previousStamp;
+            GlanceWidgetData nextCache;
+            await _gate.WaitAsync();
+            try
+            {
+                // Keep this instance's cache in step for local re-reads; the
+                // authoritative normalize + persist + Changed happen in the
+                // MAIN process, whose store owns the file.
+                previousCache = _cached;
+                previousStamp = _cachedStamp;
+                nextCache = Normalize(Clone(data));
+                _cached = nextCache;
+            }
+            finally
+            {
+                _gate.Release();
+            }
+
+            try
+            {
+                await relay(
+                    _widgetId,
+                    JsonSerializer.Serialize(data, GlancePreferencesJsonContext.Default.Preferences));
+                await _gate.WaitAsync();
+                try
+                {
+                    if (ReferenceEquals(_cached, nextCache))
+                    {
+                        _cachedStamp = ReadFileStamp(_storePath);
+                    }
+                }
+                finally
+                {
+                    _gate.Release();
+                }
+            }
+            catch
+            {
+                // The authoritative save never landed in the MAIN process:
+                // roll this cache back so local re-reads tell the truth
+                // instead of a fabricated success (batch R9).
+                await _gate.WaitAsync();
+                try
+                {
+                    if (ReferenceEquals(_cached, nextCache))
+                    {
+                        _cached = previousCache;
+                        _cachedStamp = previousStamp;
+                    }
+                }
+                finally
+                {
+                    _gate.Release();
+                }
+
+                throw;
+            }
+
+            return;
+        }
+
         await _gate.WaitAsync();
         try
         {
+            await MigrateLegacyStoreIfNeededLockedAsync();
+            InvalidateCacheIfStaleLocked();
+            _cached ??= await ResilientJsonStore.LoadAsync(
+                _storePath,
+                DeserializeGlanceDocument,
+                () => new GlanceWidgetData(),
+                nameof(GlanceWidgetStore));
+            EnsureWritable(data.Version);
+
             _cached = Normalize(Clone(data));
+            _cached.Version = GlanceWidgetData.CurrentVersion;
             await PersistLockedAsync();
         }
         finally
@@ -129,15 +244,17 @@ public sealed class GlanceWidgetStore
         try
         {
             await MigrateLegacyStoreIfNeededLockedAsync();
+            InvalidateCacheIfStaleLocked();
             _cached ??= await ResilientJsonStore.LoadAsync(
                 _storePath,
-                json => Normalize(JsonSerializer.Deserialize(
-                    json,
-                    GlancePreferencesJsonContext.Default.Preferences)),
+                DeserializeGlanceDocument,
                 () => new GlanceWidgetData(),
                 nameof(GlanceWidgetStore));
+            EnsureWritable(_cached.Version);
+
             update(_cached);
             _cached = Normalize(_cached);
+            _cached.Version = GlanceWidgetData.CurrentVersion;
             await PersistLockedAsync();
         }
         finally
@@ -167,12 +284,36 @@ public sealed class GlanceWidgetStore
         try
         {
             _cached = null;
+            _cachedStamp = default;
             TryDeleteFile(_storePath);
             TryDeleteFile(ResilientJsonStore.GetBackupPath(_storePath));
         }
         finally
         {
             _gate.Release();
+        }
+    }
+
+    private void InvalidateCacheIfStaleLocked()
+    {
+        if (_cached is not null && ReadFileStamp(_storePath) != _cachedStamp)
+        {
+            _cached = null;
+        }
+    }
+
+    private static FileStamp ReadFileStamp(string path)
+    {
+        try
+        {
+            var info = new FileInfo(path);
+            return info.Exists
+                ? new FileStamp(true, info.LastWriteTimeUtc, info.Length)
+                : default;
+        }
+        catch
+        {
+            return default;
         }
     }
 
@@ -188,15 +329,7 @@ public sealed class GlanceWidgetStore
         try
         {
             string legacyJson = await File.ReadAllTextAsync(_legacyStorePath);
-            GlanceWidgetData migrated = Normalize(
-                JsonSerializer.Deserialize(
-                    legacyJson,
-                    GlancePreferencesJsonContext.Default.Preferences));
-            await ResilientJsonStore.SaveAsync(
-                _storePath,
-                JsonSerializer.Serialize(
-                    migrated,
-                    GlancePreferencesJsonContext.Default.Preferences));
+            await ResilientJsonStore.SaveAsync(_storePath, legacyJson);
             TryDeleteFile(_legacyStorePath);
             TryDeleteFile(ResilientJsonStore.GetBackupPath(_legacyStorePath));
             App.Log($"[GlanceWidgetStore] Migrated legacy preferences to '{_storePath}'.");
@@ -207,21 +340,47 @@ public sealed class GlanceWidgetStore
         }
     }
 
+    private void EnsureWritable(int incomingVersion)
+    {
+        if (_hasUnparseableFutureSchema ||
+            incomingVersion > GlanceWidgetData.CurrentVersion ||
+            _cached?.Version > GlanceWidgetData.CurrentVersion ||
+            ResilientJsonStore.HasFutureSchemaOnDisk(
+                _storePath, GlanceWidgetData.CurrentVersion, out _))
+        {
+            throw new InvalidOperationException(
+                "Glance preferences were created by a newer version and cannot be overwritten.");
+        }
+    }
+
     private async Task PersistLockedAsync()
     {
         string json = JsonSerializer.Serialize(
             _cached,
             GlancePreferencesJsonContext.Default.Preferences);
         await ResilientJsonStore.SaveAsync(_storePath, json);
+        _cachedStamp = ReadFileStamp(_storePath);
     }
 
     private static GlanceWidgetData Normalize(GlanceWidgetData? data)
     {
         data ??= new GlanceWidgetData();
-        // R21-S8-02: keep a newer on-disk version instead of writing it back
-        // down, otherwise a restore from a newer build drops unknown fields and
-        // blocks the later upgrade from migrating them.
-        data.Version = Math.Max(GlanceWidgetData.CurrentVersion, data.Version);
+        data.Layout = Enum.IsDefined(data.Layout) ? data.Layout : GlanceLayoutMode.Centered;
+        if (GlanceWidgetSettingsPolicy.ShouldAdoptLegacyLayout(data))
+        {
+            // v10 and earlier expressed the presentation through Layout (+
+            // ShowCalendar); derive the authoritative Style once.
+            GlanceWidgetSettingsPolicy.MigrateLegacyStyle(data);
+        }
+
+        data.Style = Enum.IsDefined(data.Style) ? data.Style : GlanceStyle.PhotoClock;
+        data.PhotoClockAlignment = Enum.IsDefined(data.PhotoClockAlignment)
+            ? data.PhotoClockAlignment
+            : GlancePhotoClockAlignment.Center;
+        // Keep the legacy mirrors coherent so an older build reading this
+        // document still renders a sensible layout.
+        GlanceWidgetSettingsPolicy.SyncLegacyMirrors(data);
+        data.Version = Math.Max(data.Version, GlanceWidgetData.CurrentVersion);
         data.LocalImagePaths ??= [];
         data.LocalImagePaths = data.LocalImagePaths
             .Where(path => !string.IsNullOrWhiteSpace(path))
@@ -231,6 +390,10 @@ public sealed class GlanceWidgetStore
         data.LocalFolderPath = string.IsNullOrWhiteSpace(data.LocalFolderPath)
             ? null
             : data.LocalFolderPath.Trim();
+        if (!data.ShowTime)
+        {
+            data.ShowSeconds = false;
+        }
         if (!data.ShowDate)
         {
             data.ShowYear = false;
@@ -262,7 +425,6 @@ public sealed class GlanceWidgetStore
         data.TimeFormat = Enum.IsDefined(data.TimeFormat)
             ? data.TimeFormat
             : GlanceTimeFormatMode.FollowSystem;
-        data.Layout = Enum.IsDefined(data.Layout) ? data.Layout : GlanceLayoutMode.Centered;
         data.BackgroundSource = Enum.IsDefined(data.BackgroundSource)
             ? data.BackgroundSource
             : GlanceBackgroundSource.Bing;
@@ -300,13 +462,54 @@ public sealed class GlanceWidgetStore
                new GlanceWidgetData();
     }
 
-    private static string GetSafeWidgetFileName(string widgetId)
+    internal static string GetSafeWidgetFileName(string widgetId)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(widgetId);
-        char[] invalidCharacters = Path.GetInvalidFileNameChars();
-        return new string(widgetId.Trim()
-            .Select(character => invalidCharacters.Contains(character) ? '_' : character)
-            .ToArray());
+        const int MaxFileNameLength = 96;
+        string trimmed = widgetId.Trim();
+        var builder = new StringBuilder(Math.Min(trimmed.Length, MaxFileNameLength + 8));
+        foreach (char ch in trimmed)
+        {
+            builder.Append((char.IsAsciiLetterOrDigit(ch) || ch is '.' or '_' or '-') ? ch : '_');
+        }
+
+        string sanitized = builder.ToString().Trim('.', ' ');
+        if (sanitized.Length > MaxFileNameLength)
+        {
+            sanitized = sanitized[..MaxFileNameLength].Trim('.', ' ');
+        }
+
+        if (sanitized.Length == 0 ||
+            sanitized is "." or ".." ||
+            IsWindowsReservedDeviceFileName(sanitized))
+        {
+            return "invalid_" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(widgetId)))[..16];
+        }
+
+        return sanitized;
+    }
+
+    private static bool IsWindowsReservedDeviceFileName(string fileName)
+    {
+        int dotIndex = fileName.IndexOf('.');
+        ReadOnlySpan<char> stem = (dotIndex >= 0 ? fileName.AsSpan(0, dotIndex) : fileName.AsSpan()).Trim();
+        if (stem.Equals("CON", StringComparison.OrdinalIgnoreCase) ||
+            stem.Equals("PRN", StringComparison.OrdinalIgnoreCase) ||
+            stem.Equals("AUX", StringComparison.OrdinalIgnoreCase) ||
+            stem.Equals("NUL", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (stem.Length == 4 &&
+            (stem.StartsWith("COM", StringComparison.OrdinalIgnoreCase) ||
+             stem.StartsWith("LPT", StringComparison.OrdinalIgnoreCase)) &&
+            stem[3] is >= '0' and <= '9')
+        {
+            return true;
+        }
+
+        return false;
     }
 
     private static void TryDeleteFile(string path)

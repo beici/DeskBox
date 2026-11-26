@@ -10,6 +10,13 @@ using Microsoft.Win32.SafeHandles;
 
 namespace DeskBox.Platform;
 
+internal enum ShellLaunchOutcome
+{
+    Launched,
+    UserCancelled,
+    Failed
+}
+
 /// <summary>
 /// P/Invoke helpers for Win32 window management and shell operations.
 /// </summary>
@@ -26,8 +33,7 @@ public static partial class Win32Helper
     public const int QueryUserNotificationStateRunningD3dFullScreen = 3;
     public const int QueryUserNotificationStatePresentationMode = 4;
 
-    [DllImport("shell32.dll", SetLastError = false)]
-    private static extern int SHQueryUserNotificationState(out int state);
+
 
     /// <summary>
     /// True while a fullscreen-exclusive app (game) or presentation mode owns
@@ -56,15 +62,7 @@ public static partial class Win32Helper
     private const uint OpenExisting = 3;
     private const uint FileFlagBackupSemantics = 0x02000000;
 
-    [DllImport("dcomp.dll")]
-    private static extern int DCompositionBoostCompositorClock(
-        [MarshalAs(UnmanagedType.Bool)] bool enable);
 
-    [DllImport("winmm.dll", EntryPoint = "timeBeginPeriod")]
-    private static extern uint TimeBeginPeriod(uint periodMilliseconds);
-
-    [DllImport("winmm.dll", EntryPoint = "timeEndPeriod")]
-    private static extern uint TimeEndPeriod(uint periodMilliseconds);
 
     // ── shell: system event sound aliases (winmm) ──
 
@@ -107,8 +105,15 @@ public static partial class Win32Helper
     /// cadence while a short interactive animation is in progress. This is a
     /// best-effort Windows capability and safely falls back on older systems.
     /// </summary>
+    private static int s_compositorClockBoostUnavailable;
+
     public static bool TrySetCompositorClockBoost(bool enabled)
     {
+        if (Volatile.Read(ref s_compositorClockBoostUnavailable) != 0)
+        {
+            return false;
+        }
+
         try
         {
             return DCompositionBoostCompositorClock(enabled) >= 0;
@@ -116,6 +121,7 @@ public static partial class Win32Helper
         catch (Exception ex) when (
             ex is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException)
         {
+            Volatile.Write(ref s_compositorClockBoostUnavailable, 1);
             return false;
         }
     }
@@ -137,8 +143,8 @@ public static partial class Win32Helper
         }
     }
 
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern SafeFileHandle CreateFileForFinalPath(
+    [LibraryImport("kernel32.dll", EntryPoint = "CreateFileW", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+    private static partial SafeFileHandle CreateFileForFinalPath(
         string lpFileName,
         uint dwDesiredAccess,
         uint dwShareMode,
@@ -147,19 +153,20 @@ public static partial class Win32Helper
         uint dwFlagsAndAttributes,
         IntPtr hTemplateFile);
 
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern uint GetFinalPathNameByHandle(
+    [LibraryImport("kernel32.dll", EntryPoint = "GetFinalPathNameByHandleW", SetLastError = true)]
+    private static unsafe partial uint GetFinalPathNameByHandle(
         SafeFileHandle hFile,
-        StringBuilder lpszFilePath,
+        char* lpszFilePath,
         uint cchFilePath,
         uint dwFlags);
 
     /// <summary>
     /// Resolves a file or directory through the Windows object manager. This
-    /// collapses junctions, symbolic links, SUBST drives and UNC aliases into
-    /// the same final volume identity where Windows can open the path.
+    /// collapses junctions, symbolic links, SUBST drives, MSIX LocalCache VFS
+    /// redirects, and UNC aliases into the same final volume identity where
+    /// out-of-package Win32 processes (such as explorer.exe) can open the path.
     /// </summary>
-    public static bool TryGetFinalPath(string path, out string finalPath)
+    public static unsafe bool TryGetFinalPath(string path, out string finalPath)
     {
         finalPath = string.Empty;
         if (string.IsNullOrWhiteSpace(path))
@@ -170,7 +177,7 @@ public static partial class Win32Helper
         try
         {
             using SafeFileHandle handle = CreateFileForFinalPath(
-                path,
+                StorageMigrationNativeMethods.Extended(path),
                 dwDesiredAccess: 0,
                 FileShareRead | FileShareWrite | FileShareDelete,
                 IntPtr.Zero,
@@ -182,17 +189,11 @@ public static partial class Win32Helper
                 return false;
             }
 
-            var buffer = new StringBuilder(512);
-            uint length = GetFinalPathNameByHandle(handle, buffer, (uint)buffer.Capacity, 0);
-            if (length == 0)
+            char[] buffer = new char[512];
+            uint length;
+            fixed (char* ptr = buffer)
             {
-                return false;
-            }
-
-            if (length >= buffer.Capacity)
-            {
-                buffer = new StringBuilder((int)length + 1);
-                length = GetFinalPathNameByHandle(handle, buffer, (uint)buffer.Capacity, 0);
+                length = GetFinalPathNameByHandle(handle, ptr, (uint)buffer.Length, 0);
             }
 
             if (length == 0)
@@ -200,7 +201,21 @@ public static partial class Win32Helper
                 return false;
             }
 
-            finalPath = NormalizeFinalPath(buffer.ToString());
+            if (length >= buffer.Length)
+            {
+                buffer = new char[(int)length + 1];
+                fixed (char* ptr = buffer)
+                {
+                    length = GetFinalPathNameByHandle(handle, ptr, (uint)buffer.Length, 0);
+                }
+            }
+
+            if (length == 0 || length >= buffer.Length)
+            {
+                return false;
+            }
+
+            finalPath = NormalizeFinalPath(new string(buffer, 0, (int)length));
             return !string.IsNullOrWhiteSpace(finalPath);
         }
         catch (Exception ex) when (
@@ -278,7 +293,7 @@ public static partial class Win32Helper
             CallbackDepth.RecordWindowOperation();
         }
 
-        return SetWindowPosNative(hWnd, hWndInsertAfter, X, Y, cx, cy, uFlags);
+        return SetWindowPosWithAuthorizationScope(hWnd, hWndInsertAfter, X, Y, cx, cy, uFlags);
     }
 
     // ── DeferWindowPos: atomic multi-window position batch ──────────
@@ -313,7 +328,7 @@ public static partial class Win32Helper
             CallbackDepth.RecordWindowOperation();
         }
 
-        return EndDeferWindowPosNative(hWinPosInfo);
+        return EndDeferWindowPosWithAuthorizationScope(hWinPosInfo);
     }
 
     [LibraryImport("user32.dll", EntryPoint = "ShowWindow", SetLastError = true)]
@@ -329,7 +344,7 @@ public static partial class Win32Helper
             CallbackDepth.RecordWindowOperation();
         }
 
-        return ShowWindowNative(hWnd, nCmdShow);
+        return ShowWindowWithAuthorizationScope(hWnd, nCmdShow);
     }
 
     [LibraryImport("user32.dll")]
@@ -368,6 +383,7 @@ public static partial class Win32Helper
     [return: MarshalAs(UnmanagedType.Bool)]
     public static partial bool UnhookWinEvent(IntPtr hWinEventHook);
 
+    [return: MarshalAs(UnmanagedType.Bool)]
     public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
 
     [LibraryImport("user32.dll")]
@@ -383,12 +399,6 @@ public static partial class Win32Helper
 
     [LibraryImport("user32.dll")]
     public static partial uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
-
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
-
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    public static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
 
     [LibraryImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -485,6 +495,9 @@ public static partial class Win32Helper
         return processId == (uint)Environment.ProcessId;
     }
 
+    [LibraryImport("user32.dll", EntryPoint = "FindWindowW", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+    public static partial IntPtr FindWindow(string? lpClassName, string? lpWindowName);
+
     [LibraryImport("user32.dll", EntryPoint = "FindWindowExW", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
     public static partial IntPtr FindWindowEx(IntPtr hWndParent, IntPtr hWndChildAfter, string? lpszClass, string? lpszWindow);
 
@@ -560,8 +573,7 @@ public static partial class Win32Helper
     [LibraryImport("user32.dll", EntryPoint = "GetWindowLongW")]
     public static partial int GetWindowLong(IntPtr hWnd, int nIndex);
 
-    [LibraryImport("user32.dll", EntryPoint = "SetWindowLongW")]
-    public static partial int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong);
+    // Tracked SetWindowLong wrapper lives in Win32Helper.InteropModernization.cs.
 
     [LibraryImport("user32.dll", EntryPoint = "GetWindowLongPtrW", SetLastError = true)]
     public static partial IntPtr GetWindowLongPtr(IntPtr hWnd, int nIndex);
@@ -609,39 +621,74 @@ public static partial class Win32Helper
     [LibraryImport("shell32.dll")]
     public static partial void DragAcceptFiles(IntPtr hWnd, [MarshalAs(UnmanagedType.Bool)] bool accept);
 
-    [DllImport("shell32.dll", EntryPoint = "DragQueryFileW", CharSet = CharSet.Unicode)]
-    public static extern uint DragQueryFile(IntPtr hDrop, uint fileIndex, StringBuilder? fileName, uint bufferSize);
+
 
     [LibraryImport("shell32.dll")]
     public static partial void DragFinish(IntPtr hDrop);
 
+    [LibraryImport("shell32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool DragQueryPoint(IntPtr hDrop, out POINT lppt);
+
     public static void AllowShellDragDropMessages(IntPtr hWnd)
     {
-        AllowWindowMessage(hWnd, WM_DROPFILES, "WM_DROPFILES");
-        AllowWindowMessage(hWnd, WM_COPYDATA, "WM_COPYDATA");
-        AllowWindowMessage(hWnd, WM_COPYGLOBALDATA, "WM_COPYGLOBALDATA");
+        AllowShellDragDropMessageFilterOnly(hWnd);
         DragAcceptFiles(hWnd, true);
     }
 
-    public static IReadOnlyList<string> GetDroppedFilePaths(IntPtr hDrop)
+    public static void AllowShellDragDropMessageFilterOnly(IntPtr hWnd)
     {
+        if (hWnd == IntPtr.Zero)
+        {
+            return;
+        }
+
+        AllowWindowMessage(hWnd, WM_DROPFILES, "WM_DROPFILES");
+        AllowWindowMessage(hWnd, WM_COPYDATA, "WM_COPYDATA");
+        AllowWindowMessage(hWnd, WM_COPYGLOBALDATA, "WM_COPYGLOBALDATA");
+    }
+
+    public static IReadOnlyList<string> GetDroppedFilePaths(IntPtr hDrop) =>
+        GetDroppedFilePathsAndScreenPoint(
+            hDrop,
+            IntPtr.Zero,
+            out _,
+            out _);
+
+    public static IReadOnlyList<string> GetDroppedFilePathsAndScreenPoint(
+        IntPtr hDrop,
+        IntPtr windowHandle,
+        out int? screenX,
+        out int? screenY)
+    {
+        screenX = null;
+        screenY = null;
         var paths = new List<string>();
         try
         {
-            uint count = DragQueryFile(hDrop, 0xFFFFFFFF, null, 0);
+            if (windowHandle != IntPtr.Zero)
+            {
+                _ = DragQueryPoint(hDrop, out POINT clientDropPoint);
+                if (ClientToScreen(windowHandle, ref clientDropPoint))
+                {
+                    screenX = clientDropPoint.X;
+                    screenY = clientDropPoint.Y;
+                }
+            }
+
+            if ((!screenX.HasValue || !screenY.HasValue) &&
+                GetCursorPos(out POINT fallbackCursor))
+            {
+                screenX = fallbackCursor.X;
+                screenY = fallbackCursor.Y;
+            }
+            uint count = ClipboardNativeMethods.QueryDroppedFileCount(hDrop);
             for (uint index = 0; index < count; index++)
             {
-                uint length = DragQueryFile(hDrop, index, null, 0);
-                if (length == 0)
+                string? path = ClipboardNativeMethods.TryQueryDroppedFilePath(hDrop, index);
+                if (!string.IsNullOrEmpty(path))
                 {
-                    continue;
-                }
-
-                var builder = new StringBuilder((int)length + 1);
-                uint copied = DragQueryFile(hDrop, index, builder, (uint)builder.Capacity);
-                if (copied > 0)
-                {
-                    paths.Add(builder.ToString());
+                    paths.Add(path);
                 }
             }
         }
@@ -675,7 +722,7 @@ public static partial class Win32Helper
     {
         public int Attribute;
         public IntPtr Data;
-        public int SizeOfData;
+        public nuint SizeOfData;
     }
 
     [LibraryImport("user32.dll", SetLastError = true)]
@@ -708,7 +755,11 @@ public static partial class Win32Helper
     /// </summary>
     public static void ReleaseAllModifiers()
     {
-        // VK codes for all modifier keys
+        // VK codes for all modifier keys (remote session recovery only)
+        if (GetSystemMetrics(SM_REMOTESESSION) == 0)
+        {
+            return;
+        }
         int[] modifierVks =
         [
             0x10, // VK_SHIFT
@@ -848,6 +899,18 @@ public static partial class Win32Helper
     }
 
     /// <summary>
+    /// Frees global memory allocated by <see cref="TryCreateGlobalMemory"/> when
+    /// ownership was not transferred to OLE.
+    /// </summary>
+    public static void FreeGlobalMemory(nint globalMemory)
+    {
+        if (globalMemory != 0)
+        {
+            _ = GlobalFree(globalMemory);
+        }
+    }
+
+    /// <summary>
     /// Releases a STGMEDIUM obtained from IDataObject::GetData; ownership of
     /// the contained medium transfers back to OLE.
     /// </summary>
@@ -893,6 +956,33 @@ public static partial class Win32Helper
 
         uint sent = SendInput(2, inputs, sizeof(INPUT));
         if (sent == 2)
+        {
+            errorCode = 0;
+            return true;
+        }
+
+        errorCode = Marshal.GetLastWin32Error();
+        if (errorCode == 0)
+        {
+            errorCode = 31; // ERROR_GEN_FAILURE
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Injects a single zero-delta <c>MOUSEEVENTF_MOVE</c> packet carrying no
+    /// button flags so both classic <c>QS_MOUSEMOVE</c> (<c>ole32!DoDragDrop</c>)
+    /// and <c>CoreInput</c> pointer routing (<c>DataExchange.dll</c> on Windows 10
+    /// and Windows 11) observe the current physical cursor position without
+    /// mouse-speed or pointer-acceleration scaling.
+    /// </summary>
+    public static unsafe bool TrySendZeroDeltaMouseMovePulse(IntPtr extraInfo, out int errorCode)
+    {
+        var tag = new UIntPtr(unchecked((ulong)extraInfo.ToInt64()));
+        INPUT input = CreateMouseMoveInput(0, 0, tag);
+        uint sent = SendInput(1, &input, sizeof(INPUT));
+        if (sent == 1)
         {
             errorCode = 0;
             return true;
@@ -1003,6 +1093,47 @@ public static partial class Win32Helper
                IsKeyDown(0x06);
     }
 
+    public static bool IsLeftMouseButtonDown() => IsPrimaryMouseButtonDown();
+
+    public static bool IsPrimaryMouseButtonDown()
+    {
+        const int SM_SWAPBUTTON = 23;
+        int primaryButtonVk = GetSystemMetrics(SM_SWAPBUTTON) != 0 ? 0x02 : 0x01;
+        return IsKeyDown(primaryButtonVk);
+    }
+
+    public static bool IsSecondaryMouseButtonDown()
+    {
+        const int SM_SWAPBUTTON = 23;
+        int secondaryButtonVk = GetSystemMetrics(SM_SWAPBUTTON) != 0 ? 0x01 : 0x02;
+        return IsKeyDown(secondaryButtonVk);
+    }
+
+    public static (bool DragButtonDown, bool AbortButtonDown) EvaluateLogicalDragButtons(
+        bool useSecondaryDragButton,
+        bool swappedButtons,
+        bool vkLButtonDown,
+        bool vkRButtonDown)
+    {
+        bool primaryDown = swappedButtons ? vkRButtonDown : vkLButtonDown;
+        bool secondaryDown = swappedButtons ? vkLButtonDown : vkRButtonDown;
+        return useSecondaryDragButton
+            ? (DragButtonDown: secondaryDown, AbortButtonDown: primaryDown)
+            : (DragButtonDown: primaryDown, AbortButtonDown: secondaryDown);
+    }
+
+    public static (bool DragButtonDown, bool AbortButtonDown) QueryLogicalDragButtonState(
+        bool useSecondaryDragButton)
+    {
+        const int SM_SWAPBUTTON = 23;
+        bool swappedButtons = GetSystemMetrics(SM_SWAPBUTTON) != 0;
+        return EvaluateLogicalDragButtons(
+            useSecondaryDragButton,
+            swappedButtons,
+            IsKeyDown(0x01),
+            IsKeyDown(0x02));
+    }
+
     private static bool HasAsyncKeyPressSinceLastQuery(int virtualKey)
     {
         return (GetAsyncKeyState(virtualKey) & 0x0001) != 0;
@@ -1021,7 +1152,108 @@ public static partial class Win32Helper
     public const uint LLKHF_INJECTED = 0x00000010;
     public const uint WM_QUIT = 0x0012;
     public const uint PM_NOREMOVE = 0x0000;
+    public const int WM_SETCURSOR = 0x0020;
     public const int WM_MOUSEACTIVATE = 0x0021;
+    public const int WM_WINDOWPOSCHANGING = 0x0046;
+    public const int SM_CXDRAG = 68;
+    public const int SM_CYDRAG = 69;
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct WINDOWPOS
+    {
+        public IntPtr hwnd;
+        public IntPtr hwndInsertAfter;
+        public int x;
+        public int y;
+        public int cx;
+        public int cy;
+        public uint flags;
+    }
+
+    [ThreadStatic]
+    private static int t_authorizedZOrderDepth;
+
+    internal static bool IsAuthorizedZOrderChangeInProgress => t_authorizedZOrderDepth > 0;
+
+    internal static unsafe bool TryReadWindowPos(IntPtr lParam, out WINDOWPOS windowPos)
+    {
+        if (lParam == IntPtr.Zero)
+        {
+            windowPos = default;
+            return false;
+        }
+
+        windowPos = *(WINDOWPOS*)lParam;
+        return true;
+    }
+
+    internal static unsafe void SuppressWindowPosZOrder(IntPtr lParam, WINDOWPOS windowPos)
+    {
+        if (lParam == IntPtr.Zero)
+        {
+            return;
+        }
+
+        windowPos.flags |= SWP_NOZORDER;
+        *(WINDOWPOS*)lParam = windowPos;
+    }
+
+    private static bool SetWindowPosWithAuthorizationScope(
+        IntPtr hWnd,
+        IntPtr hWndInsertAfter,
+        int x,
+        int y,
+        int cx,
+        int cy,
+        uint uFlags)
+    {
+        bool mutatesZOrder = (uFlags & SWP_NOZORDER) == 0;
+        if (mutatesZOrder)
+        {
+            t_authorizedZOrderDepth++;
+        }
+
+        try
+        {
+            return SetWindowPosNative(hWnd, hWndInsertAfter, x, y, cx, cy, uFlags);
+        }
+        finally
+        {
+            if (mutatesZOrder)
+            {
+                t_authorizedZOrderDepth--;
+            }
+        }
+    }
+
+    private static bool EndDeferWindowPosWithAuthorizationScope(IntPtr hWinPosInfo)
+    {
+        t_authorizedZOrderDepth++;
+        try
+        {
+            return EndDeferWindowPosNative(hWinPosInfo);
+        }
+        finally
+        {
+            t_authorizedZOrderDepth--;
+        }
+    }
+
+    private static bool ShowWindowWithAuthorizationScope(IntPtr hWnd, int nCmdShow)
+    {
+        t_authorizedZOrderDepth++;
+        try
+        {
+            return ShowWindowNative(hWnd, nCmdShow);
+        }
+        finally
+        {
+            t_authorizedZOrderDepth--;
+        }
+    }
+    public const int WM_MOUSEMOVE = 0x0200;
+    public const int WM_MOUSELEAVE = 0x02A3;
+    public const uint TME_LEAVE = 0x00000002;
     public const int WM_LBUTTONDOWN = 0x0201;
     public const int WM_MOUSEWHEEL = 0x020A;
     public const int WM_RBUTTONDOWN = 0x0204;
@@ -1062,6 +1294,36 @@ public static partial class Win32Helper
     [LibraryImport("user32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     public static partial bool ScreenToClient(IntPtr hWnd, ref POINT point);
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct TRACKMOUSEEVENT
+    {
+        public uint cbSize;
+        public uint dwFlags;
+        public IntPtr hwndTrack;
+        public uint dwHoverTime;
+    }
+
+    [LibraryImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool TrackMouseEvent(ref TRACKMOUSEEVENT lpEventTrack);
+
+    public static bool TryTrackMouseLeave(IntPtr hWnd)
+    {
+        if (hWnd == IntPtr.Zero)
+        {
+            return false;
+        }
+
+        var tme = new TRACKMOUSEEVENT
+        {
+            cbSize = (uint)Marshal.SizeOf<TRACKMOUSEEVENT>(),
+            dwFlags = TME_LEAVE,
+            hwndTrack = hWnd,
+            dwHoverTime = 0
+        };
+        return TrackMouseEvent(ref tme);
+    }
 
     [LibraryImport("user32.dll")]
     public static partial int GetSystemMetrics(int nIndex);
@@ -1175,46 +1437,6 @@ public static partial class Win32Helper
     [return: MarshalAs(UnmanagedType.Bool)]
     public static partial bool UnregisterPowerSettingNotification(IntPtr handle);
 
-    // System-wide visual effects (HKCU-scoped per-user parameters). Read-only:
-    // writes go through the OS settings surfaces — under an MSIX package the
-    // copy-on-write HKCU virtualization would swallow SPIF_UPDATEINIFILE's
-    // profile write and silently revert after the next sign-in.
-    private const uint SpiGetDropShadow = 0x1024;
-
-    // The GET actions pass a pointer to the receiving buffer in pvParam.
-    [LibraryImport("user32.dll", SetLastError = true, EntryPoint = "SystemParametersInfoW")]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool SystemParametersInfo(
-        uint uiAction,
-        uint uiParam,
-        IntPtr pvParam,
-        uint fWinIni);
-
-    /// <summary>Reads the system-wide "show shadows under windows" effect.</summary>
-    public static bool TryGetWindowDropShadowEnabled(out bool enabled)
-    {
-        enabled = false;
-        try
-        {
-            unsafe
-            {
-                int value = 0;
-                if (!SystemParametersInfo(SpiGetDropShadow, 0, (IntPtr)(&value), 0))
-                {
-                    return false;
-                }
-
-                enabled = value != 0;
-            }
-
-            return true;
-        }
-        catch
-        {
-            return false;
-        }
-    }
-
     /// <summary>
     /// Reads Windows' "Transparency effects" personalization switch — the
     /// setting Mica/Acrylic materials degrade without. The registry value is
@@ -1303,6 +1525,8 @@ public static partial class Win32Helper
     [LibraryImport("user32.dll", EntryPoint = "DispatchMessageW")]
     public static partial IntPtr DispatchMessage(in MSG lpMsg);
 
+    public const uint PM_REMOVE = 0x0001;
+
     [LibraryImport("user32.dll", EntryPoint = "PeekMessageW")]
     [return: MarshalAs(UnmanagedType.Bool)]
     public static partial bool PeekMessage(
@@ -1311,6 +1535,25 @@ public static partial class Win32Helper
         uint wMsgFilterMin,
         uint wMsgFilterMax,
         uint wRemoveMsg);
+
+    [LibraryImport("user32.dll", EntryPoint = "CreateWindowExW", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
+    public static partial IntPtr CreateWindowEx(
+        int dwExStyle,
+        string lpClassName,
+        string? lpWindowName,
+        int dwStyle,
+        int x,
+        int y,
+        int nWidth,
+        int nHeight,
+        IntPtr hWndParent,
+        IntPtr hMenu,
+        IntPtr hInstance,
+        IntPtr lpParam);
+
+    [LibraryImport("user32.dll", EntryPoint = "DestroyWindow", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool DestroyWindow(IntPtr hWnd);
 
     [LibraryImport("user32.dll", SetLastError = true, EntryPoint = "PostThreadMessageW")]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -1334,6 +1577,108 @@ public static partial class Win32Helper
     [LibraryImport("kernel32.dll", EntryPoint = "GetModuleHandleW", StringMarshalling = StringMarshalling.Utf16)]
     public static partial IntPtr GetModuleHandle(string? lpModuleName);
 
+    [LibraryImport("kernel32.dll", EntryPoint = "GetModuleFileNameW", SetLastError = true)]
+    public static partial int GetModuleFileName(IntPtr hModule, IntPtr lpFilename, int nSize);
+
+    [LibraryImport("version.dll", EntryPoint = "GetFileVersionInfoSizeW", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
+    public static partial int GetFileVersionInfoSize(string lpFilename, out uint lpdwHandle);
+
+    [LibraryImport("version.dll", EntryPoint = "GetFileVersionInfoW", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool GetFileVersionInfo(string lpFilename, uint dwHandle, int dwLen, IntPtr lpData);
+
+    [LibraryImport("version.dll", EntryPoint = "VerQueryValueW", StringMarshalling = StringMarshalling.Utf16)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool VerQueryValue(IntPtr pBlock, string lpSubBlock, out IntPtr lplpBuffer, out int puLen);
+
+    /// <summary>
+    /// Product version of a module loaded into this process, e.g.
+    /// "Microsoft.WindowsAppRuntime.dll" → "2.5.1". Empty when the module is
+    /// absent or carries no version resource — callers render a fallback.
+    /// </summary>
+    public static string GetLoadedModuleProductVersion(string moduleName)
+    {
+        try
+        {
+            IntPtr module = GetModuleHandle(moduleName);
+            if (module == IntPtr.Zero)
+            {
+                return string.Empty;
+            }
+
+            const int pathCapacityChars = 1024;
+            IntPtr pathBuffer = Marshal.AllocHGlobal(pathCapacityChars * 2);
+            try
+            {
+                int pathLength = GetModuleFileName(
+                    module,
+                    pathBuffer,
+                    pathCapacityChars);
+                if (pathLength <= 0 || pathLength >= pathCapacityChars)
+                {
+                    return string.Empty;
+                }
+
+                string? modulePath = Marshal.PtrToStringUni(pathBuffer, pathLength);
+                if (string.IsNullOrWhiteSpace(modulePath))
+                {
+                    return string.Empty;
+                }
+
+                int infoSize = GetFileVersionInfoSize(modulePath, out _);
+                if (infoSize <= 0)
+                {
+                    return string.Empty;
+                }
+
+                IntPtr infoBuffer = Marshal.AllocHGlobal(infoSize);
+                try
+                {
+                    if (!GetFileVersionInfo(modulePath, 0, infoSize, infoBuffer) ||
+                        !VerQueryValue(
+                            infoBuffer,
+                            @"\VarFileInfo\Translation",
+                            out IntPtr translation,
+                            out int translationBytes))
+                    {
+                        return string.Empty;
+                    }
+
+                    if (translation == IntPtr.Zero || translationBytes < 4)
+                    {
+                        return string.Empty;
+                    }
+
+                    // The translation table carries the language/codepage the
+                    // version strings are keyed under; read the first entry.
+                    ushort language = unchecked((ushort)Marshal.ReadInt16(translation));
+                    ushort codePage = unchecked((ushort)Marshal.ReadInt16(translation, 2));
+                    string versionBlock =
+                        $@"\StringFileInfo\{language:X4}{codePage:X4}\ProductVersion";
+                    if (VerQueryValue(infoBuffer, versionBlock, out IntPtr value, out _) &&
+                        value != IntPtr.Zero)
+                    {
+                        return Marshal.PtrToStringUni(value) ?? string.Empty;
+                    }
+
+                    return string.Empty;
+                }
+                finally
+                {
+                    Marshal.FreeHGlobal(infoBuffer);
+                }
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(pathBuffer);
+            }
+        }
+        catch
+        {
+            return string.Empty;
+        }
+    }
+
     [LibraryImport("shell32.dll", EntryPoint = "ShellExecuteW", StringMarshalling = StringMarshalling.Utf16)]
     public static partial IntPtr ShellExecute(
         IntPtr hwnd,
@@ -1343,15 +1688,45 @@ public static partial class Win32Helper
         string? lpDirectory,
         int nShowCmd);
 
-    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
-    private static extern int SHOpenWithDialog(IntPtr hwndParent, ref OpenAsInfo openAsInfo);
+    private static readonly Guid KnownFolderDownloadsGuid = new("374DE290-123F-4565-9164-39C4925E467B");
+    private static readonly Guid KnownFolderLocalAppDataLowGuid = new("A520A1A4-1780-4FF6-BD18-167343C5AF16");
 
-    [DllImport("shlwapi.dll", CharSet = CharSet.Unicode)]
-    private static extern int SHLoadIndirectString(
-        string source,
-        System.Text.StringBuilder outputBuffer,
-        uint outputBufferLength,
-        IntPtr reserved);
+    public static string? TryGetDownloadsKnownFolderPath() =>
+        TryGetKnownFolderPath(in KnownFolderDownloadsGuid);
+
+    public static string? TryGetLocalAppDataLowKnownFolderPath() =>
+        TryGetKnownFolderPath(in KnownFolderLocalAppDataLowGuid);
+
+    private const uint KF_FLAG_DONT_VERIFY = 0x00004000u;
+
+    private static string? TryGetKnownFolderPath(in Guid knownFolderId)
+    {
+        IntPtr ptr = IntPtr.Zero;
+        try
+        {
+            if (SHGetKnownFolderPath(in knownFolderId, KF_FLAG_DONT_VERIFY, IntPtr.Zero, out ptr) == 0 && ptr != IntPtr.Zero)
+            {
+                string? resolved = Marshal.PtrToStringUni(ptr);
+                if (!string.IsNullOrWhiteSpace(resolved))
+                {
+                    return resolved;
+                }
+            }
+        }
+        catch
+        {
+            // Fallback handled by caller.
+        }
+        finally
+        {
+            if (ptr != IntPtr.Zero)
+            {
+                Marshal.FreeCoTaskMem(ptr);
+            }
+        }
+
+        return null;
+    }
 
     /// <summary>
     /// Resolves an indirect resource string ("<c>@shell32.dll,-30318</c>")
@@ -1369,14 +1744,23 @@ public static partial class Win32Helper
         try
         {
             string expanded = Environment.ExpandEnvironmentVariables(value);
-            var buffer = new System.Text.StringBuilder(512);
-            int result = SHLoadIndirectString(expanded, buffer, 512, IntPtr.Zero);
-            if (result < 0 || buffer.Length == 0)
+            Span<char> buffer = stackalloc char[512];
+            int result;
+            unsafe
+            {
+                fixed (char* ptr = buffer)
+                {
+                    result = SHLoadIndirectString(expanded, ptr, (uint)buffer.Length, IntPtr.Zero);
+                }
+            }
+            if (result < 0)
             {
                 return null;
             }
 
-            return buffer.ToString();
+            int nullIndex = buffer.IndexOf('\0');
+            ReadOnlySpan<char> slice = nullIndex >= 0 ? buffer[..nullIndex] : buffer;
+            return slice.IsEmpty ? null : new string(slice);
         }
         catch
         {
@@ -1386,13 +1770,7 @@ public static partial class Win32Helper
 
     private const uint ShopFilePath = 0x01;
 
-    [DllImport("shell32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool SHObjectProperties(
-        IntPtr hwnd,
-        uint shopType,
-        string objectName,
-        string? propertyPageName);
+
 
     /// <summary>
     /// Opens the shell's Properties sheet for a file path — the same sheet
@@ -1501,11 +1879,17 @@ public static partial class Win32Helper
 
     /// <summary>
     /// Whether the association string (extension or ProgId) resolves a real
-    /// shell\open\command line. Windows answers S_OK with the generic
-    /// OpenWith.exe launcher for unknown extensions; that fallback IS the
-    /// picker, not an association.
+    /// command line for the Shell default verb (or explicit "open" verb).
+    /// Windows answers S_OK with the generic OpenWith.exe launcher for unknown
+    /// extensions; that fallback IS the picker, not an association.
     /// </summary>
     private static bool TryQueryOpenCommand(string assoc)
+    {
+        return TryQueryCommandForVerb(assoc, verb: null) ||
+               TryQueryCommandForVerb(assoc, verb: "open");
+    }
+
+    private static bool TryQueryCommandForVerb(string assoc, string? verb)
     {
         var buffer = new char[1024];
         uint length = (uint)buffer.Length;
@@ -1513,7 +1897,7 @@ public static partial class Win32Helper
             AssocfNone,
             AssocstrCommand,
             assoc,
-            "open",
+            verb,
             buffer,
             ref length);
         if (queryResult == HResultEPointer && length > (uint)buffer.Length)
@@ -1523,7 +1907,7 @@ public static partial class Win32Helper
                 AssocfNone,
                 AssocstrCommand,
                 assoc,
-                "open",
+                verb,
                 buffer,
                 ref length);
         }
@@ -1584,7 +1968,9 @@ public static partial class Win32Helper
                 0,
                 (int)Math.Min(length, (uint)buffer.Length))
             .TrimEnd('\0');
-        return !string.IsNullOrWhiteSpace(progId);
+        return !string.IsNullOrWhiteSpace(progId) &&
+               !progId.Equals("Unknown", StringComparison.OrdinalIgnoreCase) &&
+               !progId.Equals("Undecided", StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>
@@ -1609,12 +1995,22 @@ public static partial class Win32Helper
         }
     }
 
+    private const string OpenWithDelegateExecuteClsid = "{e44e9428-bdbc-4987-a099-40dc8fd255e7}";
+
     /// <summary>
-    /// Whether a ProgId registration carries a verb the Shell can execute —
-    /// a classic command line or a packaged DelegateExecute command.
+    /// Whether a ProgId registration carries a default/launchable verb the
+    /// Shell can execute — a classic command line, a packaged DelegateExecute
+    /// command, or a Shell DropTarget verb handler.
     /// </summary>
     private static bool ProgIdHasOpenVerb(string progId)
     {
+        if (string.IsNullOrWhiteSpace(progId) ||
+            progId.Equals("Unknown", StringComparison.OrdinalIgnoreCase) ||
+            progId.Equals("Undecided", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
         if (TryQueryOpenCommand(progId))
         {
             return true;
@@ -1630,23 +2026,34 @@ public static partial class Win32Helper
                 return false;
             }
 
+            if (shellKey.GetValue(null) is string configuredDefaults &&
+                !string.IsNullOrWhiteSpace(configuredDefaults))
+            {
+                foreach (string rawVerb in configuredDefaults.Split(
+                             ',',
+                             StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                {
+                    if (!IsPassiveOrPickerShellVerb(rawVerb) &&
+                        IsExecutableShellVerbSubKey(shellKey, rawVerb))
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            if (IsExecutableShellVerbSubKey(shellKey, "open"))
+            {
+                return true;
+            }
+
             foreach (string verb in shellKey.GetSubKeyNames())
             {
-                using Microsoft.Win32.RegistryKey? commandKey =
-                    shellKey.OpenSubKey(verb + "\\command");
-                if (commandKey is null)
+                if (IsPassiveOrPickerShellVerb(verb))
                 {
                     continue;
                 }
 
-                if (commandKey.GetValue(null) is string command &&
-                    !string.IsNullOrWhiteSpace(command))
-                {
-                    return true;
-                }
-
-                if (commandKey.GetValue("DelegateExecute") is string delegateExecute &&
-                    !string.IsNullOrWhiteSpace(delegateExecute))
+                if (IsExecutableShellVerbSubKey(shellKey, verb))
                 {
                     return true;
                 }
@@ -1660,9 +2067,65 @@ public static partial class Win32Helper
         }
     }
 
+    private static bool IsPassiveOrPickerShellVerb(string verb)
+    {
+        return verb.Equals("print", StringComparison.OrdinalIgnoreCase) ||
+               verb.Equals("printto", StringComparison.OrdinalIgnoreCase) ||
+               verb.Equals("openas", StringComparison.OrdinalIgnoreCase) ||
+               verb.Equals("OpenWithSetDefaultOn", StringComparison.OrdinalIgnoreCase) ||
+               verb.Equals("InvokeDefaultVerbInOtherProcess", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsExecutableShellVerbSubKey(
+        Microsoft.Win32.RegistryKey shellKey,
+        string verb)
+    {
+        if (string.IsNullOrWhiteSpace(verb))
+        {
+            return false;
+        }
+
+        using (Microsoft.Win32.RegistryKey? commandKey =
+               shellKey.OpenSubKey(verb + "\\command"))
+        {
+            if (commandKey is not null)
+            {
+                if (commandKey.GetValue(null) is string command &&
+                    !string.IsNullOrWhiteSpace(command))
+                {
+                    return command.IndexOf(
+                               "OpenWith.exe",
+                               StringComparison.OrdinalIgnoreCase) < 0;
+                }
+
+                if (commandKey.GetValue("DelegateExecute") is string delegateExecute &&
+                    !string.IsNullOrWhiteSpace(delegateExecute) &&
+                    !delegateExecute.Equals(
+                        OpenWithDelegateExecuteClsid,
+                        StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+        }
+
+        using (Microsoft.Win32.RegistryKey? dropTargetKey =
+               shellKey.OpenSubKey(verb + "\\DropTarget"))
+        {
+            if (dropTargetKey?.GetValue("CLSID") is string dropTargetClsid &&
+                !string.IsNullOrWhiteSpace(dropTargetClsid))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private const int ShcneRenameItem = 0x00000001;
     private const int ShcneUpdateDir = 0x00001000;
     private const uint ShcnfPathW = 0x0005;
+    private const uint ShcnfFlushNoWait = 0x3000;
 
     [LibraryImport("shell32.dll", EntryPoint = "SHChangeNotify", StringMarshalling = StringMarshalling.Utf16)]
     private static partial void SHChangeNotify(
@@ -1672,41 +2135,37 @@ public static partial class Win32Helper
         string? dwItem2);
 
     /// <summary>
-    /// Notifies the Shell that an entry moved so Explorer folder views
-    /// (including the desktop) drop stale icons. Raw file APIs used by the
-    /// managed transfer engine do not post this notification themselves.
+    /// Notifies the Shell that an entry moved so Explorer folder views drop stale icons.
     /// </summary>
     internal static void NotifyShellItemMoved(string oldPath, string newPath)
     {
         try
         {
-            SHChangeNotify(ShcneRenameItem, ShcnfPathW, oldPath, newPath);
+            if (DesktopIconPositionInterop.TryNotifyShellItemMoved(oldPath, newPath))
+            {
+                return;
+            }
+            SHChangeNotify(ShcneRenameItem, ShcnfPathW | ShcnfFlushNoWait, oldPath, newPath);
         }
         catch (Exception ex)
         {
-            App.Log(
-                $"[ShellNotify] Move notification failed source='{oldPath}': " +
-                ex.Message);
+            App.Log($"[ShellNotify] Move notification failed source='{oldPath}': {ex.Message}");
         }
     }
 
     /// <summary>
-    /// Asks shell folder views (including OneDrive-backed desktops) to
-    /// re-enumerate a directory. This is the programmatic equivalent of the
-    /// user pressing F5 and reliably clears entries left behind by raw file
-    /// operations on views that ignore per-item notifications.
+    /// Asks shell folder views (including OneDrive/virtual desktops) to re-enumerate a directory.
     /// </summary>
     internal static void NotifyShellDirectoryUpdated(string directory)
     {
         try
         {
-            SHChangeNotify(ShcneUpdateDir, ShcnfPathW, directory, null);
+            SHChangeNotify(ShcneUpdateDir, ShcnfPathW | ShcnfFlushNoWait, directory, null);
+            DesktopIconPositionInterop.NotifyDesktopNamespaceIfMatch(directory);
         }
         catch (Exception ex)
         {
-            App.Log(
-                $"[ShellNotify] Directory update notification failed " +
-                $"directory='{directory}': {ex.Message}");
+            App.Log($"[ShellNotify] Directory update notification failed directory='{directory}': {ex.Message}");
         }
     }
 
@@ -1724,27 +2183,7 @@ public static partial class Win32Helper
         IntPtr hWnd,
         int id);
 
-    [DllImport("comctl32.dll", EntryPoint = "SetWindowSubclass", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    public static extern bool SetWindowSubclass(
-        IntPtr hWnd,
-        SubclassProc subclassProc,
-        UIntPtr uIdSubclass,
-        UIntPtr dwRefData);
 
-    [DllImport("comctl32.dll", EntryPoint = "RemoveWindowSubclass", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    public static extern bool RemoveWindowSubclass(
-        IntPtr hWnd,
-        SubclassProc subclassProc,
-        UIntPtr uIdSubclass);
-
-    [DllImport("comctl32.dll", EntryPoint = "DefSubclassProc", SetLastError = true)]
-    public static extern IntPtr DefSubclassProc(
-        IntPtr hWnd,
-        uint message,
-        UIntPtr wParam,
-        IntPtr lParam);
 
     // ── OLE apartment marshaling for the deferred virtual-drop worker ──
     // The native drop target hands its IDataObject to a dedicated MTA thread
@@ -1796,12 +2235,13 @@ public static partial class Win32Helper
     [LibraryImport("shell32.dll", SetLastError = true)]
     public static partial int Shell_NotifyIconGetRect(ref NOTIFYICONIDENTIFIER identifier, out RECT iconLocation);
 
-    public static bool TryGetNotifyIconRect(IntPtr hWnd, Guid id, out RECT iconLocation)
+    public static bool TryGetNotifyIconRect(IntPtr hWnd, Guid id, out RECT iconLocation, uint uId = 0)
     {
         var identifier = new NOTIFYICONIDENTIFIER
         {
             cbSize = (uint)Marshal.SizeOf<NOTIFYICONIDENTIFIER>(),
             hWnd = hWnd,
+            uID = id == Guid.Empty ? uId : 0,
             guidItem = id
         };
 
@@ -2010,9 +2450,9 @@ public static partial class Win32Helper
                 return true;
             }
 
-            var className = new StringBuilder(64);
-            if (GetClassName(hWnd, className, 64) > 0 &&
-                className.ToString() == PopupWindowSiteBridgeClassName)
+            Span<char> className = stackalloc char[64];
+            int length = GetClassName(hWnd, className);
+            if (length > 0 && className[..length].SequenceEqual(PopupWindowSiteBridgeClassName))
             {
                 bridges.Add(hWnd);
             }
@@ -2113,16 +2553,16 @@ public static partial class Win32Helper
 
     private static string GetWindowTitle(IntPtr hWnd)
     {
-        var builder = new StringBuilder(256);
-        int length = GetWindowText(hWnd, builder, builder.Capacity);
-        return length > 0 ? builder.ToString(0, length) : string.Empty;
+        Span<char> buffer = stackalloc char[256];
+        int length = GetWindowText(hWnd, buffer);
+        return length > 0 ? new string(buffer[..length]) : string.Empty;
     }
 
     private static string GetWindowClassName(IntPtr hWnd)
     {
-        var builder = new StringBuilder(256);
-        int length = GetClassName(hWnd, builder, builder.Capacity);
-        return length > 0 ? builder.ToString(0, length) : string.Empty;
+        Span<char> buffer = stackalloc char[256];
+        int length = GetClassName(hWnd, buffer);
+        return length > 0 ? new string(buffer[..length]) : string.Empty;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -2203,6 +2643,38 @@ public static partial class Win32Helper
                 DWMWA_CLOAKED,
                 out int cloaked,
                 sizeof(int)) == 0 && cloaked != 0;
+        }
+        catch (Exception ex) when (
+            ex is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException)
+        {
+            return false;
+        }
+    }
+
+    internal const int DwmCloakedShell = 0x2;
+
+    /// <summary>
+    /// True when only the SHELL cloak bit is set. The HUD cloaks itself with
+    /// DWMWA_CLOAK for hide animation and monitor seeding (the APP bit), so a
+    /// plain non-zero test would flag a perfectly healthy window on the active
+    /// desktop; only the SHELL bit means "lives on another virtual desktop".
+    /// </summary>
+    internal static bool IsShellCloakBit(int rawCloakValue) =>
+        (rawCloakValue & DwmCloakedShell) != 0;
+
+    /// <summary>
+    /// Reports whether the window is stranded on a non-active virtual desktop
+    /// (shell cloak). Failed queries report false, matching <see cref="IsWindowCloaked"/>.
+    /// </summary>
+    public static bool IsWindowShellCloaked(IntPtr hwnd)
+    {
+        try
+        {
+            return DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                out int cloaked,
+                sizeof(int)) == 0 && IsShellCloakBit(cloaked);
         }
         catch (Exception ex) when (
             ex is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException)
@@ -2297,17 +2769,353 @@ public static partial class Win32Helper
         DwmExtendFrameIntoClientArea(hWnd, ref margins);
     }
 
-    [DllImport("kernel32.dll")]
-    private static extern IntPtr GetCurrentProcess();
+    private const uint WmEraseBkgnd = 0x0014;
+    private const uint WmDwmCompositionChanged = 0x031E;
+    private const int BlackBrushStockObject = 4;
+    private const uint DwmBbEnable = 0x00000001;
+    private const uint DwmBbBlurRegion = 0x00000002;
+    private static readonly UIntPtr TransparentWindowHostSubclassId = new(0xDDB6);
+    private static readonly object s_transparentHostGate = new();
+    private static readonly HashSet<IntPtr> s_transparentHostWindows = [];
+    private static readonly SubclassProc s_transparentWindowHostSubclassProc =
+        CallbackDepth.WrapSubclassProc(TransparentWindowHostSubclassProc);
 
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool SetProcessWorkingSetSize(
-        IntPtr hProcess,
-        IntPtr dwMinWorkingSetSize,
-        IntPtr dwMaxWorkingSetSize);
+    /// <summary>
+    /// Disables DWM non-client frame rendering, native corner rounding, border,
+    /// and extended frame margins so transparent/borderless widget and popup
+    /// HWNDs cast zero OS drop shadow while keeping per-pixel alpha composition.
+    /// </summary>
+    public static void DisableWindowFrameShadow(IntPtr hWnd)
+    {
+        if (hWnd == IntPtr.Zero)
+        {
+            return;
+        }
 
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool TerminateProcess(IntPtr hProcess, uint uExitCode);
+        DisableWindowFrameShadowCore(hWnd);
+        if (IsTransparentWindowHostActive(hWnd))
+        {
+            ApplyEmptyRegionBlurBehind(hWnd, enable: true);
+        }
+    }
+
+    /// <summary>
+    /// Configures a borderless WinUI 3 top-level HWND for shadowless per-pixel
+    /// alpha composition on both Windows 11 and Windows 10 (19041+): clears the
+    /// GDI redirection bitmap to premultiplied transparent black (<c>BLACK_BRUSH</c>)
+    /// on <c>WM_ERASEBKGND</c>, suppresses rectangular OS frame shadows, and
+    /// enables empty-region <c>DwmEnableBlurBehindWindow</c> alpha blending.
+    /// </summary>
+    public static void EnableTransparentWindowHost(IntPtr hWnd)
+    {
+        if (hWnd == IntPtr.Zero || !IsWindow(hWnd))
+        {
+            return;
+        }
+
+        bool newlyInstalled = false;
+        lock (s_transparentHostGate)
+        {
+            if (!s_transparentHostWindows.Contains(hWnd))
+            {
+                if (SetWindowSubclass(
+                        hWnd,
+                        s_transparentWindowHostSubclassProc,
+                        TransparentWindowHostSubclassId,
+                        UIntPtr.Zero))
+                {
+                    s_transparentHostWindows.Add(hWnd);
+                    newlyInstalled = true;
+                }
+            }
+        }
+
+        DisableWindowFrameShadowCore(hWnd);
+        ApplyEmptyRegionBlurBehind(hWnd, enable: true);
+        if (newlyInstalled)
+        {
+            _ = MonitorAndBackdropInterop.InvalidateRect(hWnd, IntPtr.Zero, bErase: 1);
+        }
+    }
+
+    public static void DisableTransparentWindowHost(IntPtr hWnd)
+    {
+        if (hWnd == IntPtr.Zero)
+        {
+            return;
+        }
+
+        bool wasInstalled;
+        lock (s_transparentHostGate)
+        {
+            wasInstalled = s_transparentHostWindows.Remove(hWnd);
+        }
+
+        if (!IsWindow(hWnd))
+        {
+            return;
+        }
+
+        if (wasInstalled)
+        {
+            _ = RemoveWindowSubclass(
+                hWnd,
+                s_transparentWindowHostSubclassProc,
+                TransparentWindowHostSubclassId);
+        }
+
+        ApplyEmptyRegionBlurBehind(hWnd, enable: false);
+    }
+
+    internal static bool IsTransparentWindowHostActive(IntPtr hWnd)
+    {
+        if (hWnd == IntPtr.Zero)
+        {
+            return false;
+        }
+
+        lock (s_transparentHostGate)
+        {
+            return s_transparentHostWindows.Contains(hWnd);
+        }
+    }
+
+    private static void DisableWindowFrameShadowCore(IntPtr hWnd)
+    {
+        int ncPolicy = DWMNCRP_DISABLED;
+        TrySetDwmWindowAttribute(hWnd, DWMWA_NCRENDERING_POLICY, ref ncPolicy);
+
+        int cornerPreference = DWMWCP_DONOTROUND;
+        TrySetDwmWindowAttribute(hWnd, DWMWA_WINDOW_CORNER_PREFERENCE, ref cornerPreference);
+
+        int borderNone = unchecked((int)0xFFFFFFFE);
+        SetWindowBorderColor(hWnd, borderNone);
+
+        var margins = new MARGINS
+        {
+            cxLeftWidth = 0,
+            cxRightWidth = 0,
+            cyTopHeight = 0,
+            cyBottomHeight = 0
+        };
+
+        DwmExtendFrameIntoClientArea(hWnd, ref margins);
+    }
+
+    private static void ApplyEmptyRegionBlurBehind(IntPtr hWnd, bool enable)
+    {
+        if (enable)
+        {
+            IntPtr region = MonitorAndBackdropInterop.CreateRectRgn(-2, -2, -1, -1);
+            try
+            {
+                var blurBehind = new MonitorAndBackdropInterop.DwmBlurBehind
+                {
+                    dwFlags = DwmBbEnable | DwmBbBlurRegion,
+                    fEnable = 1,
+                    hRgnBlur = region,
+                    fTransitionOnMaximized = 0
+                };
+                _ = MonitorAndBackdropInterop.DwmEnableBlurBehindWindow(hWnd, ref blurBehind);
+            }
+            finally
+            {
+                if (region != IntPtr.Zero)
+                {
+                    _ = MonitorAndBackdropInterop.DeleteObject(region);
+                }
+            }
+        }
+        else
+        {
+            var blurBehind = new MonitorAndBackdropInterop.DwmBlurBehind
+            {
+                dwFlags = DwmBbEnable,
+                fEnable = 0,
+                hRgnBlur = IntPtr.Zero,
+                fTransitionOnMaximized = 0
+            };
+            _ = MonitorAndBackdropInterop.DwmEnableBlurBehindWindow(hWnd, ref blurBehind);
+        }
+    }
+
+    private static IntPtr TransparentWindowHostSubclassProc(
+        IntPtr hWnd,
+        uint message,
+        UIntPtr wParam,
+        IntPtr lParam,
+        UIntPtr uIdSubclass,
+        UIntPtr dwRefData)
+    {
+        try
+        {
+            switch (message)
+            {
+                case WmEraseBkgnd:
+                    if (wParam != UIntPtr.Zero &&
+                        MonitorAndBackdropInterop.GetClientRect(
+                            hWnd,
+                            out MonitorAndBackdropInterop.NativeRect clientRect) != 0)
+                    {
+                        IntPtr blackBrush = MonitorAndBackdropInterop.GetStockObject(BlackBrushStockObject);
+                        if (blackBrush != IntPtr.Zero)
+                        {
+                            _ = MonitorAndBackdropInterop.FillRect((nint)wParam, ref clientRect, blackBrush);
+                        }
+                    }
+
+                    return (IntPtr)1;
+
+                case WmDwmCompositionChanged:
+                    IntPtr result = DefSubclassProc(hWnd, message, wParam, lParam);
+                    if (IsTransparentWindowHostActive(hWnd))
+                    {
+                        DisableWindowFrameShadowCore(hWnd);
+                        ApplyEmptyRegionBlurBehind(hWnd, enable: true);
+                    }
+
+                    return result;
+
+                case (uint)WM_NCDESTROY:
+                    lock (s_transparentHostGate)
+                    {
+                        s_transparentHostWindows.Remove(hWnd);
+                    }
+
+                    _ = RemoveWindowSubclass(
+                        hWnd,
+                        s_transparentWindowHostSubclassProc,
+                        TransparentWindowHostSubclassId);
+                    return DefSubclassProc(hWnd, message, wParam, lParam);
+
+                default:
+                    return DefSubclassProc(hWnd, message, wParam, lParam);
+            }
+        }
+        catch
+        {
+            return DefSubclassProc(hWnd, message, wParam, lParam);
+        }
+    }
+
+    /// <summary>
+    /// Identifies the process on the other end of a named-pipe server
+    /// handle (batch R12 pipe identity gate).
+    /// </summary>
+    internal static bool GetNamedPipeClientProcessId(Microsoft.Win32.SafeHandles.SafePipeHandle pipeHandle, out uint clientPid) =>
+        GetNamedPipeClientProcessId(pipeHandle.DangerousGetHandle(), out clientPid);
+
+
+
+    private const uint PipeAccessDuplex = 0x00000003;
+    // No FILE_FLAG_FIRST_PIPE_INSTANCE here on purpose: raw CreateNamedPipeW
+    // with that flag fails with ERROR_INVALID_PARAMETER on this OS family
+    // (probe matrix, deep review R13 — the managed ACL creator never passed
+    // it either). The pipe name is already instance-scope + session unique
+    // and maxInstances=1, so a foreign pre-created instance cannot hide
+    // under our name; the pid identity gate covers the rest.
+    private const uint FileFlagOverlapped = 0x40000000;
+    // PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT are ALL zero — a
+    // literal 1 here is PIPE_TYPE_MESSAGE | PIPE_NOWAIT, and NOWAIT makes
+    // ConnectNamedPipe return ERROR_PIPE_LISTENING immediately (probe-
+    // verified the hard way, deep review R13).
+    private const uint PipeModeByteWaiting = 0x00000000;
+
+    /// <summary>
+    /// Creates the settings-IPC named pipe with a user-only DACL AND a
+    /// medium-integrity "no write up" mandatory label stamped at creation
+    /// (deep review R13, R12 debt ④). The label must ride the creation
+    /// descriptor: setting it afterwards via SetKernelObjectSecurity needs
+    /// WRITE_OWNER on the handle, which the managed ACL creator does not
+    /// grant (probe-verified — the post-create attempt failed with access
+    /// denied). Low-integrity same-user processes (sandboxed browser
+    /// content is the canonical case) are thereby denied by the kernel.
+    /// Returns null when creation fails (caller retries like the previous
+    /// accept-failure path).
+    /// </summary>
+    internal static Microsoft.Win32.SafeHandles.SafePipeHandle? TryCreateSettingsIpcPipe(
+        string pipeName,
+        int bufferSize)
+    {
+        string? sid = null;
+        try
+        {
+            sid = System.Security.Principal.WindowsIdentity.GetCurrent().User?.Value;
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+
+        if (string.IsNullOrEmpty(sid))
+        {
+            return null;
+        }
+
+        // D:(A;;GWGR;;;<sid>) — generic read+write for the current user
+        // only (equivalent to the previous PipeAccessRights.ReadWrite rule);
+        // S:(ML;;NW;;;ME) — mandatory label at MEDIUM integrity (the SDDL
+        // alias is ME — MW is not a valid SID alias and fails conversion
+        // with ERROR_INVALID_SID), no-write-up: the kernel denies write
+        // access from lower-integrity processes.
+        // TEMP-DIAG removed: null-SD experiment proved the descriptor was
+        // NOT the WaitForConnection failure — the pipe mode constant was.
+        if (TryCreateSettingsIpcPipeCore(pipeName, bufferSize, $"D:(A;;GWGR;;;{sid})S:(ML;;NW;;;ME)", out var handle, out int primaryError))
+        {
+            return handle;
+        }
+
+        App.Log($"[SettingsIpc] Mandatory-label pipe SDDL failed (error={primaryError}); retrying with user-SID DACL");
+        if (TryCreateSettingsIpcPipeCore(pipeName, bufferSize, $"D:(A;;GWGR;;;{sid})", out handle, out int fallbackError))
+        {
+            return handle;
+        }
+
+        throw new InvalidOperationException(
+            $"CreateNamedPipeW failed with win32 error {fallbackError} (primary={primaryError}) for {pipeName}");
+    }
+
+
+
+    private const int ProcessMemoryPriorityClass = 0;
+    private const uint MemoryPriorityLow = 2;
+    private const uint MemoryPriorityNormal = 5;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MemoryPriorityInformation
+    {
+        public uint MemoryPriority;
+    }
+
+
+
+    /// <summary>
+    /// Lowers or restores OS page-priority for the current process so Windows
+    /// reclaims DeskBox standby/modified pages first while all widgets are
+    /// hidden, and restores normal page priority as soon as widgets wake up.
+    /// </summary>
+    public static bool TrySetCurrentProcessMemoryPriority(bool lowPriority)
+        => TrySetProcessMemoryPriorityCore(GetCurrentProcess(), lowPriority);
+
+    internal static bool TrySetProcessMemoryPriorityCore(IntPtr processHandle, bool lowPriority)
+    {
+        try
+        {
+            var info = new MemoryPriorityInformation
+            {
+                MemoryPriority = lowPriority ? MemoryPriorityLow : MemoryPriorityNormal,
+            };
+            return SetProcessMemoryPriorityInformation(
+                processHandle,
+                ProcessMemoryPriorityClass,
+                ref info,
+                (uint)Marshal.SizeOf<MemoryPriorityInformation>());
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
+        {
+            return false;
+        }
+    }
 
     /// <summary>
     /// Kills this process without running exit handlers or waiting for any
@@ -2331,6 +3139,43 @@ public static partial class Win32Helper
     /// regrowth gate. The immediate-hidden and visible-idle paths keep the
     /// old hidden-or-user-away contract.
     /// </summary>
+    private const int HeapOptimizeResources = 3;
+    private const uint HeapOptimizeResourcesCurrentVersion = 1;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct HEAP_OPTIMIZE_RESOURCES_INFORMATION
+    {
+        public uint Version;
+        public uint Flags;
+    }
+
+
+
+    /// <summary>
+    /// Decommits unused free pages across all Win32 NT/Segment/LFH heaps in the
+    /// current process (Windows 8.1+). Safe for Win10, Win11, MSIX Store, and NativeAOT.
+    /// </summary>
+    public static unsafe bool OptimizeProcessHeaps()
+    {
+        try
+        {
+            var info = new HEAP_OPTIMIZE_RESOURCES_INFORMATION
+            {
+                Version = HeapOptimizeResourcesCurrentVersion,
+                Flags = 0
+            };
+            return HeapSetInformationNative(
+                IntPtr.Zero,
+                HeapOptimizeResources,
+                &info,
+                (UIntPtr)sizeof(HEAP_OPTIMIZE_RESOURCES_INFORMATION));
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     public static bool TrimWorkingSet()
     {
         try
@@ -2407,30 +3252,7 @@ public static partial class Win32Helper
             AnimationId = 0
         };
 
-        int accentSize = Marshal.SizeOf<AccentPolicy>();
-        IntPtr accentPtr = Marshal.AllocHGlobal(accentSize);
-        try
-        {
-            Marshal.StructureToPtr(accent, accentPtr, false);
-            var data = new WindowCompositionAttributeData
-            {
-                Attribute = WCA_ACCENT_POLICY,
-                Data = accentPtr,
-                SizeOfData = accentSize
-            };
-
-            bool applied = SetWindowCompositionAttribute(hWnd, ref data);
-            int lastError = Marshal.GetLastWin32Error();
-            global::DeskBox.App.LogVerbose(
-                $"[Composition] hwnd=0x{hWnd.ToInt64():X} enabled={enabled} opacity={opacity:F3} " +
-                $"accentState={DescribeAccentState(accent.AccentState)} gradient=0x{accent.GradientColor:X8} " +
-                $"applied={applied} lastError={lastError}");
-            return applied;
-        }
-        finally
-        {
-            Marshal.FreeHGlobal(accentPtr);
-        }
+        return ApplyAccentPolicy(hWnd, accent, enabled, opacity);
     }
 
     public static void DisableAccentPolicy(IntPtr hWnd)
@@ -2443,34 +3265,30 @@ public static partial class Win32Helper
             AnimationId = 0
         };
 
-        ApplyAccentPolicy(hWnd, accent, enabled: false, opacity: 0.0);
+        _ = ApplyAccentPolicy(hWnd, accent, enabled: false, opacity: 0.0);
+        if (IsTransparentWindowHostActive(hWnd))
+        {
+            DisableWindowFrameShadowCore(hWnd);
+            ApplyEmptyRegionBlurBehind(hWnd, enable: true);
+        }
     }
 
-    private static void ApplyAccentPolicy(IntPtr hWnd, AccentPolicy accent, bool enabled, double opacity)
+    private static unsafe bool ApplyAccentPolicy(IntPtr hWnd, AccentPolicy accent, bool enabled, double opacity)
     {
-        int accentSize = Marshal.SizeOf<AccentPolicy>();
-        IntPtr accentPtr = Marshal.AllocHGlobal(accentSize);
-        try
+        var data = new WindowCompositionAttributeData
         {
-            Marshal.StructureToPtr(accent, accentPtr, false);
-            var data = new WindowCompositionAttributeData
-            {
-                Attribute = WCA_ACCENT_POLICY,
-                Data = accentPtr,
-                SizeOfData = accentSize
-            };
+            Attribute = WCA_ACCENT_POLICY,
+            Data = (IntPtr)(&accent),
+            SizeOfData = (nuint)sizeof(AccentPolicy)
+        };
 
-            bool applied = SetWindowCompositionAttribute(hWnd, ref data);
-            int lastError = Marshal.GetLastWin32Error();
-            global::DeskBox.App.LogVerbose(
-                $"[Composition] hwnd=0x{hWnd.ToInt64():X} enabled={enabled} opacity={opacity:F3} " +
-                $"accentState={DescribeAccentState(accent.AccentState)} gradient=0x{accent.GradientColor:X8} " +
-                $"applied={applied} lastError={lastError}");
-        }
-        finally
-        {
-            Marshal.FreeHGlobal(accentPtr);
-        }
+        bool applied = SetWindowCompositionAttribute(hWnd, ref data);
+        int lastError = Marshal.GetLastPInvokeError();
+        global::DeskBox.App.LogVerbose(
+            $"[Composition] hwnd=0x{hWnd.ToInt64():X} enabled={enabled} opacity={opacity:F3} " +
+            $"accentState={DescribeAccentState(accent.AccentState)} gradient=0x{accent.GradientColor:X8} " +
+            $"applied={applied} lastError={lastError}");
+        return applied;
     }
 
     private static Windows.UI.Color ApplyAlpha(Windows.UI.Color color, double opacity)
@@ -2523,6 +3341,181 @@ public static partial class Win32Helper
         return (GetKeyState((int)key) & 0x8000) != 0;
     }
 
+    public static bool IsAsyncKeyPressed(Windows.System.VirtualKey key) => IsKeyDown((int)key);
+
+    private sealed record ProcessElevationSnapshot(bool IsElevated, int IntegrityRid);
+    private static ProcessElevationSnapshot? s_cachedCurrentProcessElevation;
+
+    /// <summary>
+    /// Returns true when the window's owning process runs at a higher elevation or
+    /// integrity level than the current process (e.g., Medium/MSIX dragging onto an
+    /// Admin window where UIPI silently rejects OLE/COM drops).
+    /// </summary>
+    public static bool IsWindowProcessElevatedAboveCurrent(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero)
+        {
+            return false;
+        }
+
+        _ = DragDropPermissionNativeMethods.GetWindowThreadProcessId(hwnd, out uint targetPid);
+        if (targetPid == 0 || targetPid == (uint)Environment.ProcessId)
+        {
+            return false;
+        }
+
+        ProcessElevationSnapshot? currentSnapshot = GetCurrentProcessElevationSnapshot();
+        bool currentElevated = currentSnapshot?.IsElevated == true;
+        int currentIntegrityRid = currentSnapshot?.IntegrityRid ?? 0;
+        const uint ProcessQueryLimitedInformation = 0x1000;
+        const int ErrorAccessDenied = 5;
+
+        IntPtr targetProcess = DragDropPermissionNativeMethods.OpenProcess(
+            ProcessQueryLimitedInformation,
+            false,
+            targetPid);
+        if (targetProcess == IntPtr.Zero)
+        {
+            int error = Marshal.GetLastWin32Error();
+            return error == ErrorAccessDenied && !currentElevated;
+        }
+
+        try
+        {
+            if (!TryReadProcessElevationSnapshot(
+                    targetProcess,
+                    out bool targetElevated,
+                    out int targetIntegrityRid,
+                    out int tokenError))
+            {
+                return tokenError == ErrorAccessDenied && !currentElevated;
+            }
+
+            if (targetElevated && !currentElevated)
+            {
+                return true;
+            }
+
+            return currentIntegrityRid > 0 &&
+                   targetIntegrityRid > currentIntegrityRid;
+        }
+        finally
+        {
+            DragDropPermissionNativeMethods.CloseHandle(targetProcess);
+        }
+    }
+
+    private static ProcessElevationSnapshot? GetCurrentProcessElevationSnapshot()
+    {
+        ProcessElevationSnapshot? cached = Volatile.Read(ref s_cachedCurrentProcessElevation);
+        if (cached is not null)
+        {
+            return cached;
+        }
+
+        if (!TryReadProcessElevationSnapshot(
+                DragDropPermissionNativeMethods.GetCurrentProcess(),
+                out bool isElevated,
+                out int integrityRid,
+                out _))
+        {
+            return null;
+        }
+
+        var snapshot = new ProcessElevationSnapshot(isElevated, integrityRid);
+        Volatile.Write(ref s_cachedCurrentProcessElevation, snapshot);
+        return snapshot;
+    }
+
+    private static bool TryReadProcessElevationSnapshot(
+        IntPtr processHandle,
+        out bool isElevated,
+        out int integrityRid,
+        out int win32Error)
+    {
+        isElevated = false;
+        integrityRid = 0;
+        win32Error = 0;
+
+        const uint TokenQuery = 0x0008;
+        if (!DragDropPermissionNativeMethods.OpenProcessToken(processHandle, TokenQuery, out IntPtr tokenHandle))
+        {
+            win32Error = Marshal.GetLastWin32Error();
+            return false;
+        }
+
+        try
+        {
+            int elevationSize = Marshal.SizeOf<DragDropPermissionNativeMethods.TokenElevation>();
+            IntPtr elevationBuffer = Marshal.AllocHGlobal(elevationSize);
+            try
+            {
+                if (!DragDropPermissionNativeMethods.GetTokenInformation(
+                        tokenHandle,
+                        DragDropPermissionNativeMethods.TokenInformationClass.TokenElevation,
+                        elevationBuffer,
+                        elevationSize,
+                        out _))
+                {
+                    win32Error = Marshal.GetLastWin32Error();
+                    return false;
+                }
+
+                var elevation = Marshal.PtrToStructure<DragDropPermissionNativeMethods.TokenElevation>(elevationBuffer);
+                isElevated = elevation.TokenIsElevated != 0;
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(elevationBuffer);
+            }
+
+            _ = DragDropPermissionNativeMethods.GetTokenInformation(
+                tokenHandle,
+                DragDropPermissionNativeMethods.TokenInformationClass.TokenIntegrityLevel,
+                IntPtr.Zero,
+                0,
+                out int labelLength);
+            if (labelLength > 0)
+            {
+                IntPtr labelBuffer = Marshal.AllocHGlobal(labelLength);
+                try
+                {
+                    if (DragDropPermissionNativeMethods.GetTokenInformation(
+                            tokenHandle,
+                            DragDropPermissionNativeMethods.TokenInformationClass.TokenIntegrityLevel,
+                            labelBuffer,
+                            labelLength,
+                            out _))
+                    {
+                        var label = Marshal.PtrToStructure<DragDropPermissionNativeMethods.TokenMandatoryLabel>(labelBuffer);
+                        IntPtr subCountPtr = DragDropPermissionNativeMethods.GetSidSubAuthorityCount(label.Label.Sid);
+                        if (subCountPtr != IntPtr.Zero)
+                        {
+                            byte count = Marshal.ReadByte(subCountPtr);
+                            if (count > 0)
+                            {
+                                IntPtr ridPtr = DragDropPermissionNativeMethods.GetSidSubAuthority(
+                                    label.Label.Sid,
+                                    (uint)(count - 1));
+                                integrityRid = Marshal.ReadInt32(ridPtr);
+                            }
+                        }
+                    }
+                }
+                finally
+                {
+                    Marshal.FreeHGlobal(labelBuffer);
+                }
+            }
+
+            return true;
+        }
+        finally
+        {
+            DragDropPermissionNativeMethods.CloseHandle(tokenHandle);
+        }
+    }
+
     [StructLayout(LayoutKind.Sequential)]
     public struct POINT
     {
@@ -2573,6 +3566,25 @@ public static partial class Win32Helper
         out POINT screenPoint)
     {
         screenPoint = default;
+        if (relativeTo?.XamlRoot is { } pointerRoot &&
+            e.Pointer.PointerDeviceType is
+                Microsoft.UI.Input.PointerDeviceType.Touch or
+                Microsoft.UI.Input.PointerDeviceType.Pen)
+        {
+            Windows.Foundation.Point touchPos = e.GetCurrentPoint(null).Position;
+            double touchScale = GetDpiScaleForWindow(hWnd, pointerRoot);
+            var touchOrigin = default(POINT);
+            if (ClientToScreen(hWnd, ref touchOrigin))
+            {
+                screenPoint = new POINT
+                {
+                    X = touchOrigin.X + (int)Math.Round(touchPos.X * touchScale),
+                    Y = touchOrigin.Y + (int)Math.Round(touchPos.Y * touchScale),
+                };
+                return true;
+            }
+        }
+
         uint messagePos = GetMessagePos();
         if (messagePos != 0)
         {
@@ -2593,7 +3605,7 @@ public static partial class Win32Helper
             return false;
         }
 
-        Windows.Foundation.Point position = e.GetCurrentPoint(relativeTo).Position;
+        Windows.Foundation.Point position = e.GetCurrentPoint(null).Position;
         double scale = GetDpiScaleForWindow(hWnd, xamlRoot);
         var clientOrigin = default(POINT);
         if (!ClientToScreen(hWnd, ref clientOrigin))
@@ -2627,58 +3639,7 @@ public static partial class Win32Helper
         public uint dwFlags;
     }
 
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-    private struct MONITORINFOEX
-    {
-        public int cbSize;
-        public RECT rcMonitor;
-        public RECT rcWork;
-        public uint dwFlags;
 
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
-        public string szDevice;
-    }
-
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-    private struct DEVMODE
-    {
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
-        public string dmDeviceName;
-        public short dmSpecVersion;
-        public short dmDriverVersion;
-        public short dmSize;
-        public short dmDriverExtra;
-        public int dmFields;
-        public int dmPositionX;
-        public int dmPositionY;
-        public int dmDisplayOrientation;
-        public int dmDisplayFixedOutput;
-        public short dmColor;
-        public short dmDuplex;
-        public short dmYResolution;
-        public short dmTTOption;
-        public short dmCollate;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
-        public string dmFormName;
-        public short dmLogPixels;
-        public int dmBitsPerPel;
-        public int dmPelsWidth;
-        public int dmPelsHeight;
-        public int dmDisplayFlags;
-        public int dmDisplayFrequency;
-        // R19-S7-10: the tail of DEVMODEW must be present. Without these eight
-        // members the marshalled struct is 188 bytes instead of the 220 the OS
-        // expects, and dmSize (Marshal.SizeOf) therefore under-reports the
-        // buffer EnumDisplaySettingsW writes into.
-        public int dmICMMethod;
-        public int dmICMIntent;
-        public int dmMediaType;
-        public int dmDitherType;
-        public int dmReserved1;
-        public int dmReserved2;
-        public int dmPanningWidth;
-        public int dmPanningHeight;
-    }
 
     private const uint MonitorInfoPrimary = 0x00000001;
 
@@ -2690,28 +3651,7 @@ public static partial class Win32Helper
         double DpiScale,
         string StableId);
 
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-    private struct DISPLAY_DEVICEW
-    {
-        public int cb;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
-        public string DeviceName;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)]
-        public string DeviceString;
-        public uint StateFlags;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)]
-        public string DeviceID;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)]
-        public string DeviceKey;
-    }
 
-    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool EnumDisplayDevicesW(
-        string? lpDevice,
-        uint iDevNum,
-        ref DISPLAY_DEVICEW lpDisplayDevice,
-        uint dwFlags);
 
     /// <summary>
     /// Returns the display adapter (PNP device id and description) backing the
@@ -2735,15 +3675,15 @@ public static partial class Win32Helper
 
             var adapter = new DISPLAY_DEVICEW
             {
-                cb = Marshal.SizeOf<DISPLAY_DEVICEW>()
+                cb = DISPLAY_DEVICEW.SizeInBytes
             };
             if (!EnumDisplayDevicesW(monitor.DeviceName, 0, ref adapter, 0))
             {
                 return false;
             }
 
-            deviceId = adapter.DeviceID ?? string.Empty;
-            deviceString = adapter.DeviceString ?? string.Empty;
+            deviceId = adapter.GetDeviceId();
+            deviceString = adapter.GetDeviceString();
             return true;
         }
 
@@ -2764,12 +3704,7 @@ public static partial class Win32Helper
     [LibraryImport("user32.dll")]
     public static partial IntPtr MonitorFromWindow(IntPtr hWnd, uint dwFlags);
 
-    [DllImport("user32.dll", EntryPoint = "EnumDisplaySettingsW", CharSet = CharSet.Unicode)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool EnumDisplaySettings(
-        string lpszDeviceName,
-        int iModeNum,
-        ref DEVMODE lpDevMode);
+
 
     private enum MonitorDpiType
     {
@@ -2807,10 +3742,7 @@ public static partial class Win32Helper
     [return: MarshalAs(UnmanagedType.Bool)]
     public static partial bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFO lpmi);
 
-    [DllImport("user32.dll", EntryPoint = "GetMonitorInfoW", CharSet = CharSet.Unicode, SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool GetMonitorInfoEx(IntPtr hMonitor, ref MONITORINFOEX lpmi);
-
     public delegate bool MonitorEnumProc(IntPtr hMonitor, IntPtr hdcMonitor, ref RECT lprcMonitor, IntPtr dwData);
 
     [LibraryImport("user32.dll", SetLastError = true)]
@@ -2941,23 +3873,25 @@ public static partial class Win32Helper
 
             var monitorInfo = new MONITORINFOEX
             {
-                cbSize = Marshal.SizeOf<MONITORINFOEX>(),
-                szDevice = string.Empty
+                cbSize = MONITORINFOEX.SizeInBytes
             };
-            if (!GetMonitorInfoEx(monitor, ref monitorInfo) ||
-                string.IsNullOrWhiteSpace(monitorInfo.szDevice))
+            if (!GetMonitorInfoEx(monitor, ref monitorInfo))
+            {
+                return WidgetDisplayRefreshRatePolicy.DefaultRefreshRateHz;
+            }
+
+            string deviceName = monitorInfo.GetDeviceName();
+            if (string.IsNullOrWhiteSpace(deviceName))
             {
                 return WidgetDisplayRefreshRatePolicy.DefaultRefreshRateHz;
             }
 
             var mode = new DEVMODE
             {
-                dmDeviceName = string.Empty,
-                dmFormName = string.Empty,
-                dmSize = (short)Marshal.SizeOf<DEVMODE>()
+                dmSize = DEVMODE.SizeInBytes
             };
-            return EnumDisplaySettings(monitorInfo.szDevice, EnumCurrentSettings, ref mode)
-                ? WidgetDisplayRefreshRatePolicy.Normalize((uint)Math.Max(0, mode.dmDisplayFrequency))
+            return EnumDisplaySettings(deviceName, EnumCurrentSettings, ref mode)
+                ? WidgetDisplayRefreshRatePolicy.Normalize(mode.dmDisplayFrequency)
                 : WidgetDisplayRefreshRatePolicy.DefaultRefreshRateHz;
         }
         catch (Exception ex) when (
@@ -3007,12 +3941,11 @@ public static partial class Win32Helper
             {
                 var info = new MONITORINFOEX
                 {
-                    cbSize = Marshal.SizeOf<MONITORINFOEX>(),
-                    szDevice = string.Empty
+                    cbSize = MONITORINFOEX.SizeInBytes
                 };
                 if (GetMonitorInfoEx(hMonitor, ref info))
                 {
-                    string deviceName = info.szDevice ?? string.Empty;
+                    string deviceName = info.GetDeviceName();
                     areas.Add(new MonitorWorkAreaInfo(
                         info.rcMonitor,
                         info.rcWork,
@@ -3057,52 +3990,8 @@ public static partial class Win32Helper
     /// sleep, and display-mode switches, so persisted monitor references key
     /// on this value.
     /// </summary>
-    public static string ResolveStableMonitorId(string? deviceName)
-    {
-        string fallback = string.IsNullOrWhiteSpace(deviceName) ? "unknown-display" : deviceName.Trim();
-        if (string.IsNullOrWhiteSpace(deviceName))
-        {
-            return fallback;
-        }
-
-        try
-        {
-            var displayDevice = new DisplayDevice
-            {
-                Size = Marshal.SizeOf<DisplayDevice>(),
-                DeviceName = string.Empty,
-                DeviceString = string.Empty,
-                DeviceId = string.Empty,
-                DeviceKey = string.Empty
-            };
-            if (EnumDisplayDevices(
-                    deviceName,
-                    0,
-                    ref displayDevice,
-                    EddGetDeviceInterfaceName))
-            {
-                if (!string.IsNullOrWhiteSpace(displayDevice.DeviceId))
-                {
-                    return displayDevice.DeviceId.Trim();
-                }
-
-                if (!string.IsNullOrWhiteSpace(displayDevice.DeviceKey))
-                {
-                    return displayDevice.DeviceKey.Trim();
-                }
-            }
-        }
-        catch (Exception ex) when (
-            ex is DllNotFoundException or
-                EntryPointNotFoundException or
-                BadImageFormatException or
-                MarshalDirectiveException or
-                TypeLoadException)
-        {
-        }
-
-        return fallback;
-    }
+    public static string ResolveStableMonitorId(string? deviceName) =>
+        ResolveActiveMonitorStableId(deviceName);
 
     /// <summary>
     /// Open a file or URL using the default associated application.
@@ -3123,15 +4012,12 @@ public static partial class Win32Helper
         // legacy SE_ERR_NOASSOC (31) that raw ShellExecute returns.
         const int ErrorNoAssociation = 1155;
 
-        string directory = ResolveShellLaunchDirectory(path);
+        string effectivePath = ResolveEffectiveOpenTargetAndDirectory(path, out string directory);
+
         // Which implementation and branch handled this open is the only way to
         // tell "Windows accepted it" from "the app actually started" after the
-        // fact; the release build only ever runs the Rust implementation.
-        string explorerBackend =
-            ExplorerShellLaunchBackendPolicy.Current ==
-                ExplorerShellLaunchBackendMode.Rust
-                ? "rust"
-                : "csharp";
+        // fact; all builds run the Rust implementation unconditionally.
+        string explorerBackend = "rust";
         if (ExplorerLaunchCircuitBreaker.ShouldBypassExplorerHostedLaunch())
         {
             // #455: RPC-class failures mean the Explorer desktop thread is
@@ -3140,12 +4026,12 @@ public static partial class Win32Helper
             // path until the breaker sees a restarted shell.
             App.Log(
                 "[OpenFile] Explorer-hosted launch bypassed (circuit open, explorer restarted or RPC failures) " +
-                $"path='{path}'");
+                $"path='{effectivePath}'");
         }
         else if (ExplorerShellLaunchService.TryOpen(
-                path,
+                effectivePath,
                 directory,
-                "open",
+                string.Empty,
                 out string? explorerLaunchError,
                 out ExplorerShellLaunchNativeCallResult? explorerLaunchResult,
                 out int explorerLaunchHResult))
@@ -3153,7 +4039,7 @@ public static partial class Win32Helper
             ExplorerLaunchCircuitBreaker.RecordSuccess();
             App.Log(
                 $"[OpenFile] backend=explorer-hosted implementation={explorerBackend} " +
-                $"path='{path}'" +
+                $"path='{effectivePath}'" +
                 (explorerLaunchResult is { } native
                     ? $" applicationHr=0x{native.ApplicationHResult:X8}" +
                       $" executeHr=0x{native.ExecuteHResult:X8}"
@@ -3164,30 +4050,46 @@ public static partial class Win32Helper
         {
             ExplorerLaunchCircuitBreaker.RecordFailure(explorerLaunchHResult);
             App.Log(
-                $"[OpenFile] Explorer-hosted launch unavailable for '{path}': " +
+                $"[OpenFile] Explorer-hosted launch unavailable for '{effectivePath}': " +
                 $"implementation={explorerBackend} " +
                 $"{explorerLaunchError ?? "unknown error"}. Falling back to local ShellExecuteEx.");
         }
 
-        var startInfo = new ProcessStartInfo
-        {
-            FileName = path,
-            UseShellExecute = true,
-            WorkingDirectory = directory
-            // Deliberately no Verb (feedback 246): a NULL verb is the desktop
-            // double-click dispatch. An explicit "open" verb both forces
-            // default-verb classes (templates: feedback 366) open as regular
-            // documents and breaks when the OS-side "open" resolution alone
-            // is damaged — the same machine still double-clicks fine.
-        };
-
         using IDisposable? electronRunAsNodeScope = SuppressElectronRunAsNodeForChildLaunch();
         LocalShellExecuteCompletionMarker pendingLocalLaunch =
-            WatchPendingLocalShellExecute(path);
+            WatchPendingLocalShellExecute(effectivePath);
 
         try
         {
-            Process.Start(startInfo);
+            // Deliberately pass a NULL verb (feedback 246): that is the desktop
+            // double-click dispatch. Forward ownerWindow + SEE_MASK_NOASYNC and
+            // grant foreground activation so UAC/SmartScreen prompts parent to
+            // the widget and launched apps activate without foreground-lock delay.
+            _ = AllowSetForegroundWindow(uint.MaxValue);
+            var executeInfo = new ElevatedLaunchNativeMethods.ShellExecuteInfo
+            {
+                Size = (uint)Marshal.SizeOf<ElevatedLaunchNativeMethods.ShellExecuteInfo>(),
+                Mask = 0x00000100u, // SEE_MASK_NOASYNC
+                OwnerWindow = ownerWindow,
+                Verb = null,
+                FileName = effectivePath,
+                Parameters = null,
+                Directory = string.IsNullOrWhiteSpace(directory) ? null : directory,
+                Show = 1 // SW_SHOWNORMAL
+            };
+            if (!ElevatedLaunchNativeMethods.ShellExecuteEx(ref executeInfo))
+            {
+                int errorCode = Marshal.GetLastWin32Error();
+                if (errorCode == 1223) // ERROR_CANCELLED (e.g. user dismissed UAC/SmartScreen)
+                {
+                    pendingLocalLaunch.MarkCompleted();
+                    App.Log($"[OpenFile] User cancelled launch (ERROR_CANCELLED) for '{path}'");
+                    return true;
+                }
+
+                throw new Win32Exception(errorCode);
+            }
+
             pendingLocalLaunch.MarkCompleted();
             App.Log(
                 $"[OpenFile] backend=local-shell-execute path='{path}'");
@@ -3222,45 +4124,71 @@ public static partial class Win32Helper
 
     /// <summary>
     /// Opens <paramref name="path"/> locally with the Shell's default verb — the
-    /// dispatch a desktop double-click performs — instead of the explicit "open"
-    /// verb, and without delegating to the Explorer desktop process. Used for the
-    /// classes where an explicit "open" verb is wrong or fragile: folder
-    /// shortcuts (#459, third-party file managers register as the Folder default
-    /// handler), template documents (feedback 366, the default "New" verb creates
-    /// a copy instead of opening — and enabling an overwrite of — the template),
-    /// and shortcuts to local files (feedback 246, the default verb is exactly
-    /// what the desktop dispatches and local failures throw instead of dying
-    /// silently in Explorer's fire-and-forget). Shares the local-launch pipeline
-    /// (environment scrub, pending observation) with the fallback in
-    /// <see cref="OpenFileOrChooseApp(IntPtr, string)"/>.
+    /// dispatch a desktop double-click performs — instead of an explicit verb,
+    /// and without delegating to the Explorer desktop process.
     /// </summary>
-    internal static bool OpenWithDefaultVerbLocally(string path, string workingDirectory)
-    {
-        var startInfo = new ProcessStartInfo
-        {
-            FileName = path,
-            UseShellExecute = true,
-            WorkingDirectory = workingDirectory
-            // Deliberately no Verb: a NULL verb is the desktop double-click
-            // dispatch, which resolves the target's default handler.
-        };
+    internal static bool OpenWithDefaultVerbLocally(string path, string workingDirectory) =>
+        OpenWithDefaultVerbLocally(IntPtr.Zero, path, workingDirectory);
 
+    internal static bool OpenWithDefaultVerbLocally(
+        IntPtr ownerWindow,
+        string path,
+        string workingDirectory) =>
+        OpenWithDefaultVerbLocally(ownerWindow, path, workingDirectory, out _) != ShellLaunchOutcome.Failed;
+
+    internal static ShellLaunchOutcome OpenWithDefaultVerbLocally(
+        IntPtr ownerWindow,
+        string path,
+        string workingDirectory,
+        out ShellLaunchOutcome outcome)
+    {
         using IDisposable? electronRunAsNodeScope = SuppressElectronRunAsNodeForChildLaunch();
         LocalShellExecuteCompletionMarker pendingLocalLaunch =
             WatchPendingLocalShellExecute(path);
 
         try
         {
-            Process.Start(startInfo);
+            // Deliberately pass a NULL verb: that is the desktop double-click
+            // dispatch, resolving the target's default handler directly via
+            // ShellExecuteExW without SEE_MASK_NOCLOSEPROCESS handle waits.
+            _ = AllowSetForegroundWindow(uint.MaxValue);
+            string effectivePath = ResolveEffectiveLocalLaunchPaths(path, workingDirectory, out string? effectiveWorkingDir);
+            var executeInfo = new ElevatedLaunchNativeMethods.ShellExecuteInfo
+            {
+                Size = (uint)Marshal.SizeOf<ElevatedLaunchNativeMethods.ShellExecuteInfo>(),
+                Mask = 0x00000100u, // SEE_MASK_NOASYNC
+                OwnerWindow = ownerWindow,
+                Verb = null,
+                FileName = effectivePath,
+                Parameters = null,
+                Directory = effectiveWorkingDir,
+                Show = 1 // SW_SHOWNORMAL
+            };
+            if (!ElevatedLaunchNativeMethods.ShellExecuteEx(ref executeInfo))
+            {
+                int errorCode = Marshal.GetLastWin32Error();
+                if (errorCode == 1223) // ERROR_CANCELLED
+                {
+                    pendingLocalLaunch.MarkCompleted();
+                    App.Log($"[OpenFile] User cancelled default-verb launch (ERROR_CANCELLED) for '{path}'");
+                    outcome = ShellLaunchOutcome.UserCancelled;
+                    return outcome;
+                }
+
+                throw new Win32Exception(errorCode);
+            }
+
             pendingLocalLaunch.MarkCompleted();
             App.Log(
                 $"[OpenFile] backend=local-default-verb path='{path}'");
-            return true;
+            outcome = ShellLaunchOutcome.Launched;
+            return outcome;
         }
         catch (Exception ex)
         {
             App.Log($"[OpenFile] Failed to open '{path}' with the default verb: {ex.Message}");
-            return false;
+            outcome = ShellLaunchOutcome.Failed;
+            return outcome;
         }
     }
 
@@ -3277,31 +4205,7 @@ public static partial class Win32Helper
     /// </summary>
     private static IDisposable? SuppressElectronRunAsNodeForChildLaunch()
     {
-        string? savedElectronRunAsNode = Environment.GetEnvironmentVariable("ELECTRON_RUN_AS_NODE");
-        if (savedElectronRunAsNode is null)
-        {
-            return null;
-        }
-
-        Environment.SetEnvironmentVariable("ELECTRON_RUN_AS_NODE", null);
-        return new EnvironmentVariableRestoreScope("ELECTRON_RUN_AS_NODE", savedElectronRunAsNode);
-    }
-
-    private sealed class EnvironmentVariableRestoreScope : IDisposable
-    {
-        private readonly string _name;
-        private readonly string? _value;
-
-        internal EnvironmentVariableRestoreScope(string name, string? value)
-        {
-            _name = name;
-            _value = value;
-        }
-
-        public void Dispose()
-        {
-            Environment.SetEnvironmentVariable(_name, _value);
-        }
+        return DeskBox.Services.ProcessEnvironmentSyncService.AcquireChildLaunchContaminationScope();
     }
 
     private const int LocalShellExecutePendingLogSeconds = 15;
@@ -3351,20 +4255,24 @@ public static partial class Win32Helper
         }
     }
 
-    private static bool ShowOpenWithDialog(IntPtr ownerWindow, string path)
+    private static unsafe bool ShowOpenWithDialog(IntPtr ownerWindow, string path)
     {
         // Offer the system "Open With" dialog with the real owner window so
         // the user can pick an app instead of getting a silent no-op. A user
         // dismissal returns S_OK on current Windows, so it is reported as
         // handled: no reliable cancellation signal exists.
-        var openAsInfo = new OpenAsInfo
+        int hResult;
+        fixed (char* filePtr = path)
         {
-            File = path,
-            Class = null,
-            Flags = OpenAsInfoFlags.AllowRegistration | OpenAsInfoFlags.Execute
-        };
+            var openAsInfo = new OpenAsInfo
+            {
+                File = filePtr,
+                Class = null,
+                Flags = OpenAsInfoFlags.AllowRegistration | OpenAsInfoFlags.Execute
+            };
 
-        int hResult = SHOpenWithDialog(ownerWindow, ref openAsInfo);
+            hResult = SHOpenWithDialog(ownerWindow, ref openAsInfo);
+        }
         if (hResult < 0)
         {
             App.Log($"[OpenFile] Open With failed with HRESULT 0x{hResult:X8} for '{path}'");
@@ -3382,6 +4290,75 @@ public static partial class Win32Helper
         }
 
         return Path.GetDirectoryName(path) ?? string.Empty;
+    }
+
+    internal static bool OpenWithParametersLocally(
+        IntPtr ownerWindow,
+        string path,
+        string? parameters,
+        string workingDirectory,
+        string? verb = null) =>
+        OpenWithParametersLocally(
+            ownerWindow,
+            path,
+            parameters,
+            workingDirectory,
+            verb,
+            out _) != ShellLaunchOutcome.Failed;
+
+    internal static ShellLaunchOutcome OpenWithParametersLocally(
+        IntPtr ownerWindow,
+        string path,
+        string? parameters,
+        string workingDirectory,
+        string? verb,
+        out ShellLaunchOutcome outcome)
+    {
+        using IDisposable? electronRunAsNodeScope = SuppressElectronRunAsNodeForChildLaunch();
+        LocalShellExecuteCompletionMarker pendingLocalLaunch =
+            WatchPendingLocalShellExecute(path);
+
+        try
+        {
+            _ = AllowSetForegroundWindow(uint.MaxValue);
+            string effectivePath = ResolveEffectiveLocalLaunchPaths(path, workingDirectory, out string? effectiveWorkingDir);
+            var executeInfo = new ElevatedLaunchNativeMethods.ShellExecuteInfo
+            {
+                Size = (uint)Marshal.SizeOf<ElevatedLaunchNativeMethods.ShellExecuteInfo>(),
+                Mask = 0x00000100u, // SEE_MASK_NOASYNC
+                OwnerWindow = ownerWindow,
+                Verb = string.IsNullOrWhiteSpace(verb) ? null : verb,
+                FileName = effectivePath,
+                Parameters = string.IsNullOrWhiteSpace(parameters) ? null : parameters,
+                Directory = effectiveWorkingDir,
+                Show = 1 // SW_SHOWNORMAL
+            };
+            if (!ElevatedLaunchNativeMethods.ShellExecuteEx(ref executeInfo))
+            {
+                int errorCode = Marshal.GetLastWin32Error();
+                if (errorCode == 1223) // ERROR_CANCELLED
+                {
+                    pendingLocalLaunch.MarkCompleted();
+                    App.Log($"[OpenFile] User cancelled parameterized launch (ERROR_CANCELLED) for '{path}'");
+                    outcome = ShellLaunchOutcome.UserCancelled;
+                    return outcome;
+                }
+
+                throw new Win32Exception(errorCode);
+            }
+
+            pendingLocalLaunch.MarkCompleted();
+            App.Log(
+                $"[OpenFile] backend=local-parameterized-launch path='{path}'");
+            outcome = ShellLaunchOutcome.Launched;
+            return outcome;
+        }
+        catch (Exception ex)
+        {
+            App.Log($"[OpenFile] Failed parameterized launch for '{path}': {ex.Message}");
+            outcome = ShellLaunchOutcome.Failed;
+            return outcome;
+        }
     }
 
     private static bool TryOpenUncWithExplorer(IntPtr ownerWindow, string path)
@@ -3438,31 +4415,148 @@ public static partial class Win32Helper
         Execute = 0x00000004
     }
 
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-    private struct OpenAsInfo
-    {
-        [MarshalAs(UnmanagedType.LPWStr)]
-        public string File;
 
-        [MarshalAs(UnmanagedType.LPWStr)]
-        public string? Class;
-
-        public OpenAsInfoFlags Flags;
-    }
 
     /// <summary>
-    /// Open Windows Explorer with the specified file selected.
+    /// Open Windows Explorer with the specified file selected, resolving MSIX
+    /// LocalCache VFS redirects, junctions, and falling back to the nearest
+    /// existing ancestor directory when the leaf path has not been created yet.
     /// </summary>
     public static void ShowInExplorer(string path)
     {
-        var result = ShellExecute(IntPtr.Zero, "open", "explorer.exe",
-            $"/select,\"{path}\"", null, SW_SHOWNORMAL);
+        (string resolvedPath, bool selectTarget) = ResolveExplorerTarget(path);
+        if (string.IsNullOrWhiteSpace(resolvedPath))
+        {
+            return;
+        }
+
+        string arguments = selectTarget
+            ? $"/select,\"{resolvedPath}\""
+            : $"\"{resolvedPath}\"";
+        using IDisposable? electronRunAsNodeScope = SuppressElectronRunAsNodeForChildLaunch();
+        _ = AllowSetForegroundWindow(uint.MaxValue);
+        var result = ShellExecute(
+            IntPtr.Zero,
+            "open",
+            "explorer.exe",
+            arguments,
+            Environment.SystemDirectory,
+            SW_SHOWNORMAL);
 
         // ShellExecute returns an error code (<= 32) when it fails.
         if ((long)result <= 32)
         {
-            App.Log($"[ShowInExplorer] ShellExecute failed for '{path}', error code={(long)result}");
+            App.Log($"[ShowInExplorer] ShellExecute failed for '{path}' (resolved '{resolvedPath}'), error code={(long)result}");
         }
+    }
+
+    internal static string ResolveUnvirtualizedPhysicalPath(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return string.Empty;
+        }
+
+        string trimmed = path.Trim();
+        string candidate;
+        try
+        {
+            candidate = Path.GetFullPath(trimmed);
+        }
+        catch
+        {
+            return trimmed;
+        }
+
+        if (TryGetFinalPath(candidate, out string finalPath))
+        {
+            return finalPath;
+        }
+
+        var relativeSegments = new Stack<string>();
+        string? current = candidate;
+        while (!string.IsNullOrWhiteSpace(current))
+        {
+            string? parent = Path.GetDirectoryName(current);
+            if (string.IsNullOrWhiteSpace(parent) ||
+                string.Equals(parent, current, StringComparison.OrdinalIgnoreCase))
+            {
+                break;
+            }
+
+            string segment = Path.GetFileName(current);
+            if (!string.IsNullOrWhiteSpace(segment))
+            {
+                relativeSegments.Push(segment);
+            }
+
+            if (TryGetFinalPath(parent, out string ancestorFinal))
+            {
+                string combined = ancestorFinal;
+                while (relativeSegments.Count > 0)
+                {
+                    combined = Path.Combine(combined, relativeSegments.Pop());
+                }
+
+                return combined;
+            }
+
+            current = parent;
+        }
+
+        return candidate;
+    }
+
+    internal static (string TargetPath, bool SelectTarget) ResolveExplorerTarget(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return (string.Empty, false);
+        }
+
+        string candidate;
+        try
+        {
+            candidate = Path.GetFullPath(path.Trim());
+        }
+        catch
+        {
+            candidate = path.Trim();
+        }
+
+        if (TryGetFinalPath(candidate, out string finalPath))
+        {
+            return (finalPath, true);
+        }
+
+        if (File.Exists(candidate) || Directory.Exists(candidate))
+        {
+            return (candidate, true);
+        }
+
+        string? ancestor = Path.GetDirectoryName(candidate);
+        while (!string.IsNullOrWhiteSpace(ancestor))
+        {
+            if (TryGetFinalPath(ancestor, out string ancestorFinalPath))
+            {
+                return (ancestorFinalPath, false);
+            }
+
+            if (Directory.Exists(ancestor))
+            {
+                return (ancestor, false);
+            }
+
+            string? next = Path.GetDirectoryName(ancestor);
+            if (string.Equals(next, ancestor, StringComparison.OrdinalIgnoreCase))
+            {
+                break;
+            }
+
+            ancestor = next;
+        }
+
+        return (candidate, true);
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -3473,12 +4567,24 @@ public static partial class Win32Helper
         public int apartmentType;
     }
 
+    public static void TrySetWindowCloaked(IntPtr hwnd, bool cloaked)
+    {
+        if (hwnd == IntPtr.Zero)
+        {
+            return;
+        }
+
+        int value = cloaked ? 1 : 0;
+        _ = DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, ref value, sizeof(int));
+    }
+
     [LibraryImport("CoreMessaging.dll")]
     public static partial int CreateDispatcherQueueController(
         DispatcherQueueOptions options,
-        ref IntPtr dispatcherQueueController);
+        out IntPtr dispatcherQueueController);
 
-    private static IntPtr _dispatcherQueueController = IntPtr.Zero;
+    [ThreadStatic]
+    private static IntPtr t_dispatcherQueueController;
 
     /// <summary>
     /// Ensures that a UWP DispatcherQueue is initialized on the current thread.
@@ -3491,7 +4597,7 @@ public static partial class Win32Helper
             return;
         }
 
-        if (_dispatcherQueueController == IntPtr.Zero)
+        if (t_dispatcherQueueController == IntPtr.Zero)
         {
             DispatcherQueueOptions options = new DispatcherQueueOptions
             {
@@ -3500,151 +4606,7 @@ public static partial class Win32Helper
                 apartmentType = 2 // DQTAT_COM_STA
             };
 
-            // Claim-then-create: two threads can pass the zero-check
-            // concurrently; only the winner creates the controller (a
-            // racing overwrite would leak the first controller's
-            // dispatcher thread). The native API writes the handle through
-            // a local; a failed creation re-arms the zero state.
-            if (Interlocked.CompareExchange(
-                    ref _dispatcherQueueController,
-                    (IntPtr)1,
-                    IntPtr.Zero) == IntPtr.Zero)
-            {
-                IntPtr controller = IntPtr.Zero;
-                try
-                {
-                    CreateDispatcherQueueController(options, ref controller);
-                }
-                finally
-                {
-                    _dispatcherQueueController = controller;
-                    if (controller == IntPtr.Zero)
-                    {
-                        // Failed: release the claim so a later call retries
-                        // instead of silently running without a dispatcher.
-                        Interlocked.Exchange(ref _dispatcherQueueController, IntPtr.Zero);
-                        App.Log("[Win32Helper] CreateDispatcherQueueController failed; system dispatcher unavailable");
-                    }
-                }
-            }
-        }
-    }
-
-    // ------------------------------------------------------------------
-    // Process integrity (User Interface Privilege Isolation)
-    // ------------------------------------------------------------------
-
-    private const uint ProcessQueryLimitedInformation = 0x1000;
-    private const uint TokenQueryAccess = 0x0008;
-    private const int TokenIntegrityLevelInformation = 25;
-
-    [LibraryImport("kernel32.dll", SetLastError = true)]
-    private static partial IntPtr OpenProcess(
-        uint desiredAccess,
-        [MarshalAs(UnmanagedType.Bool)] bool inheritHandle,
-        uint processId);
-
-    [LibraryImport("kernel32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool CloseHandle(IntPtr handle);
-
-    [LibraryImport("advapi32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool OpenProcessToken(IntPtr processHandle, uint desiredAccess, out IntPtr tokenHandle);
-
-    [LibraryImport("advapi32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool GetTokenInformation(
-        IntPtr tokenHandle,
-        int informationClass,
-        IntPtr information,
-        int informationLength,
-        out int returnLength);
-
-    /// <summary>
-    /// Reads a process's mandatory integrity level as the last sub-authority of
-    /// its integrity SID (0x1000 low, 0x2000 medium, 0x3000 high, 0x4000
-    /// system). Returns false when the process cannot be opened or its token
-    /// cannot be queried, which callers must treat as "unknown", never as
-    /// "same level".
-    /// </summary>
-    public static bool TryGetProcessIntegrityRid(uint processId, out int integrityRid)
-    {
-        integrityRid = 0;
-        IntPtr process = OpenProcess(ProcessQueryLimitedInformation, false, processId);
-        if (process == IntPtr.Zero)
-        {
-            return false;
-        }
-
-        try
-        {
-            return TryGetTokenIntegrityRid(process, out integrityRid);
-        }
-        finally
-        {
-            CloseHandle(process);
-        }
-    }
-
-    /// <summary>
-    /// Reads this process's mandatory integrity level. See
-    /// <see cref="TryGetProcessIntegrityRid"/>.
-    /// </summary>
-    public static bool TryGetCurrentProcessIntegrityRid(out int integrityRid)
-    {
-        integrityRid = 0;
-        return TryGetTokenIntegrityRid(GetCurrentProcess(), out integrityRid);
-    }
-
-    private static bool TryGetTokenIntegrityRid(IntPtr process, out int integrityRid)
-    {
-        integrityRid = 0;
-        if (!OpenProcessToken(process, TokenQueryAccess, out IntPtr token))
-        {
-            return false;
-        }
-
-        try
-        {
-            GetTokenInformation(token, TokenIntegrityLevelInformation, IntPtr.Zero, 0, out int size);
-            if (size <= 0)
-            {
-                return false;
-            }
-
-            IntPtr buffer = Marshal.AllocHGlobal(size);
-            try
-            {
-                if (!GetTokenInformation(token, TokenIntegrityLevelInformation, buffer, size, out _))
-                {
-                    return false;
-                }
-
-                // TOKEN_MANDATORY_LABEL: SID_AND_ATTRIBUTES { PSID Sid; DWORD Attributes; }
-                IntPtr sid = Marshal.ReadIntPtr(buffer);
-                if (sid == IntPtr.Zero)
-                {
-                    return false;
-                }
-
-                byte subAuthorityCount = Marshal.ReadByte(sid, 1);
-                if (subAuthorityCount == 0)
-                {
-                    return false;
-                }
-
-                integrityRid = Marshal.ReadInt32(sid, 8 + ((subAuthorityCount - 1) * 4));
-                return true;
-            }
-            finally
-            {
-                Marshal.FreeHGlobal(buffer);
-            }
-        }
-        finally
-        {
-            CloseHandle(token);
+            _ = CreateDispatcherQueueController(options, out t_dispatcherQueueController);
         }
     }
 }

@@ -28,7 +28,7 @@ public sealed class SettingsSliceOwnershipContractTests
     [Fact]
     public void EverySlice_IsExposedAsGetOnlyAndJsonIgnored()
     {
-        Assert.Equal(13, SliceProperties.Length);
+        Assert.Equal(14, SliceProperties.Length);
         Assert.All(SliceProperties, p =>
         {
             Assert.False(p.CanWrite, $"{p.Name} must be get-only");
@@ -39,21 +39,9 @@ public sealed class SettingsSliceOwnershipContractTests
     [Fact]
     public void EveryFacadeProperty_MapsToExactlyOneSliceProperty()
     {
-        // 245 = the merged facade: upstream's 1.5.9 level (243 — batch-51's
-        // 236 plus widgetGroupSwitchAnimationStyle,
-        // musicHideTimelineWhenUnavailable,
-        // fullyElevatedNoticeAcknowledgedUtcTicks (schema v15),
-        // showReleaseNotesAfterUpdate, lastRunVersion, autoDownloadUpdates,
-        // showUpdateToastNotification) plus the two fork-only WidgetShell
-        // passthroughs kept by this merge — WidgetAnimationFrameRate
-        // (frame-rate cap) and WidgetTitleAlignment (title alignment). Both
-        // delegate to WidgetShellSettingsSlice. Re-derived from the merged
-        // src/DeskBox/Models/AppSettings.cs by applying this test's own
-        // predicate (public instance property, CanRead && CanWrite, not
-        // SchemaVersion, property type not *SettingsSlice) over the file
-        // body; the same scan yields 220 at the merge base, 221 on the
-        // pre-merge fork, and 243 on upstream/main.
-        Assert.Equal(245, FacadeProperties.Length);
+        int totalSlicePropertyCount = SliceProperties.Sum(
+            s => s.PropertyType.GetProperties(BindingFlags.Instance | BindingFlags.Public).Length);
+        Assert.Equal(totalSlicePropertyCount, FacadeProperties.Length);
 
         foreach (PropertyInfo facade in FacadeProperties)
         {
@@ -229,22 +217,25 @@ public sealed class SettingsSliceOwnershipContractTests
     private static readonly IReadOnlyDictionary<string, int> FacadeAccessManifest =
         new Dictionary<string, int>(StringComparer.Ordinal)
     {
-        ["src/DeskBox/App.AotHotkeySmoke.cs"] = 2,
-        ["src/DeskBox/App.AotManagedUiSmoke.cs"] = 6,
-        ["src/DeskBox/App.AotTodoNotificationActivationSmoke.cs"] = 5,
-        ["src/DeskBox/App.AotTodoNotificationForwardingSmoke.cs"] = 4,
-        ["src/DeskBox/App.AotTodoNotificationSurfaceSmoke.cs"] = 5,
-        ["src/DeskBox/App.AotTodoNotificationUserClickSmoke.cs"] = 8,
-        ["src/DeskBox/App.AotTodoRecurrenceReminderSmoke.cs"] = 6,
-        ["src/DeskBox/App.AotWeatherSettingsPersistenceSmoke.cs"] = 17,
-        ["src/DeskBox/App.AotWeatherSurfacePersistenceSmoke.cs"] = 17,
         ["src/DeskBox/App.DiagnosticsBundle.cs"] = 6,
         ["src/DeskBox/App.ImmediateHiddenWorkingSetTrim.cs"] = 2,
         ["src/DeskBox/App.Tray.cs"] = 3,
-        // 38 = fork's 36 plus upstream 1.5.9's update-check wiring reads
-        // (LastRunVersion, ShowUpdateToastNotification, ShowReleaseNotes-
-        // AfterUpdate, AutoDownloadUpdates) adopted by the merge.
-        ["src/DeskBox/App.xaml.cs"] = 38,
+        ["src/DeskBox/App.xaml.cs"] = 36,
+        // Layout-write facade (batch R2/R5/R9): 10 = R2's eight plus the
+        // switch-animation default write (R5) plus the groups master switch
+        // the restore-defaults command carries (R9 — snapshots strip the
+        // layout domain, so the reset rides ApplyGroupNavigationDefaults).
+        ["src/DeskBox/Services/InProcessSettingsWidgetActions.cs"] = 10,
+        // Capsule override resetter (batch R2): 8 = Widgets/WidgetGroups
+        // scans shared by the host mirror and the main-process executor.
+        ["src/DeskBox/Services/CapsuleOverrideResetter.cs"] = 8,
+        // Settings host (batch 3c-3b): 8 = the reload bridge diffing theme
+        // (3 fields), language, and nothing else against the pre-reload
+        // state to decide which host-side replay to run. Deep review R13-3
+        // (+3): the search-hotkey controller's local mirror computations
+        // (Search gesture 2 fields + main activation kind/modifiers/key)
+        // replaced per-keystroke pipe round trips.
+        ["src/DeskBox/App.SettingsHost.cs"] = 11,
         ["src/DeskBox/Controls/DesktopOrganizationPreviewCard.xaml.cs"] = 11,
         ["src/DeskBox/Controls/DesktopOrganizationTaskView.Appearance.cs"] = 1,
         ["src/DeskBox/Controls/DesktopOrganizationTaskView.xaml.cs"] = 1,
@@ -255,20 +246,19 @@ public sealed class SettingsSliceOwnershipContractTests
         ["src/DeskBox/Controls/WidgetContents/FileSurfaceContent.StackPopover.cs"] = 16,
         ["src/DeskBox/Controls/WidgetContents/FileSurfaceContent.xaml.cs"] = 5,
         ["src/DeskBox/Controls/WidgetContents/QuickCaptureSurfaceContent.xaml.cs"] = 6,
-        ["src/DeskBox/Controls/WidgetContents/SearchWidgetContent.xaml.cs"] = 6,
         ["src/DeskBox/Controls/WidgetContents/TodoWidgetContent.Menus.cs"] = 1,
         ["src/DeskBox/Controls/WidgetContents/TodoWidgetContent.xaml.cs"] = 1,
         ["src/DeskBox/Controls/WidgetShell.xaml.cs"] = 2,
         ["src/DeskBox/Services/AutoStartDefaultPolicy.cs"] = 1,
         ["src/DeskBox/Services/DataBackupSettingsPolicy.cs"] = 15,
         ["src/DeskBox/Services/DesktopAutoOrganizationWatcher.cs"] = 13,
-        // Upstream's snapshot measured 5 (legacy 4 + the HookProbeWanted gate
-        // read). The fork keeps the enabled-state read/write/rollback triple in
-        // both toggle paths, which is 8 facade reads of
-        // DesktopDoubleClickEnabled; the merge preserved the fork's 8.
-        // R8-AB: +1 — RefreshRegistrationAsync reads the enabled slice for the
-        // async handshake decision (DEF-087). Re-measured on the merged tree: 9.
+        // 5 = legacy 4 + DesktopDoubleClickEnabled read backing the hook
+        // watchdog's HookProbeWanted gate (activation service line 122).
         ["src/DeskBox/Services/DesktopDoubleClickActivationService.cs"] = 9,
+        // Hotkey facade: 1 = the desktop double-click no-service fallback
+        // writing the preference directly, exactly the passthrough the
+        // settings window used inline before the facade.
+        ["src/DeskBox/Services/InProcessSettingsHotkeyActions.cs"] = 1,
         // TodoSettingsCoordinator reads Settings.Widgets once in the
         // reminder-reconcile change guard: the Todo widget id set has no
         // slice projection, and watching it keeps external widget deletions
@@ -284,7 +274,10 @@ public sealed class SettingsSliceOwnershipContractTests
         ["src/DeskBox/Services/DirectStartupService.cs"] = 2,
         ["src/DeskBox/Services/DragDropPermissionService.cs"] = 3,
         ["src/DeskBox/Services/EverythingSearchService.cs"] = 12,
-        ["src/DeskBox/Services/FeatureWidgetSettings.cs"] = 13,
+        // +2: the missing-dictionary-key fallback reads the widgets list and
+        // deleted ids to decide whether a feature widget is live (the list
+        // IS the enabled state for never-authored keys).
+        ["src/DeskBox/Services/FeatureWidgetSettings.cs"] = 15,
         ["src/DeskBox/Services/FileWidgetFolderOpenBehaviorNames.cs"] = 1,
         ["src/DeskBox/Services/FileWidgetIconLayout.cs"] = 6,
         // +1 each: the watchdog chord heartbeat reads the enabled flag once
@@ -295,24 +288,18 @@ public sealed class SettingsSliceOwnershipContractTests
         ["src/DeskBox/Services/LocalizationService.cs"] = 3,
         ["src/DeskBox/Services/ManagedStorageDesktopShortcutService.cs"] = 12,
         ["src/DeskBox/Services/PerformanceSettingsPolicy.cs"] = 78,
-        ["src/DeskBox/Services/QuickCaptureClipboardService.cs"] = 6,
         ["src/DeskBox/Services/SearchEngineService.cs"] = 7,
         ["src/DeskBox/Services/SearchHotkeyService.cs"] = 13,
         ["src/DeskBox/Services/SearchResultActionService.cs"] = 2,
-        // 58 = re-derived from the merged SettingsMigrationService.cs; upstream's
-        // batch-51 snapshot measured 55, and the fork's read-only save guard
-        // (DEF-086 / FTHR-01) plus UpdateGlobalHotkeySettings' hotkey-slice
-        // read/write under the lock add the remaining 3.
-        ["src/DeskBox/Services/SettingsMigrationService.cs"] = 58,
-        // 25 = upstream batch-51 level; re-measured 25 on the merged tree.
-        ["src/DeskBox/Services/SettingsSearchCatalog.cs"] = 25,
-        // 623 = re-derived from the merged SettingsService.cs (upstream's
-        // batch-51 snapshot measured 613; the fork's settings-lock hardening and
-        // hotkey/Music-store reads account for the extra 10).
-        // R20-S8-01 / V2-01: the null-element filter for the widget list lives in
-        // WidgetGroupSettings.Normalize, not here, so this file gained no slice
-        // access for that fix (a temporary guard was added and then removed).
-        ["src/DeskBox/Services/SettingsService.cs"] = 623,
+        ["src/DeskBox/Services/SettingsMigrationService.cs"] = 55,
+        // Generated localization-key string literals only ("Settings.TextSize.*",
+        // "Settings.DefaultWidth.*", etc.), not runtime facade reads.
+        ["src/DeskBox/Services/SettingsSearchCatalog.cs"] = 29,
+        // +5: the appearance-preview apply preserves the runtime markers and the
+// layout domain before the preview broadcast (batch 3d follow-up).
+        // +3: the appearance-preview swap preserves the onboarding markers too
+        // (batch R7).
+        ["src/DeskBox/Services/SettingsService.cs"] = 621,
         ["src/DeskBox/Services/ThemeService.cs"] = 11,
         ["src/DeskBox/Views/SettingsSections/DisplaySettingsSection.xaml.cs"] = 14,
         ["src/DeskBox/Services/TodoReminderService.cs"] = 8,
@@ -457,7 +444,6 @@ public sealed class SettingsSliceOwnershipContractTests
         // is legal slack; it is kept so the entry is already in place if the
         // upstream step partial is ever adopted.
         ["src/DeskBox/Views/OnboardingWindow.Steps.cs"] = 3,
-        ["src/DeskBox/Views/OnboardingWindow.xaml.cs"] = 4,
         // QuickCaptureWidgetWindow partials went away with the dead host
         // (ad8febe, DEF-027/016), so their facade budgets are retired too.
         ["src/DeskBox/Views/SearchPopupWindow.xaml.cs"] = 22,

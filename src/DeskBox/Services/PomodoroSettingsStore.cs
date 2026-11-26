@@ -212,10 +212,11 @@ public sealed class PomodoroSettingsStore
         chain.GetAwaiter().GetResult();
     }
 
-    public async Task SaveAsync(PomodoroWidgetSettings settings)
+    public async Task<bool> SaveAsync(PomodoroWidgetSettings settings)
     {
         ArgumentNullException.ThrowIfNull(settings);
         Task link;
+        bool persisted = false;
         lock (_lock)
         {
             _cached = Normalize(Clone(settings));
@@ -235,6 +236,7 @@ public sealed class PomodoroSettingsStore
                     {
                         await predecessor;
                         await PersistAsync(snapshot);
+                    persisted = true;
                         // Advanced only after the snapshot is on disk, then
                         // raised, so reloading instances see the new file.
                         AdvanceVersionAndNotify();
@@ -248,6 +250,7 @@ public sealed class PomodoroSettingsStore
         }
 
         await link;
+        return persisted;
     }
 
     /// <summary>

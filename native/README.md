@@ -16,6 +16,18 @@ create a controlled Core Audio session, is bound to the parent script lifetime,
 and is never copied into the application or AOT publish output. It is not part
 of the production ABI, capability mask, or export list.
 
+## Integration snapshot (2026-11-26)
+
+The fork retains its ABI contracts and historical validation evidence below.
+Those records describe earlier revisions; this upstream 1.6.2 integration has
+only been statically reviewed. No build, test, installer, or application run was
+performed for this integration.
+
+The new QuickJS-NG runtime is a separate C module with its own contract and
+license at [deskbox-qjs/README.md](deskbox-qjs/README.md). It does not change the
+Rust ABI 2 export list. Native build scripts keep source-path remapping and
+architecture-specific outputs for both x64 and ARM64.
+
 ## Contract
 
 - Production module ABI version: `2`
@@ -26,13 +38,7 @@ of the production ABI, capability mask, or export list.
 - Targets: `x86_64-pc-windows-msvc` and `aarch64-pc-windows-msvc`
 - Library type: `cdylib`
 - Public header: `include/deskbox_native.h`
-- ARM64 Stage 7A report: `../docs/architecture/rust-stage-7a-arm64-static-report.md`
-- Detailed shortcut contract: `../docs/architecture/shortcut-native-abi-v2.md`
-- Detailed music-volume contract: `../docs/architecture/music-volume-native-abi-v1.md`
-- Detailed Explorer-launch contract: `../docs/architecture/explorer-shell-launch-native-abi-v1.md`
-- Detailed Quick Access contract: `../docs/architecture/quick-access-native-abi-v1.md`
-- Detailed Recycle Bin contract: `../docs/architecture/recycle-bin-native-abi-v1.md`
-- Panic policy: abort; panic must never cross the C ABI
+- Panic policy: in-process Rust modules use unwinding so exported guards can catch panics; the out-of-process thumbnail proxy uses abort. Panics must never cross the C ABI.
 - COM and Shell bindings: official `windows` crate `0.62.2`, with only the
   required Win32 feature groups enabled
 - Cargo dependencies and the compiler toolchain are locked by `Cargo.lock`
@@ -161,8 +167,7 @@ device before treating it as runtime-compatible or changing the product default.
 
 The Stage 3C-2 missing-target Shell dialog gate is complete. A Rust-enabled JIT
 build was used to verify the actual loaded module path plus owner-window,
-cancel, repair, and delete behavior; the record is described in
-`../docs/architecture/shortcut-native-abi-v2.md`. Stage 3C-3 also verified the
+cancel, repair, and delete behavior against `include/deskbox_native.h`. Stage 3C-3 also verified the
 compile-time AOT exclusion, side-effect-free diagnostics, unique x64 publish
 DLL, ARM64 exclusion, and detached updater boundary. A fresh ordinary JIT
 instance was then verified to load no `deskbox_native.dll` at startup. The
@@ -282,13 +287,11 @@ name, and invokes `undelete` only after proving exactly one match. Audit profile
 47 / schema 44 confirms ABI 2, capability mask 511, ten required exports,
 matching staging/publish hashes, zero target warnings, and zero complete
 always-throw messages. The three-process x64 AOT matrix restores all three owned
-items and leaves zero exact matches. Full details are in
-`../docs/architecture/aot-stage-5b-4c1b1-report.md`.
+items and leaves zero exact matches.
 
 Stage 7A adds the pinned ARM64 Rust standard library, an audited x64-hosted MSVC
 ARM64 environment, case-sensitive static PE/export parsing, exact Platform/RID
 guards, and a separate cross-compiled static AOT audit. `DeskBox.exe`,
 `DeskBox.Updater.exe`, and `deskbox_native.dll` all report machine `0xAA64`;
 staging/publish DLL hashes match and symbols are separated. The evidence does
-not execute target code. Full results and the Stage 7B boundary are in
-`../docs/architecture/rust-stage-7a-arm64-static-report.md`.
+not execute target code.

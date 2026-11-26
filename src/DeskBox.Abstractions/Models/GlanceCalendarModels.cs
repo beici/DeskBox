@@ -5,13 +5,24 @@ namespace DeskBox.Models;
 // later feed the contract without depending on the host application. The
 // view-side GlanceCalendarDayDecoration bridge stays with the Glance widget
 // because its Native AOT generated bindable provider is bound from widget XAML.
+/// <summary>Statutory-holiday marker for one day (China mainland schedule).</summary>
+public enum GlanceHolidayMark
+{
+    None,
+    Off,
+    Work
+}
+
 public sealed record GlanceCalendarDay(
     DateOnly Date,
     string DayText,
     bool IsCurrentMonth,
     bool IsToday,
     string TraditionalText = "",
-    string FestivalText = "")
+    string FestivalText = "",
+    GlanceHolidayMark HolidayMark = GlanceHolidayMark.None,
+    string HolidayName = "",
+    int AgendaCount = 0)
 {
     public bool HasTraditionalText => !string.IsNullOrWhiteSpace(TraditionalText);
     public bool HasFestival => !string.IsNullOrWhiteSpace(FestivalText);

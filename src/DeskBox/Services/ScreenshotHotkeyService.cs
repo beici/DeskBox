@@ -30,6 +30,9 @@ public sealed class ScreenshotHotkeyService : IDisposable
     private volatile bool _isRegistered;
     private volatile bool _isInvoking;
     private long _dispatchFailureSequence;
+    private int _recordingSuspendDepth;
+
+    public event Action? RegistrationChanged;
 
     public long DispatchFailureCount => Interlocked.Read(ref _dispatchFailureSequence);
 
@@ -69,12 +72,68 @@ public sealed class ScreenshotHotkeyService : IDisposable
 
     public void RefreshRegistration()
     {
+        try { RefreshRegistrationCore(); }
+        finally { RegistrationChanged?.Invoke(); }
+    }
+
+    public void SuspendForRecording()
+    {
+        _recordingSuspendDepth++;
+        Unregister();
+    }
+
+    public void ResumeAfterRecording()
+    {
+        if (_recordingSuspendDepth > 0) _recordingSuspendDepth--;
+        if (_recordingSuspendDepth == 0) RefreshRegistration();
+    }
+
+    public bool TryApplyGesture(GlobalHotkeyGesture gesture, out string? error)
+    {
+        if (!GlobalHotkeyService.IsValidGesture(gesture))
+        {
+            error = "invalid screenshot hotkey gesture";
+            return false;
+        }
+
+        ScreenshotSettings previous = _settingsStore.Load();
+        if (previous.HotkeyEnabled && _recordingSuspendDepth == 0 && _windowHandle != IntPtr.Zero && _isSubclassInstalled)
+        {
+            Unregister();
+            if (!Win32Helper.RegisterHotKey(_windowHandle, ScreenshotHotkeyId,
+                    ToWin32Modifiers(gesture.Modifiers) | ModNoRepeat, (uint)gesture.VirtualKey))
+            {
+                RefreshRegistration();
+                error = "screenshot hotkey is already in use";
+                return false;
+            }
+            _isRegistered = true;
+        }
+
+        _settingsStore.Update(settings =>
+        {
+            settings.HotkeyModifiers = (int)gesture.Modifiers;
+            settings.HotkeyKey = gesture.VirtualKey;
+        });
+        error = null;
+        RegistrationChanged?.Invoke();
+        return true;
+    }
+
+    public void SetEnabled(bool enabled)
+    {
+        _settingsStore.Update(settings => settings.HotkeyEnabled = enabled);
+        RefreshRegistration();
+    }
+
+    private void RefreshRegistrationCore()
+    {
         Unregister();
         ScreenshotSettings settings = _settingsStore.Load();
         // Without a subclass on the host window WM_HOTKEY arrives unhandled;
         // registering the chord anyway would show "Active" in settings while
         // the keypress does nothing (GlobalHotkeyService refuses the same way).
-        if (_windowHandle == IntPtr.Zero || !_isSubclassInstalled || !settings.HotkeyEnabled)
+        if (_recordingSuspendDepth > 0 || _windowHandle == IntPtr.Zero || !_isSubclassInstalled || !settings.HotkeyEnabled)
         {
             return;
         }

@@ -9,12 +9,20 @@ namespace DeskBox.Services;
 public sealed record MusicVolumeSnapshot(
     double SystemVolume,
     double SessionVolume,
-    bool HasSessionVolume);
+    bool HasSessionVolume,
+    bool HasSystemVolume = true);
 
-public sealed class MusicVolumeService
+internal interface IMusicVolumeController
+{
+    Task<MusicVolumeSnapshot> GetVolumeAsync(string sourceAppUserModelId, string sourceDisplayName);
+    Task<double> GetSystemMasterVolumeAsync();
+    Task<bool> TrySetSystemMasterVolumeAsync(double volume);
+    Task<bool> TrySetSessionVolumeAsync(string sourceAppUserModelId, string sourceDisplayName, double volume);
+}
+
+public sealed class MusicVolumeService : IMusicVolumeController
 {
     private readonly MusicVolumeBackendMode _backendMode;
-
     public MusicVolumeService()
         : this(MusicVolumeBackendPolicy.Current)
     {
@@ -53,12 +61,13 @@ public sealed class MusicVolumeService
 #if !DESKBOX_NATIVE_AOT
         if (_backendMode == MusicVolumeBackendMode.CSharp)
         {
-            double systemVolume = GetSystemMasterVolume();
+            double? systemVolume = TryGetSystemMasterVolume();
             double? sessionVolume = TryGetSessionVolume(sourceAppUserModelId, sourceDisplayName);
             return new MusicVolumeSnapshot(
-                systemVolume,
+                systemVolume ?? 0.0,
                 sessionVolume ?? 0.0,
-                sessionVolume.HasValue);
+                sessionVolume.HasValue,
+                HasSystemVolume: systemVolume.HasValue);
         }
 #endif
 
@@ -68,26 +77,36 @@ public sealed class MusicVolumeService
         if (!result.Success)
         {
             LogNativeFailure("get snapshot", result);
-            return new MusicVolumeSnapshot(0.0, 0.0, false);
+            return new MusicVolumeSnapshot(0.0, 0.0, false, HasSystemVolume: false);
+        }
+
+        bool hasSystemVolume = HasNativeSystemVolume(result);
+        if (!hasSystemVolume)
+        {
+            LogNativeFailure("get snapshot system volume", result);
         }
 
         return new MusicVolumeSnapshot(
-            result.SystemVolume,
+            hasSystemVolume ? result.SystemVolume : 0.0,
             result.SessionVolume,
-            result.HasSessionVolume);
+            result.HasSessionVolume,
+            HasSystemVolume: hasSystemVolume);
     }
+
+    internal static bool HasNativeSystemVolume(MusicVolumeNativeCallResult result) =>
+        result.Success && result.SystemHResult >= 0;
 
     private double GetSystemMasterVolumeCore()
     {
 #if !DESKBOX_NATIVE_AOT
         if (_backendMode == MusicVolumeBackendMode.CSharp)
         {
-            return GetSystemMasterVolume();
+            return TryGetSystemMasterVolume() ?? 0.0;
         }
 #endif
 
         MusicVolumeNativeCallResult result = MusicVolumeNativeBackend.GetSystemVolume();
-        if (!result.Success)
+        if (!HasNativeSystemVolume(result))
         {
             LogNativeFailure("get system volume", result);
             return 0.0;
@@ -146,7 +165,7 @@ public sealed class MusicVolumeService
     }
 
 #if !DESKBOX_NATIVE_AOT
-    private static double GetSystemMasterVolume()
+    private static double? TryGetSystemMasterVolume()
     {
         if (TryGetEndpointVolume(out var endpointVolume))
         {
@@ -164,7 +183,7 @@ public sealed class MusicVolumeService
             }
         }
 
-        return 0.0;
+        return null;
     }
 
     private static bool TrySetSystemMasterVolume(double volume)
@@ -439,24 +458,6 @@ public sealed class MusicVolumeService
             .ToLowerInvariant()
             .Where(char.IsLetterOrDigit)
             .ToArray());
-    }
-
-    private static string GetProcessName(uint processId)
-    {
-        if (processId == 0)
-        {
-            return string.Empty;
-        }
-
-        try
-        {
-            using var process = Process.GetProcessById((int)processId);
-            return process.ProcessName;
-        }
-        catch
-        {
-            return string.Empty;
-        }
     }
 
     private static double NormalizeVolume(double value)
@@ -784,4 +785,7 @@ public sealed class MusicVolumeService
         int GetMute([MarshalAs(UnmanagedType.Bool)] out bool isMuted);
     }
 #endif
+
+    internal static string GetProcessName(uint processId) =>
+        DeskBox.Platform.ProcessImageNameResolver.GetProcessName(processId);
 }
