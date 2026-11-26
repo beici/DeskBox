@@ -41,9 +41,13 @@ public sealed class TodoWidgetStore
     // currently unheld and not under the main storage root are removed.
     internal const int MaxPathGateEntries = 64;
     private sealed record CachedTodoStoreSnapshot(
+        bool PrimaryExists,
         DateTime LastWriteTimeUtc,
         long FileLength,
-        TodoWidgetData Snapshot);
+        TodoWidgetData? Snapshot,
+        ResilientJsonLoadSource LoadSource,
+        bool CanReclaimAttachments,
+        bool HasUnparseableFutureSchema);
 
     private static readonly object s_snapshotCacheLock = new();
     private static readonly Dictionary<string, CachedTodoStoreSnapshot> s_snapshotCache =
@@ -51,6 +55,7 @@ public sealed class TodoWidgetStore
 
     private readonly string _storePath;
     private readonly string _widgetId;
+    private const string AttachmentRecoveryMarkerFileName = "todo.attachments-recovery-required";
 
     public static event Action<string, string>? StoreChanged;
 
@@ -82,6 +87,8 @@ public sealed class TodoWidgetStore
     internal string StorePath => _storePath;
 
     internal string AttachmentDirectory => Path.Combine(Path.GetDirectoryName(_storePath)!, "attachments");
+
+    internal string RecoveryMarkerPath => Path.Combine(Path.GetDirectoryName(_storePath)!, AttachmentRecoveryMarkerFileName);
 
     private static void TrimPathGates()
     {
@@ -151,8 +158,65 @@ public sealed class TodoWidgetStore
     public async Task<TodoWidgetData> LoadAsync()
     {
         await _gate.WaitAsync().ConfigureAwait(false);
-        try { return CloneData(await LoadReadOnlySnapshotAsync().ConfigureAwait(false)); }
+        try { return CloneData(await LoadReadOnlySnapshotCoreAsync().ConfigureAwait(false)); }
         finally { _gate.Release(); }
+    }
+
+    // Attachment reclamation must hold the same path gate as every writer
+    // from the durable read through the last recycle. A tolerant load's
+    // empty fallback is never proof that a file is unreferenced, so this
+    // destructive path requires a readable primary (or a genuinely new
+    // store). The callback must not re-enter this store while holding it.
+    internal async Task<T> WithCommittedSnapshotAsync<T>(Func<TodoWidgetData, Task<T>> action)
+    {
+        ArgumentNullException.ThrowIfNull(action);
+        await _gate.WaitAsync();
+        try
+        {
+            await LoadReadOnlySnapshotCoreAsync();
+            if (!_canReclaimAttachments || !IsRecoveryMarkerAbsent())
+            {
+                DenyAttachmentReclamation();
+                throw new IOException("The Todo index was recovered from a fallback; attachment reclamation requires a successful complete save.");
+            }
+
+            TodoWidgetData committed;
+            try
+            {
+                await using var stream = new FileStream(_storePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+                committed = await JsonSerializer.DeserializeAsync(stream, TodoJsonContext.Default.StoreData)
+                    ?? throw new JsonException("The Todo primary index does not contain a document.");
+            }
+            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+            {
+                if (!IsPathConfirmedAbsent(_storePath) ||
+                    !IsPathConfirmedAbsent(ResilientJsonStore.GetBackupPath(_storePath)))
+                {
+                    throw new IOException("The Todo primary index is unavailable; attachment reclamation has been deferred.");
+                }
+
+                committed = new TodoWidgetData();
+            }
+
+            if (_hasUnparseableFutureSchema || committed.Version > 4)
+            {
+                throw new InvalidOperationException("Cannot reclaim attachments for a newer Todo document.");
+            }
+
+            if (!IsRecoveryMarkerAbsent())
+            {
+                DenyAttachmentReclamation();
+                throw new IOException("Todo index recovery is pending; attachment reclamation has been deferred.");
+            }
+
+            // Keep even legacy tombstone attachment references intact here;
+            // normalization may strip them before a later save commits it.
+            return await action(CloneData(committed));
+        }
+        finally
+        {
+            _gate.Release();
+        }
     }
 
     public async Task<TodoWidgetData> MutateAsync(Func<TodoWidgetData, bool> mutate)
@@ -161,7 +225,7 @@ public sealed class TodoWidgetStore
         await _gate.WaitAsync().ConfigureAwait(false);
         try
         {
-            TodoWidgetData data = CloneData(await LoadReadOnlySnapshotAsync().ConfigureAwait(false));
+            TodoWidgetData data = CloneData(await LoadReadOnlySnapshotCoreAsync().ConfigureAwait(false));
             if (mutate(data)) await SaveUnsafeAsync(data).ConfigureAwait(false);
             return data;
         }
@@ -170,28 +234,40 @@ public sealed class TodoWidgetStore
 
     internal async Task<TodoWidgetData> LoadReadOnlySnapshotAsync()
     {
+        await _gate.WaitAsync().ConfigureAwait(false);
+        try { return await LoadReadOnlySnapshotCoreAsync().ConfigureAwait(false); }
+        finally { _gate.Release(); }
+    }
+
+    private async Task<TodoWidgetData> LoadReadOnlySnapshotCoreAsync()
+    {
+        bool recoveryMarkerAbsent = IsRecoveryMarkerAbsent();
+        if (!recoveryMarkerAbsent)
+        {
+            DenyAttachmentReclamation();
+        }
         string cacheKey = NormalizeStoreCacheKey(_storePath);
         var primaryInfo = new FileInfo(_storePath);
-        if (primaryInfo.Exists)
+        bool primaryExists = primaryInfo.Exists;
+        CachedTodoStoreSnapshot? cached;
+        lock (s_snapshotCacheLock)
         {
-            lock (s_snapshotCacheLock)
-            {
-                if (s_snapshotCache.TryGetValue(cacheKey, out CachedTodoStoreSnapshot? cached) &&
-                    cached.LastWriteTimeUtc == primaryInfo.LastWriteTimeUtc &&
-                    cached.FileLength == primaryInfo.Length)
-                {
-                    return cached.Snapshot;
-                }
-            }
+            s_snapshotCache.TryGetValue(cacheKey, out cached);
         }
-        else if (!File.Exists(ResilientJsonStore.GetBackupPath(_storePath)))
+
+        if (cached is { Snapshot: not null } && cached.PrimaryExists == primaryExists &&
+            (primaryExists
+                ? cached.LastWriteTimeUtc == primaryInfo.LastWriteTimeUtc && cached.FileLength == primaryInfo.Length
+                : !File.Exists(ResilientJsonStore.GetBackupPath(_storePath))))
         {
-            InvalidateSnapshotCache(_storePath);
-            return Normalize(new TodoWidgetData());
+            LastLoadSource = cached.LoadSource;
+            _canReclaimAttachments = cached.CanReclaimAttachments && recoveryMarkerAbsent;
+            _hasUnparseableFutureSchema = cached.HasUnparseableFutureSchema;
+            return cached.Snapshot;
         }
 
         bool unparseableFuture = false;
-        TodoWidgetData loaded = await ResilientJsonStore.LoadAsync(
+        ResilientJsonLoadResult<TodoWidgetData> result = await ResilientJsonStore.LoadWithResultAsync(
             _storePath,
             json => ResilientJsonStore.DeserializeWithFutureSchemaFallback(
                 _storePath,
@@ -205,14 +281,89 @@ public sealed class TodoWidgetStore
                 static ver => new TodoWidgetData { Version = ver },
                 out unparseableFuture),
             () => Normalize(new TodoWidgetData()),
-            nameof(TodoWidgetStore)).ConfigureAwait(false);
+            nameof(TodoWidgetStore),
+            beforeRecoveryAsync: EnsureRecoveryMarkerAsync).ConfigureAwait(false);
         _hasUnparseableFutureSchema = unparseableFuture;
+        LastLoadSource = result.Source;
+        // Recovery can replace or quarantine the primary before returning.
+        // Its resulting file state cannot erase the lost index's ownership
+        // history, even on another instance or after the cache is trimmed.
+        _canReclaimAttachments = recoveryMarkerAbsent && IsRecoveryMarkerAbsent() &&
+            cached?.CanReclaimAttachments != false &&
+            (result.Source is ResilientJsonLoadSource.Primary or ResilientJsonLoadSource.DefaultMissing) &&
+            !unparseableFuture && result.Value.Version <= 4;
 
-        UpdateSnapshotCacheAfterLoad(_storePath, loaded);
-        return loaded;
+        UpdateSnapshotCacheAfterLoad(
+            _storePath, result.Value, result.Source, _canReclaimAttachments, unparseableFuture);
+        return result.Value;
     }
 
     private bool _hasUnparseableFutureSchema;
+    private bool _canReclaimAttachments;
+    internal ResilientJsonLoadSource LastLoadSource { get; private set; } = ResilientJsonLoadSource.DefaultMissing;
+
+    private bool IsRecoveryMarkerAbsent() => IsPathConfirmedAbsent(RecoveryMarkerPath);
+
+    private static bool IsPathConfirmedAbsent(string path)
+    {
+        try
+        {
+            // File.Exists hides access/probe errors. Any existing entry,
+            // including a directory or reparse point, keeps cleanup denied.
+            _ = File.GetAttributes(path);
+            return false;
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return true;
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            App.Log($"[TodoWidgetStore] Cannot verify cleanup state at '{path}'; cleanup remains deferred: {ex.Message}");
+            return false;
+        }
+    }
+
+    private void DenyAttachmentReclamation()
+    {
+        _canReclaimAttachments = false;
+        lock (s_snapshotCacheLock)
+        {
+            string cacheKey = NormalizeStoreCacheKey(_storePath);
+            if (s_snapshotCache.TryGetValue(cacheKey, out CachedTodoStoreSnapshot? cached))
+            {
+                s_snapshotCache[cacheKey] = cached with { CanReclaimAttachments = false };
+            }
+        }
+    }
+
+    private async Task EnsureRecoveryMarkerAsync()
+    {
+        DenyAttachmentReclamation();
+        // Persist the denial before recovery can remove a corrupt index or
+        // restore an older backup. Its directory moves with store adoption.
+        // An interrupted/failed write still leaves a conservative marker.
+        await using var marker = new FileStream(
+            RecoveryMarkerPath, FileMode.OpenOrCreate, FileAccess.Write,
+            FileShare.Read, bufferSize: 1, FileOptions.Asynchronous | FileOptions.WriteThrough);
+        await marker.WriteAsync(new byte[] { 1 }).ConfigureAwait(false);
+        await marker.FlushAsync().ConfigureAwait(false);
+        marker.Flush(flushToDisk: true);
+    }
+
+    private bool TryClearRecoveryMarkerAfterSave()
+    {
+        try
+        {
+            File.Delete(RecoveryMarkerPath);
+            return IsRecoveryMarkerAbsent();
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            App.Log($"[TodoWidgetStore] Saved Todo index, but attachment recovery marker could not be cleared; cleanup remains deferred: {ex.Message}");
+            return false;
+        }
+    }
 
     public async Task SaveAsync(TodoWidgetData data)
     {
@@ -249,7 +400,13 @@ public sealed class TodoWidgetStore
                     TodoJsonContext.Default.StoreData);
             }).ConfigureAwait(false);
 
-        UpdateSnapshotCacheAfterLoad(_storePath, CloneData(data));
+        // The data commit has succeeded even when cleanup cannot yet be
+        // authorized. Keep that verdict in both the marker and cache until
+        // a later complete save also confirms marker removal.
+        _canReclaimAttachments = TryClearRecoveryMarkerAfterSave();
+        LastLoadSource = ResilientJsonLoadSource.Primary;
+        UpdateSnapshotCacheAfterLoad(
+            _storePath, CloneData(data), ResilientJsonLoadSource.Primary, _canReclaimAttachments);
         StoreChanged?.Invoke(_storePath, _widgetId);
     }
 
@@ -462,6 +619,7 @@ public sealed class TodoWidgetStore
         InvalidateSnapshotCache(storePath);
         TryDeleteFile(storePath);
         TryDeleteFile(ResilientJsonStore.GetBackupPath(storePath));
+        TryDeleteFile(Path.Combine(dataDir, AttachmentRecoveryMarkerFileName));
         TryDeleteDirectory(Path.Combine(dataDir, "attachments"));
         TryDeleteDirectoryIfEmpty(dataDir);
         StoreChanged?.Invoke(storePath, safeWidgetId);
@@ -978,23 +1136,26 @@ public sealed class TodoWidgetStore
     private static string NormalizeStoreCacheKey(string storePath) =>
         Path.GetFullPath(storePath);
 
-    private static void UpdateSnapshotCacheAfterLoad(string storePath, TodoWidgetData immutableSnapshot)
+    private static void UpdateSnapshotCacheAfterLoad(
+        string storePath,
+        TodoWidgetData immutableSnapshot,
+        ResilientJsonLoadSource loadSource,
+        bool canReclaimAttachments,
+        bool hasUnparseableFutureSchema = false)
     {
         string cacheKey = NormalizeStoreCacheKey(storePath);
         var info = new FileInfo(storePath);
         lock (s_snapshotCacheLock)
         {
-            if (info.Exists)
-            {
-                s_snapshotCache[cacheKey] = new CachedTodoStoreSnapshot(
-                    info.LastWriteTimeUtc,
-                    info.Length,
-                    immutableSnapshot);
-            }
-            else
-            {
-                s_snapshotCache.Remove(cacheKey);
-            }
+            bool primaryExists = info.Exists;
+            s_snapshotCache[cacheKey] = new CachedTodoStoreSnapshot(
+                primaryExists,
+                primaryExists ? info.LastWriteTimeUtc : default,
+                primaryExists ? info.Length : 0,
+                immutableSnapshot,
+                loadSource,
+                canReclaimAttachments,
+                hasUnparseableFutureSchema);
         }
     }
 
@@ -1011,8 +1172,20 @@ public sealed class TodoWidgetStore
     {
         lock (s_snapshotCacheLock)
         {
-            int count = s_snapshotCache.Count;
-            s_snapshotCache.Clear();
+            int count = s_snapshotCache.Values.Count(cached => cached.Snapshot is not null);
+            foreach ((string key, CachedTodoStoreSnapshot cached) in s_snapshotCache.ToArray())
+            {
+                if (cached.CanReclaimAttachments)
+                {
+                    s_snapshotCache.Remove(key);
+                }
+                else
+                {
+                    // Release the potentially large payload while preserving
+                    // the path's recovery verdict until a complete save.
+                    s_snapshotCache[key] = cached with { Snapshot = null };
+                }
+            }
             return count;
         }
     }

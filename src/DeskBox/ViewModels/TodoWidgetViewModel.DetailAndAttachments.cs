@@ -519,37 +519,18 @@ public sealed partial class TodoWidgetViewModel
         item.Item.Attachments.RemoveAll(entry => string.Equals(entry.Id, attachmentId, StringComparison.Ordinal));
         item.UpdatedAt = DateTimeOffset.UtcNow;
         item.RefreshDetailProperties();
-        await SaveAsync();
+        if (!await SaveAsync())
+        {
+            // Keep the visible edit as a retryable draft. The durable index
+            // still owns the managed file until a later save succeeds.
+            return false;
+        }
+
         if (attachment.Attachment.IsManagedCopy && File.Exists(attachment.FilePath))
         {
-            // DEF-115: a recurrence clone shares this physical managed file
-            // with the source occurrence (same FilePath, different Id). Only
-            // delete it when no other item in this widget still references
-            // the same path, otherwise the other side is left dangling.
-            // Retained tombstones count as references too: their attachment
-            // lists survive in the store, and an undo/merge restore would
-            // resurrect an item pointing at a file this path just deleted.
-            bool stillReferenced = Items.Any(other =>
-                !ReferenceEquals(other, item) &&
-                other.Item.Attachments.Any(shared =>
-                    shared is not null &&
-                    string.Equals(shared.FilePath, attachment.FilePath, StringComparison.OrdinalIgnoreCase)))
-                || _tombstones.Any(tombstone =>
-                    tombstone.Attachments.Any(shared =>
-                        shared is not null &&
-                        string.Equals(shared.FilePath, attachment.FilePath, StringComparison.OrdinalIgnoreCase)));
-            if (!stillReferenced)
-            {
-                // Only files inside the managed attachment tree are eligible
-                // for deletion, and they go through the caller's recycle
-                // kernel when one is available. Headless callers (tests, AOT
-                // smokes) pass no kernel; the containment gate still applies,
-                // and the managed copy is deleted directly.
-                await AttachmentStorageService.TryDeleteManagedCopyAsync(
-                    attachment.FilePath,
-                    _store.AttachmentDirectory,
-                    recycleFileAsync ?? DeleteManagedCopyDirectlyAsync);
-            }
+            await ReclaimManagedAttachmentAsync(
+                attachment.FilePath,
+                recycleFileAsync ?? _recycleAttachmentFileAsync ?? DeleteManagedCopyDirectlyAsync);
         }
         return true;
     }

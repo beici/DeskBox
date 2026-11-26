@@ -138,10 +138,15 @@ public sealed partial class TodoWidgetViewModel
         _tombstones.AddRange(persistedTombstones);
         try
         {
-            await _store.SaveAsync(new TodoWidgetData
+            // A queued store write must own its full snapshot. Item and
+            // attachment lists can change while the file writer is awaiting
+            // I/O; sharing those lists would make its committed references
+            // differ from the state the caller submitted.
+            TodoWidgetData snapshot = TodoWidgetStore.CloneData(new TodoWidgetData
             {
                 Items = Items.Select(item => item.Item).Concat(persistedTombstones).ToList()
             });
+            await _store.SaveAsync(snapshot);
             return true;
         }
         catch (Exception ex)

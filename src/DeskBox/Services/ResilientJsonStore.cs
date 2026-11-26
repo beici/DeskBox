@@ -211,7 +211,8 @@ internal static class ResilientJsonStore
         string storePath,
         Func<string, T> deserialize,
         Func<T> createDefault,
-        string logName)
+        string logName,
+        Func<Task>? beforeRecoveryAsync = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(storePath);
         ArgumentNullException.ThrowIfNull(deserialize);
@@ -223,7 +224,8 @@ internal static class ResilientJsonStore
             deserialize,
             RestorePrimaryAsync,
             createDefault,
-            logName);
+            logName,
+            beforeRecoveryAsync);
     }
 
     public static Task<ResilientJsonLoadResult<T>> LoadUtf8WithResultAsync<T>(
@@ -256,10 +258,12 @@ internal static class ResilientJsonStore
         Func<TPayload, T> deserialize,
         Func<string, TPayload, Task> restorePrimaryAsync,
         Func<T> createDefault,
-        string logName)
+        string logName,
+        Func<Task>? beforeRecoveryAsync = null)
     {
         bool primaryFailed = false;
         bool primaryUnreadable = false;
+        bool quarantinePrimary = false;
         if (File.Exists(storePath))
         {
             try
@@ -288,9 +292,21 @@ internal static class ResilientJsonStore
                 else
                 {
                     App.Log($"[{logName}] Primary store is invalid: {ex}");
-                    QuarantineCorruptFile(storePath, logName);
+                    quarantinePrimary = true;
                 }
             }
+        }
+
+        if (quarantinePrimary)
+        {
+            // Recovery may remove the only evidence of newer committed
+            // state. Let interested stores persist their recovery verdict
+            // first. Callback failures must escape every tolerant catch.
+            if (beforeRecoveryAsync is not null)
+            {
+                await beforeRecoveryAsync().ConfigureAwait(false);
+            }
+            QuarantineCorruptFile(storePath, logName);
         }
 
         string backupPath = GetBackupPath(storePath);
@@ -304,53 +320,38 @@ internal static class ResilientJsonStore
                 PrimaryUnreadable: primaryUnreadable);
         }
 
-        T recovered;
+        TPayload backupPayload = default!;
+        T recovered = default!;
+        Exception? backupFailure = null;
         try
         {
-            TPayload backupPayload = await readPayloadAsync(backupPath);
+            backupPayload = await readPayloadAsync(backupPath);
             recovered = deserialize(backupPayload);
-
-            if (primaryUnreadable)
-            {
-                // The primary never proved corrupt — restoring the older
-                // backup bytes over it would be a silent rollback of newer
-                // committed state once the transient handle goes away.
-                App.Log(
-                    $"[{logName}] Backup loaded; primary kept for the next " +
-                    $"read after its transient read failure.");
-            }
-            else
-            {
-                try
-                {
-                    await restorePrimaryAsync(storePath, backupPayload);
-                    App.Log($"[{logName}] Restored store from '{backupPath}'.");
-                }
-                catch (Exception restoreException)
-                {
-                    // A read-only or temporarily locked data directory must not
-                    // turn a valid backup into an apparent total settings loss.
-                    App.Log(
-                        $"[{logName}] Backup loaded, but primary restore failed: " +
-                        restoreException);
-                }
-            }
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
-            if (ex is IOException or UnauthorizedAccessException)
+            backupFailure = ex;
+        }
+
+        if (backupFailure is { } backupException)
+        {
+            if (backupException is IOException or UnauthorizedAccessException)
             {
                 // Symmetric to the primary path: an unreadable backup keeps
                 // its bytes for the next load.
-                App.Log($"[{logName}] Backup store could not be read: {ex}");
+                App.Log($"[{logName}] Backup store could not be read: {backupException}");
             }
             else
             {
-                App.Log($"[{logName}] Backup store is invalid: {ex}");
+                App.Log($"[{logName}] Backup store is invalid: {backupException}");
                 // Quarantine symmetric to the primary path: a corrupt .bak left
                 // in place keeps "backup exists" probes true forever while every
                 // load still fails — callers checking File.Exists(backup) would
                 // deadlock on a recovery source that can never succeed.
+                if (beforeRecoveryAsync is not null)
+                {
+                    await beforeRecoveryAsync().ConfigureAwait(false);
+                }
                 QuarantineCorruptFile(backupPath, logName);
             }
 
@@ -358,6 +359,39 @@ internal static class ResilientJsonStore
                 createDefault(),
                 ResilientJsonLoadSource.DefaultAfterFailure,
                 PrimaryUnreadable: primaryUnreadable);
+        }
+
+        if (primaryUnreadable)
+        {
+            // The primary never proved corrupt — restoring the older
+            // backup bytes over it would be a silent rollback of newer
+            // committed state once the transient handle goes away.
+            App.Log(
+                $"[{logName}] Backup loaded; primary kept for the next " +
+                $"read after its transient read failure.");
+        }
+        else
+        {
+            // Keep this outside the restore catch and the backup parsing
+            // catch: a denied recovery must not overwrite the primary or
+            // cause a valid backup to be quarantined as corrupt.
+            if (beforeRecoveryAsync is not null)
+            {
+                await beforeRecoveryAsync().ConfigureAwait(false);
+            }
+            try
+            {
+                await restorePrimaryAsync(storePath, backupPayload);
+                App.Log($"[{logName}] Restored store from '{backupPath}'.");
+            }
+            catch (Exception restoreException)
+            {
+                // A read-only or temporarily locked data directory must not
+                // turn a valid backup into an apparent total settings loss.
+                App.Log(
+                    $"[{logName}] Backup loaded, but primary restore failed: " +
+                    restoreException);
+            }
         }
 
         return new ResilientJsonLoadResult<T>(

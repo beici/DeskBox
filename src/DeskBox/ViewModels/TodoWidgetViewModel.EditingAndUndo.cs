@@ -111,8 +111,10 @@ public sealed partial class TodoWidgetViewModel
         NormalizeSortOrders();
         RefreshVisibleItems();
         RefreshCountProperties();
-        await SaveAsync();
-        await ReclaimUnreferencedAttachmentsAsync();
+        if (await SaveAsync())
+        {
+            await ReclaimUnreferencedAttachmentsAsync();
+        }
         return true;
     }
 
@@ -154,8 +156,10 @@ public sealed partial class TodoWidgetViewModel
         NormalizeSortOrders();
         RefreshVisibleItems();
         RefreshCountProperties();
-        await SaveAsync();
-        await ReclaimUnreferencedAttachmentsAsync();
+        if (await SaveAsync())
+        {
+            await ReclaimUnreferencedAttachmentsAsync();
+        }
         return userSelectedCount;
     }
 
@@ -181,8 +185,10 @@ public sealed partial class TodoWidgetViewModel
         NormalizeSortOrders();
         RefreshVisibleItems();
         RefreshCountProperties();
-        await SaveAsync();
-        await ReclaimUnreferencedAttachmentsAsync();
+        if (await SaveAsync())
+        {
+            await ReclaimUnreferencedAttachmentsAsync();
+        }
         return completedItems.Count;
     }
 
@@ -209,8 +215,10 @@ public sealed partial class TodoWidgetViewModel
         Items.Clear();
         RefreshVisibleItems();
         RefreshCountProperties();
-        await SaveAsync();
-        await ReclaimUnreferencedAttachmentsAsync();
+        if (await SaveAsync())
+        {
+            await ReclaimUnreferencedAttachmentsAsync();
+        }
         return removedCount;
     }
 
@@ -420,8 +428,8 @@ public sealed partial class TodoWidgetViewModel
         RefreshVisibleItems();
         RefreshCountProperties();
         RefreshUndoProperties();
-        await SaveAsync();
-        if (retractedItems)
+        bool saved = await SaveAsync();
+        if (saved && retractedItems)
         {
             await ReclaimUnreferencedAttachmentsAsync();
         }
@@ -453,6 +461,58 @@ public sealed partial class TodoWidgetViewModel
             return 0;
         }
 
+        try
+        {
+            return await _store.WithCommittedSnapshotAsync(committed =>
+            {
+                HashSet<string> referencedPaths = CollectAttachmentReferences(committed);
+                var knownTombstoneIds = _tombstones
+                    .Concat(committed.Items.Where(item => item.IsDeleted))
+                    .Select(stub => stub.Id)
+                    .Where(id => !string.IsNullOrWhiteSpace(id))
+                    .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+                return AttachmentStorageService.RecycleUnreferencedManagedCopiesAsync(
+                    _store.AttachmentDirectory,
+                    referencedPaths,
+                    _recycleAttachmentFileAsync,
+                    knownTombstoneIds,
+                    startupSweep ? TimeSpan.Zero : TimeSpan.FromMinutes(2));
+            });
+        }
+        catch (Exception ex)
+        {
+            App.Log($"[Todo] Deferred attachment reclamation because the committed index was unavailable: {ex.Message}");
+            return 0;
+        }
+    }
+
+    private async Task<bool> ReclaimManagedAttachmentAsync(
+        string filePath,
+        Func<string, Task<bool>> recycleFileAsync)
+    {
+        try
+        {
+            return await _store.WithCommittedSnapshotAsync(committed =>
+            {
+                if (CollectAttachmentReferences(committed).Contains(NormalizeAttachmentPath(filePath)))
+                {
+                    return Task.FromResult(false);
+                }
+
+                return AttachmentStorageService.TryDeleteManagedCopyAsync(
+                    filePath, _store.AttachmentDirectory, recycleFileAsync);
+            });
+        }
+        catch (Exception ex)
+        {
+            App.Log($"[Todo] Deferred managed attachment deletion because the committed index was unavailable: {ex.Message}");
+            return false;
+        }
+    }
+
+    private HashSet<string> CollectAttachmentReferences(TodoWidgetData committed)
+    {
         var referencedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         void AddAttachmentPaths(IEnumerable<TodoAttachment>? attachments)
         {
@@ -468,15 +528,15 @@ public sealed partial class TodoWidgetViewModel
                     continue;
                 }
 
-                try
-                {
-                    referencedPaths.Add(Path.GetFullPath(attachment.FilePath));
-                }
-                catch
-                {
-                    referencedPaths.Add(attachment.FilePath);
-                }
+                referencedPaths.Add(NormalizeAttachmentPath(attachment.FilePath));
             }
+        }
+
+        // Failed saves keep the visible draft. Its removed attachments may
+        // still be owned by the disk index after Undo has been dismissed.
+        foreach (TodoItem item in committed.Items.Concat(_tombstones))
+        {
+            AddAttachmentPaths(item.Attachments);
         }
 
         foreach (TodoItemViewModel liveItem in Items)
@@ -497,17 +557,19 @@ public sealed partial class TodoWidgetViewModel
             }
         }
 
-        var knownTombstoneIds = _tombstones
-            .Select(stub => stub.Id)
-            .Where(id => !string.IsNullOrWhiteSpace(id))
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        return referencedPaths;
+    }
 
-        return await AttachmentStorageService.RecycleUnreferencedManagedCopiesAsync(
-            _store.AttachmentDirectory,
-            referencedPaths,
-            _recycleAttachmentFileAsync,
-            knownTombstoneIds,
-            startupSweep ? TimeSpan.Zero : TimeSpan.FromMinutes(2));
+    private static string NormalizeAttachmentPath(string filePath)
+    {
+        try
+        {
+            return Path.GetFullPath(filePath);
+        }
+        catch
+        {
+            return filePath;
+        }
     }
 
     // Soft-delete: the record stays in the store file as a tombstone (via
@@ -675,8 +737,10 @@ public sealed partial class TodoWidgetViewModel
         NormalizeSortOrders();
         RefreshVisibleItems();
         RefreshCountProperties();
-        await SaveAsync();
-        await ReclaimUnreferencedAttachmentsAsync();
+        if (await SaveAsync())
+        {
+            await ReclaimUnreferencedAttachmentsAsync();
+        }
         return true;
     }
 
@@ -772,8 +836,10 @@ public sealed partial class TodoWidgetViewModel
         NormalizeSortOrders();
         RefreshVisibleItems();
         RefreshCountProperties();
-        await SaveAsync();
-        await ReclaimUnreferencedAttachmentsAsync();
+        if (await SaveAsync())
+        {
+            await ReclaimUnreferencedAttachmentsAsync();
+        }
         return clearedCount;
     }
 
