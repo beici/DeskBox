@@ -3357,6 +3357,8 @@
   "CustomWidget.Workshop.Discard.Body": "Созданные изменения не будут сохранены.",
   "CustomWidget.Workshop.Discard.Confirm": "Отменить изменения",
   "CustomWidget.Workshop.Discard.Keep": "Продолжить правку",
+  "CustomWidget.Workshop.Draft.SaveFailed.Title": "Не удалось сохранить черновик",
+  "CustomWidget.Workshop.Draft.SaveFailed.Body": "Не удалось записать черновик на диск. Текущая работа останется открытой. Проверьте свободное место и разрешения папки данных, затем попробуйте снова.",
   "CustomWidget.Workshop.Placed.Title": "Добавлено на рабочий стол",
   "CustomWidget.Workshop.Saved.Title": "Изменения сохранены",
   "CustomWidget.Workshop.Placed.Body": "Чтобы изменить позже, нажмите правой кнопкой по виджету и выберите «Изменить с ИИ»",

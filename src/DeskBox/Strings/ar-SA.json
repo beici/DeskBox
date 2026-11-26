@@ -3357,6 +3357,8 @@
   "CustomWidget.Workshop.Discard.Body": "لن يتم حفظ ما أنجزته حتى الآن.",
   "CustomWidget.Workshop.Discard.Confirm": "تجاهل",
   "CustomWidget.Workshop.Discard.Keep": "مواصلة التحرير",
+  "CustomWidget.Workshop.Draft.SaveFailed.Title": "تعذر حفظ المسودة",
+  "CustomWidget.Workshop.Draft.SaveFailed.Body": "تعذر حفظ المسودة على القرص. سيظل عملك الحالي مفتوحًا؛ تحقق من المساحة المتاحة وأذونات مجلد البيانات ثم حاول مرة أخرى.",
   "CustomWidget.Workshop.Placed.Title": "تمت الإضافة إلى سطح المكتب",
   "CustomWidget.Workshop.Saved.Title": "تم حفظ التغييرات",
   "CustomWidget.Workshop.Placed.Body": "لتعديله لاحقًا، انقر بزر الفأرة الأيمن على الأداة واختر «تعديل بالذكاء الاصطناعي»",

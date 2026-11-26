@@ -3357,6 +3357,8 @@
   "CustomWidget.Workshop.Discard.Body": "এখন পর্যন্ত যা তৈরি করেছেন তা সংরক্ষিত হবে না।",
   "CustomWidget.Workshop.Discard.Confirm": "বাতিল করুন",
   "CustomWidget.Workshop.Discard.Keep": "সম্পাদনা চালিয়ে যান",
+  "CustomWidget.Workshop.Draft.SaveFailed.Title": "খসড়া সংরক্ষণ করা যায়নি",
+  "CustomWidget.Workshop.Draft.SaveFailed.Body": "খসড়াটি ডিস্কে সংরক্ষণ করা যায়নি। আপনার বর্তমান কাজ খোলা থাকবে; ডিস্কের জায়গা ও ডেটা ফোল্ডারের অনুমতি পরীক্ষা করে আবার চেষ্টা করুন।",
   "CustomWidget.Workshop.Placed.Title": "ডেস্কটপে যোগ করা হয়েছে",
   "CustomWidget.Workshop.Saved.Title": "পরিবর্তন সংরক্ষিত হয়েছে",
   "CustomWidget.Workshop.Placed.Body": "পরে পরিবর্তন করতে উইজেটে রাইট-ক্লিক করে 'AI দিয়ে পরিবর্তন করুন' বেছে নিন",

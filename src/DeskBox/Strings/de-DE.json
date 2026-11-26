@@ -3357,6 +3357,8 @@
   "CustomWidget.Workshop.Discard.Body": "Ihre bisherigen Änderungen werden nicht gespeichert.",
   "CustomWidget.Workshop.Discard.Confirm": "Verwerfen",
   "CustomWidget.Workshop.Discard.Keep": "Weiter bearbeiten",
+  "CustomWidget.Workshop.Draft.SaveFailed.Title": "Entwurf konnte nicht gespeichert werden",
+  "CustomWidget.Workshop.Draft.SaveFailed.Body": "Der Entwurf konnte nicht auf dem Datenträger gespeichert werden. Deine aktuelle Arbeit bleibt geöffnet. Prüfe den verfügbaren Speicherplatz und die Berechtigungen des Datenordners und versuche es erneut.",
   "CustomWidget.Workshop.Placed.Title": "Zum Desktop hinzugefügt",
   "CustomWidget.Workshop.Saved.Title": "Änderungen gespeichert",
   "CustomWidget.Workshop.Placed.Body": "Zum späteren Ändern rechtsklicken Sie auf das Widget und wählen „Mit KI anpassen“",

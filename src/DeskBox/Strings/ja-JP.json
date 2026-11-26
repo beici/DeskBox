@@ -3357,6 +3357,8 @@
   "CustomWidget.Workshop.Discard.Body": "これまでに作成した内容は保存されません。",
   "CustomWidget.Workshop.Discard.Confirm": "破棄する",
   "CustomWidget.Workshop.Discard.Keep": "編集を続ける",
+  "CustomWidget.Workshop.Draft.SaveFailed.Title": "下書きを保存できませんでした",
+  "CustomWidget.Workshop.Draft.SaveFailed.Body": "下書きをディスクに書き込めませんでした。現在の作業は開いたままです。空き容量とデータフォルダーのアクセス許可を確認して、もう一度お試しください。",
   "CustomWidget.Workshop.Placed.Title": "デスクトップに追加しました",
   "CustomWidget.Workshop.Saved.Title": "変更を保存しました",
   "CustomWidget.Workshop.Placed.Body": "後から変更したい場合は、ウィジェットを右クリックして「AI で変更」を選んでください",

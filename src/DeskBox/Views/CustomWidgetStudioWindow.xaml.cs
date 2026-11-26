@@ -73,6 +73,15 @@ public sealed partial class CustomWidgetStudioWindow : Window
     private readonly StudioCoCreationChatPanel _chatPanel;
     private readonly StudioGenerationCoordinator _generation;
     private readonly StudioCommitAndWorkspaceCoordinator _commitAndWorkspace;
+    private readonly Queue<ExternalPreviewIntent> _pendingExternalPreviews = new();
+    private int _externalPreviewDrainRunning;
+
+    private sealed record ExternalPreviewIntent(
+        string ManifestJson,
+        string? SourceLabel,
+        string? LogicJs,
+        CustomWidgetLocaleCatalog? Locales,
+        string? OriginKind);
 
     public bool HasUnsavedWork => _session.HasUnsavedWork;
     private bool IsEditMode => _session.IsEditMode;
@@ -142,6 +151,7 @@ public sealed partial class CustomWidgetStudioWindow : Window
         _generation = new StudioGenerationCoordinator(this);
         _commitAndWorkspace = new StudioCommitAndWorkspaceCoordinator(this);
         _session.StagePreviewCapturer = CaptureStagePreviewPngAsync;
+        _session.OperationAvailabilityChanged += OnStudioOperationAvailabilityChanged;
 
         InstallMinimumSizeHook();
         _hostBridge.DisplayTopologyChanged += OnDisplayTopologyChanged;
@@ -373,10 +383,38 @@ public sealed partial class CustomWidgetStudioWindow : Window
             return;
         }
 
+        (bool IsInProgress, long Version) importState = _session.CapturePackageImportState();
+        // This event can be queued while one of these operations owns the session, then
+        // reach the UI dispatcher only after its lease has been released. Preserve the
+        // arrival-time state so that a delayed callback cannot auto-load over that work.
+        bool operationBlockedAtArrival = _session.IsCommitting ||
+            _session.IsSettingsMutationInProgress ||
+            _session.IsExternalPreviewTransitionInProgress ||
+            _session.IsExternalPreviewDrainBarrierActive ||
+            _session.IsInPlaceGenerating ||
+            _session.IsI18nQueueRunning ||
+            _commitAndWorkspace.IsExternalUpsertDrainInProgress;
         DispatcherQueue.TryEnqueue(() =>
         {
             if (_isClosed)
             {
+                return;
+            }
+
+            (bool IsInProgress, long Version) currentImportState = _session.CapturePackageImportState();
+            bool importOverlappedChange = operationBlockedAtArrival ||
+                importState.IsInProgress ||
+                currentImportState.IsInProgress || importState.Version != currentImportState.Version ||
+                _session.IsCommitting || _session.IsSettingsMutationInProgress ||
+                _session.IsPackageImportInProgress ||
+                _session.IsExternalPreviewDrainBarrierActive ||
+                _session.IsExternalPreviewTransitionInProgress ||
+                _session.IsInPlaceGenerating ||
+                _session.IsI18nQueueRunning ||
+                _commitAndWorkspace.IsExternalUpsertDrainInProgress;
+            if (importOverlappedChange)
+            {
+                RefreshIncomingAgentStageBannerWithoutLoading();
                 return;
             }
 
@@ -391,6 +429,34 @@ public sealed partial class CustomWidgetStudioWindow : Window
                 TryAutoLoadLatestAgentStageIntoPreview();
             }
         });
+    }
+
+    private void RefreshIncomingAgentStageBannerWithoutLoading()
+    {
+        if (_session.Page == StudioPage.Start)
+        {
+            _startGallery.RefreshAgentStageBanner?.Invoke();
+            return;
+        }
+
+        if (_session.Page != StudioPage.Preview)
+        {
+            return;
+        }
+
+        IReadOnlyList<AgentStageSummary> pending = _hostBridge.GetPendingAgentStages();
+        if (pending.Count == 0 || string.Equals(pending[0].StageId, _session.PendingAgentStageId, StringComparison.Ordinal))
+        {
+            _stageViewport.HideIncomingAgentStageBanner();
+            return;
+        }
+
+        _stageViewport.ShowIncomingAgentStageBanner(pending[0], pending.Count);
+    }
+
+    internal void RefreshIncomingAgentStageBannerAfterPackageImport()
+    {
+        RefreshIncomingAgentStageBannerWithoutLoading();
     }
 
     private void TryAutoLoadLatestAgentStageIntoPreview()
@@ -641,34 +707,86 @@ public sealed partial class CustomWidgetStudioWindow : Window
             return;
         }
 
-        if (_session.Page != StudioPage.Start && _session.HasUnsavedWork)
-        {
-            _ = OpenExternalManifestPreviewWithDiscardPromptAsync(
-                manifestJson,
-                sourceLabel,
-                logicJs,
-                locales,
-                originKind);
-            return;
-        }
-
-        OpenExternalManifestPreviewCore(manifestJson, sourceLabel, logicJs, locales, originKind);
+        _pendingExternalPreviews.Enqueue(new ExternalPreviewIntent(
+            manifestJson, sourceLabel, logicJs, locales, originKind));
+        ShowWindow();
+        _ = DrainExternalPreviewQueueAsync();
     }
 
-    private async Task OpenExternalManifestPreviewWithDiscardPromptAsync(
-        string manifestJson,
-        string? sourceLabel,
-        string? logicJs,
-        CustomWidgetLocaleCatalog? locales,
-        string? originKind)
+    private void OnStudioOperationAvailabilityChanged()
     {
-        ShowWindow();
-        if (!await ConfirmDiscardCleanlyAsync())
+        if (_isClosed)
         {
             return;
         }
 
-        OpenExternalManifestPreviewCore(manifestJson, sourceLabel, logicJs, locales, originKind);
+        DispatcherQueue.TryEnqueue(() => _ = DrainExternalPreviewQueueAsync());
+    }
+
+    private async Task DrainExternalPreviewQueueAsync()
+    {
+        if (_isClosed || _session.IsExternalPreviewDrainBarrierActive || _commitAndWorkspace.HasDeferredExternalUpserts ||
+            Interlocked.CompareExchange(ref _externalPreviewDrainRunning, 1, 0) != 0)
+        {
+            return;
+        }
+
+        try
+        {
+            while (!_isClosed && !_session.IsExternalPreviewDrainBarrierActive &&
+                   !_commitAndWorkspace.HasDeferredExternalUpserts && _pendingExternalPreviews.Count > 0)
+            {
+                IDisposable? transitionLease = _session.TryBeginExternalPreviewTransition();
+                if (transitionLease is null)
+                {
+                    return;
+                }
+
+                ExternalPreviewIntent request = _pendingExternalPreviews.Dequeue();
+                long expectedSessionEpoch = _session.CommitEpoch;
+                using (transitionLease)
+                {
+                    if (_session.Page != StudioPage.Start && _session.HasUnsavedWork &&
+                        !await ConfirmDiscardCleanlyAsync())
+                    {
+                        continue;
+                    }
+
+                    // Other navigation paths can reset the session while a modal prompt is open.
+                    // Drop this continuation if it no longer owns the session it asked about.
+                    if (_session.CommitEpoch != expectedSessionEpoch || _isClosed)
+                    {
+                        continue;
+                    }
+
+                    OpenExternalManifestPreviewCore(
+                        request.ManifestJson,
+                        request.SourceLabel,
+                        request.LogicJs,
+                        request.Locales,
+                        request.OriginKind);
+                }
+
+                if (_commitAndWorkspace.HasDeferredExternalUpserts)
+                {
+                    return;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            try
+            {
+                _hostBridge.Log("[CustomWidgetStudio] External preview transition failed: " + ex.Message);
+            }
+            catch
+            {
+            }
+        }
+        finally
+        {
+            Volatile.Write(ref _externalPreviewDrainRunning, 0);
+        }
     }
 
     internal void OpenExternalManifestPreviewCore(
@@ -1762,20 +1880,27 @@ public sealed partial class CustomWidgetStudioWindow : Window
 
         if (decision == DiscardDecision.SaveDraftAndClose)
         {
+            bool draftSaved;
             if (_session.IsI18nQueueRunning &&
                 !string.IsNullOrWhiteSpace(_session.ActiveI18nWorkingManifestJson) &&
                 _session.ActiveI18nWorkingCatalog is not null)
             {
                 string ckptJson = _session.ActiveI18nWorkingManifestJson!;
                 CustomWidgetLocaleCatalog ckptCat = _session.ActiveI18nWorkingCatalog;
-                _localeCenter.CancelI18nQueue();
-                _session.PersistI18nCheckpointDraft(ckptJson, _session.CurrentLogicJs, ckptCat);
+                draftSaved = _session.PersistI18nCheckpointDraft(ckptJson, _session.CurrentLogicJs, ckptCat);
             }
             else
             {
-                _session.PersistActiveDraftIfDirty();
+                draftSaved = _session.PersistActiveDraftIfDirty();
             }
 
+            if (!draftSaved)
+            {
+                await ShowDraftSaveFailureAsync();
+                return false;
+            }
+
+            _localeCenter.CancelI18nQueue();
             return true;
         }
 
@@ -1820,6 +1945,49 @@ public sealed partial class CustomWidgetStudioWindow : Window
         }
     }
 
+    private async Task ShowDraftSaveFailureAsync()
+    {
+        if (_isDialogOpen || RootGrid.XamlRoot is null)
+        {
+            return;
+        }
+
+        _isDialogOpen = true;
+        try
+        {
+            var dialog = new ContentDialog
+            {
+                XamlRoot = RootGrid.XamlRoot,
+                RequestedTheme = StudioUiPrimitives.GetStudioExplicitTheme(this),
+                Title = _loc.T("CustomWidget.Workshop.Draft.SaveFailed.Title"),
+                Content = _loc.T("CustomWidget.Workshop.Draft.SaveFailed.Body"),
+                CloseButtonText = _loc.T("CustomWidget.Workshop.Discard.Keep"),
+                DefaultButton = ContentDialogButton.Close
+            };
+            if (Application.Current.Resources.TryGetValue("DefaultContentDialogStyle", out object? style) &&
+                style is Style dialogStyle)
+            {
+                dialog.Style = dialogStyle;
+            }
+
+            await dialog.ShowAsync();
+        }
+        catch (Exception ex)
+        {
+            try
+            {
+                _hostBridge.Log($"[CustomWidgetStudio] Draft save failure dialog failed: {ex.Message}");
+            }
+            catch
+            {
+            }
+        }
+        finally
+        {
+            _isDialogOpen = false;
+        }
+    }
+
     private async Task HandleAppWindowClosingAfterCancelAsync()
     {
         DiscardDecision decision = await AskDiscardOrSaveDraftAsync();
@@ -1837,20 +2005,27 @@ public sealed partial class CustomWidgetStudioWindow : Window
         }
         else if (decision == DiscardDecision.SaveDraftAndClose)
         {
+            bool draftSaved;
             if (_session.IsI18nQueueRunning &&
                 !string.IsNullOrWhiteSpace(_session.ActiveI18nWorkingManifestJson) &&
                 _session.ActiveI18nWorkingCatalog is not null)
             {
                 string ckptJson = _session.ActiveI18nWorkingManifestJson!;
                 CustomWidgetLocaleCatalog ckptCat = _session.ActiveI18nWorkingCatalog;
-                _localeCenter.CancelI18nQueue();
-                _session.PersistI18nCheckpointDraft(ckptJson, _session.CurrentLogicJs, ckptCat);
+                draftSaved = _session.PersistI18nCheckpointDraft(ckptJson, _session.CurrentLogicJs, ckptCat);
             }
             else
             {
-                _session.PersistActiveDraftIfDirty();
+                draftSaved = _session.PersistActiveDraftIfDirty();
             }
 
+            if (!draftSaved)
+            {
+                await ShowDraftSaveFailureAsync();
+                return;
+            }
+
+            _localeCenter.CancelI18nQueue();
             _allowClose = true;
             Close();
         }
@@ -2201,6 +2376,7 @@ public sealed partial class CustomWidgetStudioWindow : Window
         _session.InvalidateCommitLifetime();
         Activated -= CustomWidgetStudioWindow_Activated;
         _loc.LanguageChanged -= OnLocalizationLanguageChanged;
+        _session.OperationAvailabilityChanged -= OnStudioOperationAvailabilityChanged;
         CustomWidgetRemoteCatalogService.Shared.CatalogUpdated -= OnRemoteCatalogUpdated;
         CustomWidgetAgentStageStore.Changed -= OnAgentStageStoreChanged;
         DeskBoxAgentBridgeServer.McpClientConnected -= OnMcpClientConnected;

@@ -3357,6 +3357,8 @@
   "CustomWidget.Workshop.Discard.Body": "Lo que has creado hasta ahora no se guardará.",
   "CustomWidget.Workshop.Discard.Confirm": "Descartar",
   "CustomWidget.Workshop.Discard.Keep": "Seguir editando",
+  "CustomWidget.Workshop.Draft.SaveFailed.Title": "No se pudo guardar el borrador",
+  "CustomWidget.Workshop.Draft.SaveFailed.Body": "No se pudo escribir el borrador en el disco. Tu trabajo actual seguirá abierto. Comprueba el espacio disponible y los permisos de la carpeta de datos e inténtalo de nuevo.",
   "CustomWidget.Workshop.Placed.Title": "Añadido a tu escritorio",
   "CustomWidget.Workshop.Saved.Title": "Cambios guardados",
   "CustomWidget.Workshop.Placed.Body": "Para cambiarlo después, haz clic derecho sobre el widget y elige «Modificar con IA»",

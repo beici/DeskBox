@@ -3357,6 +3357,8 @@
   "CustomWidget.Workshop.Discard.Body": "지금까지 작업한 내용은 저장되지 않습니다.",
   "CustomWidget.Workshop.Discard.Confirm": "버리기",
   "CustomWidget.Workshop.Discard.Keep": "계속 편집",
+  "CustomWidget.Workshop.Draft.SaveFailed.Title": "초안을 저장하지 못했습니다",
+  "CustomWidget.Workshop.Draft.SaveFailed.Body": "초안을 디스크에 쓸 수 없습니다. 현재 작업은 열린 상태로 유지됩니다. 사용 가능한 디스크 공간과 데이터 폴더 권한을 확인한 후 다시 시도하세요.",
   "CustomWidget.Workshop.Placed.Title": "바탕 화면에 추가됨",
   "CustomWidget.Workshop.Saved.Title": "변경 사항이 저장되었습니다",
   "CustomWidget.Workshop.Placed.Body": "나중에 수정하려면 위젯을 마우스 오른쪽 버튼으로 클릭하고 'AI로 수정'을 선택하세요",

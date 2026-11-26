@@ -44,10 +44,12 @@ internal sealed class StudioCommitAndWorkspaceCoordinator : IDisposable
     internal StudioCommitAndWorkspaceCoordinator(CustomWidgetStudioWindow shell)
     {
         _shell = shell;
+        _session.OperationAvailabilityChanged += OnOperationAvailabilityChanged;
     }
     private readonly object _codeToolWatcherLock = new();
     private readonly object _studioOperationGate = new();
     private readonly object _deferredUpsertGate = new();
+    private readonly object _deferredPreviewBarrierGate = new();
     private string? _lastSelfCopiedText;
     private string? _codeToolWatcherWorkspace;
     private long _codeToolWatcherGeneration;
@@ -58,6 +60,10 @@ internal sealed class StudioCommitAndWorkspaceCoordinator : IDisposable
     private readonly Dictionary<string, DeferredExternalUpsert> _deferredExternalUpsertWidgetEpochs = new(StringComparer.OrdinalIgnoreCase);
     private long _commitSequence;
     private int _activePackageImports;
+    private int _deferredExternalUpsertDrainRunning;
+    private int _deferredExternalUpsertDrainRequested;
+    private int _refreshStageBannerAfterDeferredDrain;
+    private IDisposable? _deferredPreviewDrainBarrier;
 
     private sealed record PendingStudioCommit(
         StudioCommitSnapshot Snapshot,
@@ -100,7 +106,28 @@ internal sealed class StudioCommitAndWorkspaceCoordinator : IDisposable
     }
 
     internal string? LastSelfCopiedText { get => _lastSelfCopiedText; set => _lastSelfCopiedText = value; }
-    internal bool IsPackageImportInProgress => Volatile.Read(ref _activePackageImports) != 0;
+    internal bool IsPackageImportInProgress => _session.IsPackageImportInProgress;
+    internal bool IsExternalUpsertDrainInProgress => Volatile.Read(ref _deferredExternalUpsertDrainRunning) != 0;
+    internal bool HasDeferredExternalUpserts => IsExternalUpsertDrainInProgress || HasDeferredExternalUpsertItems();
+
+    private void OnOperationAvailabilityChanged()
+    {
+        if (_shell.IsClosed || !HasDeferredExternalUpsertItems())
+        {
+            return;
+        }
+
+        EnsureDeferredPreviewDrainBarrier();
+        _shell.DispatcherQueue.TryEnqueue(() => _ = DrainDeferredExternalUpsertAsync());
+    }
+
+    private bool HasDeferredExternalUpsertItems()
+    {
+        lock (_deferredUpsertGate)
+        {
+            return _deferredExternalUpsertWidgetEpochs.Count > 0;
+        }
+    }
 
     internal void OnStudioRootDragOver(object sender, DragEventArgs e)
     {
@@ -302,6 +329,8 @@ internal sealed class StudioCommitAndWorkspaceCoordinator : IDisposable
         }
         finally
         {
+            Interlocked.Exchange(ref _refreshStageBannerAfterDeferredDrain, 1);
+            EnsureDeferredPreviewDrainBarrier();
             packageLease.Dispose();
             await DrainDeferredExternalUpsertAsync();
         }
@@ -561,7 +590,7 @@ internal sealed class StudioCommitAndWorkspaceCoordinator : IDisposable
         return Task.CompletedTask;
     }
 
-    internal void OnExternalAgentWidgetUpserted(
+    internal Task OnExternalAgentWidgetUpserted(
         string widgetId,
         string widgetName,
         string manifestJson,
@@ -573,13 +602,13 @@ internal sealed class StudioCommitAndWorkspaceCoordinator : IDisposable
     {
         if (_shell.IsClosed || string.IsNullOrWhiteSpace(manifestJson))
         {
-            return;
+            return Task.CompletedTask;
         }
 
         long notificationEpoch = sourceCommitEpoch ?? _session.CommitEpoch;
         if (notificationEpoch != _session.CommitEpoch)
         {
-            return;
+            return Task.CompletedTask;
         }
 
         bool isWaitingMcp = _session.IsInPlaceGenerating && _session.WaitingKind == WaitingKind.AgentMcp;
@@ -590,7 +619,7 @@ internal sealed class StudioCommitAndWorkspaceCoordinator : IDisposable
 
         if (!isWaitingMcp && !matchesCurrentTarget && !isAgentChannelCreateDraft)
         {
-            return;
+            return Task.CompletedTask;
         }
 
         StudioCommitLease? lease = TryBeginCoordinatedCommit();
@@ -616,11 +645,16 @@ internal sealed class StudioCommitAndWorkspaceCoordinator : IDisposable
                         hasLogicJs,
                         hasLocales);
                 }
+                if (Volatile.Read(ref _deferredExternalUpsertDrainRunning) != 0)
+                {
+                    Interlocked.Exchange(ref _deferredExternalUpsertDrainRequested, 1);
+                }
             }
-            return;
+            _shell.DispatcherQueue.TryEnqueue(() => _ = DrainDeferredExternalUpsertAsync());
+            return Task.CompletedTask;
         }
 
-        _ = HandleExternalAgentWidgetUpsertedAsync(
+        return HandleExternalAgentWidgetUpsertedAsync(
             lease,
             widgetId,
             widgetName,
@@ -721,6 +755,7 @@ internal sealed class StudioCommitAndWorkspaceCoordinator : IDisposable
         }
         finally
         {
+            EnsureDeferredPreviewDrainBarrier();
             lease.Dispose();
             if (!commitAcknowledged)
             {
@@ -898,53 +933,116 @@ internal sealed class StudioCommitAndWorkspaceCoordinator : IDisposable
 
     private async Task DrainDeferredExternalUpsertAsync()
     {
-        if (_shell.IsClosed || _session.IsCommitting || Volatile.Read(ref _activePackageImports) != 0 || _isCodeToolResyncPending)
+        if (Interlocked.CompareExchange(ref _deferredExternalUpsertDrainRunning, 1, 0) != 0)
         {
+            lock (_deferredUpsertGate)
+            {
+                if (_deferredExternalUpsertWidgetEpochs.Count > 0)
+                {
+                    Interlocked.Exchange(ref _deferredExternalUpsertDrainRequested, 1);
+                }
+            }
             return;
         }
 
-        KeyValuePair<string, DeferredExternalUpsert> deferredItem = default;
-        bool hasDeferredItem = false;
-        lock (_deferredUpsertGate)
+        EnsureDeferredPreviewDrainBarrier();
+        try
         {
-            if (_deferredExternalUpsertWidgetEpochs.Count > 0)
+            while (!_shell.IsClosed && !_session.IsCommitting &&
+                   !_session.IsPackageImportInProgress && !_session.IsSettingsMutationInProgress &&
+                   !_session.IsExternalPreviewTransitionInProgress && !_session.IsI18nQueueRunning &&
+                   !(_session.IsInPlaceGenerating && _session.WaitingKind != WaitingKind.AgentMcp) &&
+                   !_isCodeToolResyncPending)
             {
-                deferredItem = _deferredExternalUpsertWidgetEpochs.First();
-                _deferredExternalUpsertWidgetEpochs.Remove(deferredItem.Key);
-                hasDeferredItem = true;
+                KeyValuePair<string, DeferredExternalUpsert> deferredItem = default;
+                bool hasDeferredItem = false;
+                lock (_deferredUpsertGate)
+                {
+                    if (_deferredExternalUpsertWidgetEpochs.Count > 0)
+                    {
+                        deferredItem = _deferredExternalUpsertWidgetEpochs.First();
+                        _deferredExternalUpsertWidgetEpochs.Remove(deferredItem.Key);
+                        hasDeferredItem = true;
+                    }
+                }
+                if (!hasDeferredItem)
+                {
+                    return;
+                }
+
+                string deferredWidgetId = deferredItem.Key;
+                if (deferredItem.Value.Epoch != _session.CommitEpoch)
+                {
+                    continue;
+                }
+
+                string? manifestJson = StudioManifestInspector.TryReadWidgetManifest(deferredWidgetId, _hostBridge.Log);
+                if (string.IsNullOrWhiteSpace(manifestJson))
+                {
+                    continue;
+                }
+
+                string? logicJs = StudioManifestInspector.TryReadWidgetLogicJs(deferredWidgetId, _hostBridge.Log);
+                CustomWidgetLocaleCatalog? locales = StudioManifestInspector.TryReadWidgetLocales(deferredWidgetId, _hostBridge.Log);
+                string? diskName = CustomWidgetManifestParser.Parse(manifestJson).Manifest?.Name;
+                string widgetName = string.Equals(_session.TargetWidgetId, deferredWidgetId, StringComparison.OrdinalIgnoreCase)
+                    ? (_session.TargetWidgetName ?? string.Empty)
+                    : (diskName ?? string.Empty);
+                await OnExternalAgentWidgetUpserted(
+                    widgetId: deferredWidgetId,
+                    widgetName: widgetName,
+                    manifestJson: manifestJson,
+                    logicJs: logicJs,
+                    hasLogicJs: deferredItem.Value.HasLogicJs,
+                    locales: locales,
+                    hasLocales: deferredItem.Value.HasLocales,
+                    sourceCommitEpoch: deferredItem.Value.Epoch);
             }
         }
-        if (!hasDeferredItem) return;
-        string deferredWidgetId = deferredItem.Key;
-        if (deferredItem.Value.Epoch != _session.CommitEpoch)
+        finally
         {
-            await DrainDeferredExternalUpsertAsync();
-            return;
-        }
+            bool hasDeferredItems;
+            bool shouldRetry;
+            lock (_deferredUpsertGate)
+            {
+                Volatile.Write(ref _deferredExternalUpsertDrainRunning, 0);
+                hasDeferredItems = _deferredExternalUpsertWidgetEpochs.Count > 0;
+                shouldRetry = Interlocked.Exchange(ref _deferredExternalUpsertDrainRequested, 0) != 0 && hasDeferredItems;
+            }
 
-        string? manifestJson = StudioManifestInspector.TryReadWidgetManifest(deferredWidgetId, _hostBridge.Log);
-        if (string.IsNullOrWhiteSpace(manifestJson))
+            if (!hasDeferredItems || _shell.IsClosed)
+            {
+                if (Interlocked.Exchange(ref _refreshStageBannerAfterDeferredDrain, 0) != 0 && !_shell.IsClosed)
+                {
+                    _shell.RefreshIncomingAgentStageBannerAfterPackageImport();
+                }
+                ReleaseDeferredPreviewDrainBarrier();
+            }
+
+            if (shouldRetry && !_shell.IsClosed)
+            {
+                _shell.DispatcherQueue.TryEnqueue(() => _ = DrainDeferredExternalUpsertAsync());
+            }
+        }
+    }
+
+    private void EnsureDeferredPreviewDrainBarrier()
+    {
+        lock (_deferredPreviewBarrierGate)
         {
-            await DrainDeferredExternalUpsertAsync();
-            return;
+            _deferredPreviewDrainBarrier ??= _session.BeginExternalPreviewDrainBarrier();
         }
+    }
 
-        string? logicJs = StudioManifestInspector.TryReadWidgetLogicJs(deferredWidgetId, _hostBridge.Log);
-        CustomWidgetLocaleCatalog? locales = StudioManifestInspector.TryReadWidgetLocales(deferredWidgetId, _hostBridge.Log);
-        string? diskName = CustomWidgetManifestParser.Parse(manifestJson).Manifest?.Name;
-        string widgetName = string.Equals(_session.TargetWidgetId, deferredWidgetId, StringComparison.OrdinalIgnoreCase)
-            ? (_session.TargetWidgetName ?? string.Empty)
-            : (diskName ?? string.Empty);
-        OnExternalAgentWidgetUpserted(
-            widgetId: deferredWidgetId,
-            widgetName: widgetName,
-            manifestJson: manifestJson,
-            logicJs: logicJs,
-            hasLogicJs: deferredItem.Value.HasLogicJs,
-            locales: locales,
-            hasLocales: deferredItem.Value.HasLocales,
-            sourceCommitEpoch: deferredItem.Value.Epoch);
-        await Task.CompletedTask;
+    private void ReleaseDeferredPreviewDrainBarrier()
+    {
+        IDisposable? barrier;
+        lock (_deferredPreviewBarrierGate)
+        {
+            barrier = _deferredPreviewDrainBarrier;
+            _deferredPreviewDrainBarrier = null;
+        }
+        barrier?.Dispose();
     }
 
     internal Task DrainDeferredExternalUpsertIfIdleAsync() => DrainDeferredExternalUpsertAsync();
@@ -1629,6 +1727,7 @@ internal sealed class StudioCommitAndWorkspaceCoordinator : IDisposable
         }
         finally
         {
+            EnsureDeferredPreviewDrainBarrier();
             lease.Dispose();
             if (!commitAcknowledged)
             {
@@ -1750,6 +1849,7 @@ internal sealed class StudioCommitAndWorkspaceCoordinator : IDisposable
         finally
         {
             _session.IsCommittingPendingAgentStage = false;
+            EnsureDeferredPreviewDrainBarrier();
             lease.Dispose();
             if (!commitAcknowledged && !_shell.IsClosed)
             {
@@ -2260,6 +2360,7 @@ internal sealed class StudioCommitAndWorkspaceCoordinator : IDisposable
 
     public void Dispose()
     {
+        _session.OperationAvailabilityChanged -= OnOperationAvailabilityChanged;
         DisposeCodeToolWatcher();
     }
 }

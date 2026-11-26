@@ -3357,6 +3357,8 @@
   "CustomWidget.Workshop.Discard.Body": "अब तक बनाया गया कार्य सहेजा नहीं जाएगा।",
   "CustomWidget.Workshop.Discard.Confirm": "त्यागें",
   "CustomWidget.Workshop.Discard.Keep": "संपादन जारी रखें",
+  "CustomWidget.Workshop.Draft.SaveFailed.Title": "ड्राफ़्ट सहेजा नहीं जा सका",
+  "CustomWidget.Workshop.Draft.SaveFailed.Body": "ड्राफ़्ट डिस्क पर नहीं लिखा जा सका। आपका मौजूदा काम खुला रहेगा। उपलब्ध डिस्क स्थान और डेटा फ़ोल्डर की अनुमतियाँ जाँचें, फिर दोबारा प्रयास करें।",
   "CustomWidget.Workshop.Placed.Title": "डेस्कटॉप पर जोड़ दिया गया",
   "CustomWidget.Workshop.Saved.Title": "परिवर्तन सहेजे गए",
   "CustomWidget.Workshop.Placed.Body": "बाद में बदलने के लिए विजेट पर राइट-क्लिक करें और 'AI से संशोधित करें' चुनें",

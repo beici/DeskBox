@@ -3357,6 +3357,8 @@
   "CustomWidget.Workshop.Discard.Body": "Ce que vous avez créé jusqu’ici ne sera pas enregistré.",
   "CustomWidget.Workshop.Discard.Confirm": "Abandonner",
   "CustomWidget.Workshop.Discard.Keep": "Continuer l’édition",
+  "CustomWidget.Workshop.Draft.SaveFailed.Title": "Impossible d’enregistrer le brouillon",
+  "CustomWidget.Workshop.Draft.SaveFailed.Body": "Le brouillon n’a pas pu être écrit sur le disque. Votre travail actuel reste ouvert. Vérifiez l’espace disponible et les autorisations du dossier de données, puis réessayez.",
   "CustomWidget.Workshop.Placed.Title": "Ajouté à votre bureau",
   "CustomWidget.Workshop.Saved.Title": "Modifications enregistrées",
   "CustomWidget.Workshop.Placed.Body": "Pour le modifier plus tard, faites un clic droit sur le widget puis choisissez « Modifier avec l’IA »",

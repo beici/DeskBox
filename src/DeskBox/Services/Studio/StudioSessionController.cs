@@ -26,7 +26,14 @@ internal sealed class StudioSessionController
     private StudioCommitLease? _activeCommit;
     private int _activeSettingsMutations;
     private int _activePackageImports;
+    private int _externalPreviewDrainBarriers;
+    private bool _externalPreviewTransitionActive;
+    private bool _isInPlaceGenerating;
+    private bool _isI18nQueueRunning;
+    private long _packageImportVersion;
     private long _settingsMutationVersion;
+
+    internal event Action? OperationAvailabilityChanged;
 
     private sealed class SessionOperationLease(Action release) : IDisposable
     {
@@ -215,14 +222,60 @@ internal sealed class StudioSessionController
             }
         }
     }
-    internal bool IsInPlaceGenerating { get; set; }
+    internal bool IsInPlaceGenerating
+    {
+        get
+        {
+            lock (_commitStateGate)
+            {
+                return _isInPlaceGenerating;
+            }
+        }
+        set
+        {
+            bool becameAvailable;
+            lock (_commitStateGate)
+            {
+                becameAvailable = _isInPlaceGenerating && !value;
+                _isInPlaceGenerating = value;
+            }
+
+            if (becameAvailable)
+            {
+                NotifyOperationAvailabilityChanged();
+            }
+        }
+    }
     internal string? InFlightTargetNodeLabel { get; set; }
     internal string InFlightDetectedWidgetName { get; set; } = string.Empty;
     internal AiGenerationStage InFlightStage { get; set; } = AiGenerationStage.Connecting;
 
     // ── I18n Queue & Preview Culture ────────────────────────────────────
     internal bool IsLocaleCenterOpen { get; set; }
-    internal bool IsI18nQueueRunning { get; set; }
+    internal bool IsI18nQueueRunning
+    {
+        get
+        {
+            lock (_commitStateGate)
+            {
+                return _isI18nQueueRunning;
+            }
+        }
+        set
+        {
+            bool becameAvailable;
+            lock (_commitStateGate)
+            {
+                becameAvailable = _isI18nQueueRunning && !value;
+                _isI18nQueueRunning = value;
+            }
+
+            if (becameAvailable)
+            {
+                NotifyOperationAvailabilityChanged();
+            }
+        }
+    }
     internal string? ActivePreviewCultureOverride { get; set; }
     internal string? ActiveI18nWorkingManifestJson { get; set; }
     internal CustomWidgetLocaleCatalog? ActiveI18nWorkingCatalog { get; set; }
@@ -305,9 +358,43 @@ internal sealed class StudioSessionController
         }
     }
 
+    internal long PackageImportVersion
+    {
+        get
+        {
+            lock (_commitStateGate)
+            {
+                return _packageImportVersion;
+            }
+        }
+    }
+
+    internal bool IsExternalPreviewTransitionInProgress
+    {
+        get
+        {
+            lock (_commitStateGate)
+            {
+                return _externalPreviewTransitionActive;
+            }
+        }
+    }
+
+    internal bool IsExternalPreviewDrainBarrierActive
+    {
+        get
+        {
+            lock (_commitStateGate)
+            {
+                return _externalPreviewDrainBarriers > 0;
+            }
+        }
+    }
+
     internal bool IsAnyStudioJobRunning =>
         IsInPlaceGenerating || IsI18nQueueRunning || IsCommitting ||
-        IsSettingsMutationInProgress || IsPackageImportInProgress;
+        IsSettingsMutationInProgress || IsPackageImportInProgress || IsExternalPreviewTransitionInProgress ||
+        IsExternalPreviewDrainBarrierActive;
 
     internal StudioCommitLease? TryBeginCommit()
     {
@@ -315,6 +402,7 @@ internal sealed class StudioSessionController
         {
             bool isBlockedGeneration = IsInPlaceGenerating && WaitingKind != WaitingKind.AgentMcp;
             if (_activeCommit is not null || _activeSettingsMutations > 0 || _activePackageImports > 0 ||
+                _externalPreviewTransitionActive ||
                 isBlockedGeneration || IsI18nQueueRunning)
             {
                 return null;
@@ -340,7 +428,7 @@ internal sealed class StudioSessionController
     {
         lock (_commitStateGate)
         {
-            if (_activeCommit is not null || _activePackageImports > 0)
+            if (_activeCommit is not null || _activePackageImports > 0 || _externalPreviewTransitionActive)
             {
                 return null;
             }
@@ -355,13 +443,52 @@ internal sealed class StudioSessionController
         lock (_commitStateGate)
         {
             if (expectedSettingsMutationVersion != _settingsMutationVersion ||
-                _activeCommit is not null || _activeSettingsMutations > 0 || _activePackageImports > 0)
+                _activeCommit is not null || _activeSettingsMutations > 0 || _activePackageImports > 0 ||
+                _externalPreviewTransitionActive)
             {
                 return null;
             }
 
             _activePackageImports++;
+            unchecked
+            {
+                _packageImportVersion++;
+            }
             return new SessionOperationLease(ReleasePackageImport);
+        }
+    }
+
+    internal IDisposable? TryBeginExternalPreviewTransition()
+    {
+        lock (_commitStateGate)
+        {
+            if (_activeCommit is not null || _activeSettingsMutations > 0 || _activePackageImports > 0 ||
+                _externalPreviewDrainBarriers > 0 || _externalPreviewTransitionActive ||
+                _isInPlaceGenerating || _isI18nQueueRunning)
+            {
+                return null;
+            }
+
+            _externalPreviewTransitionActive = true;
+            return new SessionOperationLease(ReleaseExternalPreviewTransition);
+        }
+    }
+
+    internal IDisposable BeginExternalPreviewDrainBarrier()
+    {
+        lock (_commitStateGate)
+        {
+            _externalPreviewDrainBarriers++;
+        }
+
+        return new SessionOperationLease(ReleaseExternalPreviewDrainBarrier);
+    }
+
+    internal (bool IsInProgress, long Version) CapturePackageImportState()
+    {
+        lock (_commitStateGate)
+        {
+            return (_activePackageImports > 0, _packageImportVersion);
         }
     }
 
@@ -538,12 +665,19 @@ internal sealed class StudioSessionController
 
     private void ReleaseCommitLease(StudioCommitLease lease)
     {
+        bool released = false;
         lock (_commitStateGate)
         {
             if (ReferenceEquals(_activeCommit, lease))
             {
                 _activeCommit = null;
+                released = true;
             }
+        }
+
+        if (released)
+        {
+            NotifyOperationAvailabilityChanged();
         }
     }
 
@@ -563,6 +697,8 @@ internal sealed class StudioSessionController
                 }
             }
         }
+
+        NotifyOperationAvailabilityChanged();
     }
 
     private void ReleasePackageImport()
@@ -574,6 +710,52 @@ internal sealed class StudioSessionController
                 _activePackageImports--;
             }
         }
+
+        NotifyOperationAvailabilityChanged();
+    }
+
+    private void ReleaseExternalPreviewTransition()
+    {
+        lock (_commitStateGate)
+        {
+            _externalPreviewTransitionActive = false;
+        }
+
+        NotifyOperationAvailabilityChanged();
+    }
+
+    internal void NotifyOperationAvailabilityChanged()
+    {
+        Action? handlers = OperationAvailabilityChanged;
+        if (handlers is null)
+        {
+            return;
+        }
+
+        foreach (Action handler in handlers.GetInvocationList())
+        {
+            try
+            {
+                handler();
+            }
+            catch
+            {
+                // Availability notifications must never change lease-release semantics.
+            }
+        }
+    }
+
+    private void ReleaseExternalPreviewDrainBarrier()
+    {
+        lock (_commitStateGate)
+        {
+            if (_externalPreviewDrainBarriers > 0)
+            {
+                _externalPreviewDrainBarriers--;
+            }
+        }
+
+        NotifyOperationAvailabilityChanged();
     }
 
     private bool IsCommitSnapshotCurrentNoLock(StudioCommitSnapshot snapshot, string? resolvedWidgetId)
@@ -1272,13 +1454,13 @@ internal sealed class StudioSessionController
         return false;
     }
 
-    internal void PersistActiveDraftIfDirty()
+    internal bool PersistActiveDraftIfDirty()
     {
         if (_suppressDraftPersistOnExit ||
             Committed ||
             (UncommittedEditCount <= 0 && !HasDirtySettingOverrides && ChatMessages.Count == 0 && PinnedCapabilityIds.Count == 0))
         {
-            return;
+            return true;
         }
 
         try
@@ -1308,10 +1490,20 @@ internal sealed class StudioSessionController
             {
                 _sessionStore.SaveCreateDraft(snapshot);
             }
+
+            return true;
         }
         catch (Exception ex)
         {
-            _hostBridge.Log($"[CustomWidgetStudio] Persist draft failed: {ex.Message}");
+            try
+            {
+                _hostBridge.Log($"[CustomWidgetStudio] Persist draft failed: {ex.Message}");
+            }
+            catch
+            {
+            }
+
+            return false;
         }
     }
 
@@ -1637,14 +1829,14 @@ internal sealed class StudioSessionController
         }
     }
 
-    internal void PersistI18nCheckpointDraft(
+    internal bool PersistI18nCheckpointDraft(
         string workingManifestJson,
         string? workingLogicJs,
         CustomWidgetLocaleCatalog snapshotCatalog)
     {
         if (_suppressDraftPersistOnExit || Committed)
         {
-            return;
+            return true;
         }
 
         try
@@ -1706,10 +1898,20 @@ internal sealed class StudioSessionController
             {
                 _sessionStore.SaveCreateDraft(snapshot);
             }
+
+            return true;
         }
         catch (Exception ex)
         {
-            _hostBridge.Log($"[CustomWidgetStudio] Persist i18n checkpoint draft failed: {ex.Message}");
+            try
+            {
+                _hostBridge.Log($"[CustomWidgetStudio] Persist i18n checkpoint draft failed: {ex.Message}");
+            }
+            catch
+            {
+            }
+
+            return false;
         }
     }
 

@@ -3357,6 +3357,8 @@
   "CustomWidget.Workshop.Discard.Body": "O que você criou até agora não será salvo.",
   "CustomWidget.Workshop.Discard.Confirm": "Descartar",
   "CustomWidget.Workshop.Discard.Keep": "Continuar editando",
+  "CustomWidget.Workshop.Draft.SaveFailed.Title": "Não foi possível salvar o rascunho",
+  "CustomWidget.Workshop.Draft.SaveFailed.Body": "Não foi possível gravar o rascunho no disco. Seu trabalho atual continuará aberto. Verifique o espaço disponível e as permissões da pasta de dados e tente novamente.",
   "CustomWidget.Workshop.Placed.Title": "Adicionado à área de trabalho",
   "CustomWidget.Workshop.Saved.Title": "Alterações salvas",
   "CustomWidget.Workshop.Placed.Body": "Para alterar depois, clique com o botão direito no widget e escolha \"Modificar com IA\"",

@@ -123,6 +123,54 @@ public sealed class StudioCommitStateRegressionTests : IDisposable
     }
 
     [Fact]
+    public void ExternalPreviewTransitionLease_ExcludesMutations_SurvivesReset_AndCanBeRetried()
+    {
+        StudioSessionController session = CreateSession();
+        IDisposable transitionLease = session.TryBeginExternalPreviewTransition() ??
+            throw new Xunit.Sdk.XunitException("The external-preview transition lease should be acquired.");
+
+        Assert.True(session.IsExternalPreviewTransitionInProgress);
+        Assert.True(session.IsAnyStudioJobRunning);
+        Assert.Null(session.TryBeginExternalPreviewTransition());
+        Assert.Null(session.TryBeginCommit());
+        Assert.Null(session.TryBeginSettingsMutation());
+        Assert.Null(session.TryBeginPackageImport(session.SettingsMutationVersion));
+
+        session.ResetState();
+
+        Assert.True(session.IsExternalPreviewTransitionInProgress);
+        Assert.Null(session.TryBeginCommit());
+        Assert.Null(session.TryBeginSettingsMutation());
+        Assert.Null(session.TryBeginPackageImport(session.SettingsMutationVersion));
+
+        transitionLease.Dispose();
+        transitionLease.Dispose();
+        Assert.False(session.IsExternalPreviewTransitionInProgress);
+
+        IDisposable retryLease = session.TryBeginExternalPreviewTransition() ??
+            throw new Xunit.Sdk.XunitException("The external-preview transition should be reusable after release.");
+        retryLease.Dispose();
+        Assert.False(session.IsExternalPreviewTransitionInProgress);
+    }
+
+    [Fact]
+    public void ExternalPreviewTransitionLease_WaitsForGenerationAndI18nCompletion()
+    {
+        StudioSessionController session = CreateSession();
+        session.IsInPlaceGenerating = true;
+        Assert.Null(session.TryBeginExternalPreviewTransition());
+
+        session.IsInPlaceGenerating = false;
+        session.IsI18nQueueRunning = true;
+        Assert.Null(session.TryBeginExternalPreviewTransition());
+
+        session.IsI18nQueueRunning = false;
+        IDisposable transitionLease = session.TryBeginExternalPreviewTransition() ??
+            throw new Xunit.Sdk.XunitException("The external-preview transition should begin when active work ends.");
+        transitionLease.Dispose();
+    }
+
+    [Fact]
     public void SettingsMutationLease_BlocksPackageImportUntilReleased()
     {
         StudioSessionController session = CreateSession();
@@ -343,6 +391,31 @@ public sealed class StudioCommitStateRegressionTests : IDisposable
             preserveDraft: false);
 
         Assert.Null(store.TryLoadWidgetDraft(widgetId));
+    }
+
+    [Fact]
+    public void DraftPersistenceReportsFailureWhenSessionDirectoryCannotBeCreated()
+    {
+        string blockedRoot = Path.Combine(_tempRoot, "blocked-session-root");
+        File.WriteAllText(blockedRoot, "not a directory");
+
+        var settings = new SettingsService(Path.Combine(_tempRoot, "blocked-settings.json"));
+        var localization = new LocalizationService(settings);
+        var preferences = new CustomWidgetStudioPreferencesStore(Path.Combine(_tempRoot, "blocked-prefs.json"));
+        var sessionStore = new CustomWidgetStudioSessionStore(blockedRoot);
+        var session = new StudioSessionController(
+            localization,
+            NullStudioHostBridge.Instance,
+            preferences,
+            sessionStore,
+            hasSystemWallpaperAvailable: false,
+            initialBackdropMode: StageBackdropMode.Dark)
+        {
+            UncommittedEditCount = 1
+        };
+
+        Assert.False(session.PersistActiveDraftIfDirty());
+        Assert.False(session.PersistI18nCheckpointDraft(ManifestV1, null, CustomWidgetLocaleCatalog.Empty));
     }
 
     [Fact]

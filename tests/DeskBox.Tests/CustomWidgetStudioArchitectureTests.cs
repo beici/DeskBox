@@ -173,6 +173,145 @@ public sealed class CustomWidgetStudioArchitectureTests
     }
 
     [Fact]
+    public void CustomWidgetStudioWindow_InteractiveDraftSaveFailuresRemainVisibleAndBlockNavigation()
+    {
+        foreach (string methodName in new[] { "ConfirmDiscardCleanlyAsync", "HandleAppWindowClosingAfterCancelAsync" })
+        {
+            MethodInfo moveNext = FindAsyncMoveNext(typeof(CustomWidgetStudioWindow), methodName);
+            List<MethodBase> calls = ReadCalledMethods(moveNext);
+
+            Assert.Contains(calls, called => called.DeclaringType == typeof(StudioSessionController) &&
+                string.Equals(called.Name, nameof(StudioSessionController.PersistActiveDraftIfDirty), StringComparison.Ordinal));
+            Assert.Contains(calls, called => called.DeclaringType == typeof(StudioSessionController) &&
+                string.Equals(called.Name, nameof(StudioSessionController.PersistI18nCheckpointDraft), StringComparison.Ordinal));
+            Assert.Contains(calls, called => called.DeclaringType == typeof(CustomWidgetStudioWindow) &&
+                string.Equals(called.Name, "ShowDraftSaveFailureAsync", StringComparison.Ordinal));
+        }
+
+        MethodInfo failureDialogMoveNext = FindAsyncMoveNext(typeof(CustomWidgetStudioWindow), "ShowDraftSaveFailureAsync");
+        Assert.Contains(ReadCalledMethods(failureDialogMoveNext), called =>
+            called.DeclaringType == typeof(ContentDialog) && string.Equals(called.Name, "ShowAsync", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void CustomWidgetStudioWindow_ExternalPreviewQueuePreservesCompletePayloadAndWaitsForLease()
+    {
+        Type intentType = typeof(CustomWidgetStudioWindow).GetNestedType(
+            "ExternalPreviewIntent",
+            BindingFlags.NonPublic) ??
+            throw new Xunit.Sdk.XunitException("The external preview FIFO item should be a concrete payload record.");
+        string[] expectedPayloadProperties = ["ManifestJson", "SourceLabel", "LogicJs", "Locales", "OriginKind"];
+        foreach (string propertyName in expectedPayloadProperties)
+        {
+            Assert.NotNull(intentType.GetProperty(propertyName, BindingFlags.Instance | BindingFlags.Public));
+        }
+
+        MethodInfo enqueueMethod = typeof(CustomWidgetStudioWindow).GetMethod(
+            nameof(CustomWidgetStudioWindow.OpenExternalManifestPreview),
+            BindingFlags.Instance | BindingFlags.Public) ??
+            throw new Xunit.Sdk.XunitException("The external preview IPC entry point should remain available.");
+        List<MethodBase> enqueueCalls = ReadCalledMethods(enqueueMethod);
+        Assert.Contains(enqueueCalls, called => called.Name == nameof(Queue<object>.Enqueue));
+        Assert.Contains(enqueueCalls, called => called.DeclaringType == typeof(CustomWidgetStudioWindow) &&
+            called.Name == "DrainExternalPreviewQueueAsync");
+
+        MethodInfo drainMoveNext = FindAsyncMoveNext(typeof(CustomWidgetStudioWindow), "DrainExternalPreviewQueueAsync");
+        List<MethodBase> drainCalls = ReadCalledMethods(drainMoveNext);
+        Assert.Contains(drainCalls, called => called.DeclaringType == typeof(StudioSessionController) &&
+            called.Name == nameof(StudioSessionController.TryBeginExternalPreviewTransition));
+        Assert.Contains(drainCalls, called => called.DeclaringType == typeof(CustomWidgetStudioWindow) &&
+            called.Name == nameof(CustomWidgetStudioWindow.ConfirmDiscardCleanlyAsync));
+        Assert.Contains(drainCalls, called => called.DeclaringType == typeof(CustomWidgetStudioWindow) &&
+            called.Name == "OpenExternalManifestPreviewCore");
+        foreach (string propertyName in expectedPayloadProperties)
+        {
+            Assert.Contains(drainCalls, called => called.DeclaringType == intentType && called.Name == "get_" + propertyName);
+        }
+    }
+
+    [Fact]
+    public void CustomWidgetStudioWindow_AgentStageNotificationsDeferAutoLoadDuringOperations()
+    {
+        MethodInfo stageChanged = typeof(CustomWidgetStudioWindow).GetMethod(
+            "OnAgentStageStoreChanged",
+            BindingFlags.Instance | BindingFlags.NonPublic) ??
+            throw new Xunit.Sdk.XunitException("The Agent-stage change callback should be available.");
+        List<MethodBase> stageChangedCalls = ReadCalledMethods(stageChanged);
+        Assert.Contains(stageChangedCalls, called => called.DeclaringType == typeof(StudioSessionController) &&
+            called.Name == nameof(StudioSessionController.CapturePackageImportState));
+        foreach (string operationProperty in new[]
+        {
+            "get_IsCommitting",
+            "get_IsSettingsMutationInProgress",
+            "get_IsExternalPreviewTransitionInProgress",
+            "get_IsExternalPreviewDrainBarrierActive",
+            "get_IsInPlaceGenerating",
+            "get_IsI18nQueueRunning"
+        })
+        {
+            Assert.Contains(stageChangedCalls, called => called.DeclaringType == typeof(StudioSessionController) &&
+                called.Name == operationProperty);
+        }
+        Assert.Contains(stageChangedCalls, called => called.DeclaringType == typeof(StudioCommitAndWorkspaceCoordinator) &&
+            called.Name == "get_IsExternalUpsertDrainInProgress");
+
+        MethodInfo? queuedCallback = typeof(CustomWidgetStudioWindow)
+            .GetMethods(BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)
+            .Concat(typeof(CustomWidgetStudioWindow).GetNestedTypes(BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)
+                .SelectMany(static type => type.GetMethods(BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)))
+            .FirstOrDefault(method => method.Name != "OnAgentStageStoreChanged" &&
+                method.Name.Contains("OnAgentStageStoreChanged", StringComparison.Ordinal));
+        Assert.NotNull(queuedCallback);
+        List<MethodBase> callbackCalls = ReadCalledMethods(queuedCallback!);
+        foreach (string operationProperty in new[]
+        {
+            "get_IsCommitting",
+            "get_IsSettingsMutationInProgress",
+            "get_IsPackageImportInProgress",
+            "get_IsExternalPreviewTransitionInProgress",
+            "get_IsExternalPreviewDrainBarrierActive",
+            "get_IsInPlaceGenerating",
+            "get_IsI18nQueueRunning"
+        })
+        {
+            Assert.Contains(callbackCalls, called => called.DeclaringType == typeof(StudioSessionController) &&
+                called.Name == operationProperty);
+        }
+        Assert.Contains(callbackCalls, called => called.DeclaringType == typeof(StudioCommitAndWorkspaceCoordinator) &&
+            called.Name == "get_IsExternalUpsertDrainInProgress");
+        int bannerIndex = callbackCalls.FindIndex(called => called.DeclaringType == typeof(CustomWidgetStudioWindow) &&
+            called.Name == "RefreshIncomingAgentStageBannerWithoutLoading");
+        int autoLoadIndex = callbackCalls.FindIndex(called => called.DeclaringType == typeof(CustomWidgetStudioWindow) &&
+            called.Name == "TryAutoLoadLatestAgentStageIntoPreview");
+        Assert.True(bannerIndex >= 0 && autoLoadIndex > bannerIndex,
+            "The callback must have a banner-only path before any auto-load path.");
+
+        MethodInfo packageImportMoveNext = FindAsyncMoveNext(
+            typeof(StudioCommitAndWorkspaceCoordinator),
+            "ImportPackageFilePathInStudioAsync");
+        List<MethodBase> importCalls = ReadCalledMethods(packageImportMoveNext);
+        Assert.Contains(importCalls, called => called.Name == "EnsureDeferredPreviewDrainBarrier");
+        Assert.Contains(importCalls, called => called.Name == "DrainDeferredExternalUpsertAsync");
+
+        MethodInfo upsertDrainMoveNext = FindAsyncMoveNext(
+            typeof(StudioCommitAndWorkspaceCoordinator),
+            "DrainDeferredExternalUpsertAsync");
+        List<MethodBase> upsertDrainCalls = ReadCalledMethods(upsertDrainMoveNext);
+        Assert.Contains(upsertDrainCalls, called => called.Name == "OnExternalAgentWidgetUpserted");
+        Assert.Contains(upsertDrainCalls, called => called.DeclaringType == typeof(StudioSessionController) &&
+            called.Name == "get_IsI18nQueueRunning");
+        Assert.Contains(upsertDrainCalls, called => called.DeclaringType == typeof(StudioSessionController) &&
+            called.Name == "get_IsInPlaceGenerating");
+        Assert.Contains(upsertDrainCalls, called => called.DeclaringType == typeof(StudioSessionController) &&
+            called.Name == "get_WaitingKind");
+        int refreshIndex = upsertDrainCalls.FindIndex(called => called.DeclaringType == typeof(CustomWidgetStudioWindow) &&
+            called.Name == "RefreshIncomingAgentStageBannerAfterPackageImport");
+        int barrierReleaseIndex = upsertDrainCalls.FindIndex(called => called.Name == "ReleaseDeferredPreviewDrainBarrier");
+        Assert.True(refreshIndex >= 0 && barrierReleaseIndex > refreshIndex,
+            "Pending Agent-stage notifications must be refreshed before external previews are unblocked.");
+    }
+
+    [Fact]
     public void CustomWidgetStudioWindow_FirstRunSetupMarksAppliedOverridesDirty()
     {
         Type? stateMachineType = typeof(CustomWidgetStudioWindow)
@@ -471,6 +610,15 @@ public sealed class CustomWidgetStudioArchitectureTests
                 }
             }
         }
+    }
+
+    private static MethodInfo FindAsyncMoveNext(Type declaringType, string methodName)
+    {
+        Type? stateMachineType = declaringType
+            .GetNestedTypes(BindingFlags.NonPublic)
+            .FirstOrDefault(type => type.Name.Contains("<" + methodName + ">", StringComparison.Ordinal));
+        return stateMachineType?.GetMethod("MoveNext", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)
+            ?? throw new Xunit.Sdk.XunitException("Async state machine not found for " + methodName + ".");
     }
 
     private static readonly Lazy<(Dictionary<short, OpCode> SingleByte, Dictionary<short, OpCode> TwoByte)> s_opCodeMaps =

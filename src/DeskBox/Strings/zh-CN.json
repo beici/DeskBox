@@ -3357,6 +3357,8 @@
   "CustomWidget.Workshop.Discard.Body": "关闭后，刚才做好的效果不会保存。",
   "CustomWidget.Workshop.Discard.Confirm": "放弃",
   "CustomWidget.Workshop.Discard.Keep": "继续制作",
+  "CustomWidget.Workshop.Draft.SaveFailed.Title": "草稿保存失败",
+  "CustomWidget.Workshop.Draft.SaveFailed.Body": "草稿未能写入磁盘，当前工作仍保持打开。请检查可用磁盘空间和数据文件夹权限，然后重试。",
   "CustomWidget.Workshop.Placed.Title": "已放到桌面",
   "CustomWidget.Workshop.Saved.Title": "修改已保存",
   "CustomWidget.Workshop.Placed.Body": "以后想调整，右键格子选「用 AI 修改」即可",

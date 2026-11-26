@@ -3357,6 +3357,8 @@
   "CustomWidget.Workshop.Discard.Body": "What you've made so far won't be saved.",
   "CustomWidget.Workshop.Discard.Confirm": "Discard",
   "CustomWidget.Workshop.Discard.Keep": "Keep editing",
+  "CustomWidget.Workshop.Draft.SaveFailed.Title": "Couldn't save the draft",
+  "CustomWidget.Workshop.Draft.SaveFailed.Body": "The draft couldn't be written to disk. Your current work is still open. Check available disk space and data-folder permissions, then try again.",
   "CustomWidget.Workshop.Placed.Title": "Added to your desktop",
   "CustomWidget.Workshop.Saved.Title": "Changes saved",
   "CustomWidget.Workshop.Placed.Body": "To change it later, right-click the widget and choose Modify with AI",
