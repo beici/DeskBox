@@ -38,6 +38,7 @@ public sealed class WeatherService : IDisposable
     };
 
     private readonly WeatherCacheStore _cacheStore;
+    private readonly HttpClient _httpClient;
     private readonly object _cacheLoadSync = new();
     private Task<WeatherCacheState>? _cacheLoadTask;
     private WeatherData? _cachedData;
@@ -54,9 +55,10 @@ public sealed class WeatherService : IDisposable
     {
     }
 
-    internal WeatherService(WeatherCacheStore cacheStore)
+    internal WeatherService(WeatherCacheStore cacheStore, HttpClient? httpClient = null)
     {
         _cacheStore = cacheStore ?? throw new ArgumentNullException(nameof(cacheStore));
+        _httpClient = httpClient ?? s_httpClient;
     }
 
 #if DESKBOX_NATIVE_AOT
@@ -86,7 +88,7 @@ public sealed class WeatherService : IDisposable
         {
             string apiLanguage = NormalizeGeocodingLanguage(language);
             string url = $"{GeocodingBaseUrl}?name={Uri.EscapeDataString(query)}&count=10&language={apiLanguage}&format=json";
-            await using Stream stream = await s_httpClient.GetStreamAsync(url, cancellationToken).ConfigureAwait(false);
+            await using Stream stream = await _httpClient.GetStreamAsync(url, cancellationToken).ConfigureAwait(false);
             var result = await DeserializeGeocodingResponseAsync(stream, cancellationToken).ConfigureAwait(false);
             return result?.Results ?? [];
         }
@@ -417,7 +419,7 @@ public sealed class WeatherService : IDisposable
 
     // ── Source dispatch ──
 
-    private static async Task<WeatherData?> FetchFromSourceAsync(
+    private async Task<WeatherData?> FetchFromSourceAsync(
         string source,
         double lat,
         double lon,
@@ -442,13 +444,13 @@ public sealed class WeatherService : IDisposable
 
     // ── Open-Meteo ──
 
-    private static async Task<WeatherData?> FetchOpenMeteoWeatherAsync(
+    private async Task<WeatherData?> FetchOpenMeteoWeatherAsync(
         double lat,
         double lon,
         CancellationToken cancellationToken)
     {
         string url = BuildOpenMeteoForecastUrl(lat, lon);
-        await using Stream stream = await s_httpClient.GetStreamAsync(url, cancellationToken).ConfigureAwait(false);
+        await using Stream stream = await _httpClient.GetStreamAsync(url, cancellationToken).ConfigureAwait(false);
         return await DeserializeOpenMeteoResponseAsync(stream, cancellationToken).ConfigureAwait(false);
     }
 
@@ -469,7 +471,7 @@ public sealed class WeatherService : IDisposable
 
     // ── MSN Weather ──
 
-    private static async Task<WeatherData?> FetchMsnWeatherAsync(
+    private async Task<WeatherData?> FetchMsnWeatherAsync(
         double lat,
         double lon,
         CancellationToken cancellationToken)
@@ -477,7 +479,7 @@ public sealed class WeatherService : IDisposable
         string url = $"{MsnWeatherUrl}?apikey={MsnApiKey}" +
                      $"&lat={lat.ToString("F4", CultureInfo.InvariantCulture)}" +
                      $"&lon={lon.ToString("F4", CultureInfo.InvariantCulture)}&units=C";
-        await using Stream stream = await s_httpClient.GetStreamAsync(url, cancellationToken).ConfigureAwait(false);
+        await using Stream stream = await _httpClient.GetStreamAsync(url, cancellationToken).ConfigureAwait(false);
         var msnResponse = await DeserializeMsnResponseAsync(stream, cancellationToken).ConfigureAwait(false);
 
         var msnWeather = msnResponse?.Value?.FirstOrDefault()?.Responses?.FirstOrDefault()?.Weather?.FirstOrDefault();
@@ -723,7 +725,7 @@ public sealed class WeatherService : IDisposable
         }
 
         _isDisposed = true;
-        // Do not dispose the shared static HttpClient.
+        // The shared default and injected clients are owned by their callers.
     }
 }
 

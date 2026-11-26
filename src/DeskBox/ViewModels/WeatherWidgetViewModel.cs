@@ -29,6 +29,7 @@ public sealed partial class WeatherWidgetViewModel : ObservableObject, IDisposab
     private bool _isWidgetActive;
     private bool _isWindowRevealCompleted;
     private bool _refreshWasUserTriggered;
+    private bool _activeForceRefresh;
     private bool _refreshPending;
     private bool _pendingForceRefresh;
     private bool _pendingUserTriggeredRefresh;
@@ -955,20 +956,30 @@ public sealed partial class WeatherWidgetViewModel : ObservableObject, IDisposab
         {
             var s = _settingsService.Settings;
             bool locationChanged = s.WeatherAutoLocation != _lastWeatherAutoLocation ||
-                (!s.WeatherAutoLocation && (
-                    Math.Abs(s.WeatherLatitude - _lastWeatherLatitude) > 0.0001 ||
-                    Math.Abs(s.WeatherLongitude - _lastWeatherLongitude) > 0.0001 ||
-                    !string.Equals(s.WeatherCityName, _lastWeatherCityName, StringComparison.Ordinal)));
+                Math.Abs(s.WeatherLatitude - _lastWeatherLatitude) > 0.0001 ||
+                Math.Abs(s.WeatherLongitude - _lastWeatherLongitude) > 0.0001 ||
+                !string.Equals(s.WeatherCityName, _lastWeatherCityName, StringComparison.Ordinal);
 
             CacheLocationSettings(s);
 
-            if (locationChanged && _isWindowRevealCompleted)
+            if (locationChanged)
             {
+                Interlocked.Increment(ref _refreshRequestVersion);
                 _locationInitialized = false;
+                _locationName = string.Empty;
                 _locationResolvedAtUtc = default;
                 _locationRetryNotBeforeUtc = default;
                 _automaticRefreshNotBeforeUtc = default;
-                _ = RefreshAsync(forceRefresh: true);
+                _consecutiveRefreshFailures = 0;
+                _weatherData = null;
+                HasData = false;
+                LocationDisplay = string.Empty;
+                IsUsingFallbackLocation = false;
+                QueueRefresh(userTriggered: false, forceRefresh: true);
+                if (IsWidgetActive && _isWindowRevealCompleted)
+                {
+                    _ = RefreshAsync();
+                }
             }
         }
     }

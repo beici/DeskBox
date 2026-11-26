@@ -41,6 +41,12 @@ public sealed partial class WeatherWidgetViewModel
             return;
         }
 
+        if (!IsWidgetActive || !_isWindowRevealCompleted)
+        {
+            QueueRefresh(userTriggered, forceRefresh);
+            return;
+        }
+
         if (_isRefreshing)
         {
             // Ordinary activation/timer requests are already satisfied by the
@@ -48,13 +54,13 @@ public sealed partial class WeatherWidgetViewModel
             if (userTriggered || forceRefresh)
             {
                 Interlocked.Increment(ref _refreshRequestVersion);
-                _refreshPending = true;
-                _pendingForceRefresh |= forceRefresh || userTriggered;
-                _pendingUserTriggeredRefresh |= userTriggered;
+                QueueRefresh(userTriggered, forceRefresh);
             }
             return;
         }
 
+        userTriggered |= _pendingUserTriggeredRefresh;
+        forceRefresh |= _pendingForceRefresh;
         DateTimeOffset now = DateTimeOffset.UtcNow;
         if (!WeatherRefreshBackoffPolicy.CanAttempt(
                 now,
@@ -68,36 +74,41 @@ public sealed partial class WeatherWidgetViewModel
             return;
         }
 
+        _refreshPending = false;
+        _pendingForceRefresh = false;
+        _pendingUserTriggeredRefresh = false;
         int requestVersion = Interlocked.Increment(ref _refreshRequestVersion);
 
         _refreshWasUserTriggered = userTriggered;
+        _activeForceRefresh = forceRefresh || userTriggered;
         IsRefreshing = true;
         bool refreshSucceeded = false;
         try
         {
-            await EnsureLocationAsync();
-            if (_isDisposed || requestVersion != Volatile.Read(ref _refreshRequestVersion))
+            await EnsureLocationAsync(requestVersion);
+            if (!IsCurrentRefresh(requestVersion))
             {
                 return;
             }
 
             TimeSpan cacheDuration = GetConfiguredRefreshInterval();
-            _weatherData = await _weatherService.GetWeatherAsync(
+            WeatherData? weatherData = await _weatherService.GetWeatherAsync(
                 _latitude,
                 _longitude,
                 _locationName,
                 forceRefresh: userTriggered || forceRefresh,
                 cacheDuration: cacheDuration);
-            if (_isDisposed || requestVersion != Volatile.Read(ref _refreshRequestVersion))
+            if (!IsCurrentRefresh(requestVersion))
             {
                 return;
             }
 
-            if (_weatherData?.Current is not null)
+            _weatherData = weatherData;
+            if (weatherData?.Current is not null)
             {
-                ApplyWeatherData(_weatherData);
+                ApplyWeatherData(weatherData);
                 HasData = true;
-                refreshSucceeded = !_weatherData.IsStale;
+                refreshSucceeded = !weatherData.IsStale;
                 if (refreshSucceeded)
                 {
                     RegisterRefreshSuccess(cacheDuration);
@@ -117,8 +128,11 @@ public sealed partial class WeatherWidgetViewModel
         }
         catch (Exception ex)
         {
-            App.Log($"[WeatherWidget] Refresh failed: {ex.Message}");
-            RegisterRefreshFailure();
+            if (IsCurrentRefresh(requestVersion))
+            {
+                App.Log($"[WeatherWidget] Refresh failed: {ex.Message}");
+                RegisterRefreshFailure();
+            }
         }
         finally
         {
@@ -126,22 +140,28 @@ public sealed partial class WeatherWidgetViewModel
 
             // Only show the toast for user-triggered refreshes (not auto-timer)
             if (_refreshWasUserTriggered &&
-                requestVersion == Volatile.Read(ref _refreshRequestVersion))
+                IsCurrentRefresh(requestVersion))
             {
                 ShowRefreshStatusToast(refreshSucceeded);
             }
 
             _refreshWasUserTriggered = false;
-            if (_refreshPending && !_isDisposed)
+            _activeForceRefresh = false;
+            if (_refreshPending && !_isDisposed && IsWidgetActive && _isWindowRevealCompleted)
             {
-                bool pendingUserTriggered = _pendingUserTriggeredRefresh;
-                bool pendingForceRefresh = _pendingForceRefresh;
-                _refreshPending = false;
-                _pendingUserTriggeredRefresh = false;
-                _pendingForceRefresh = false;
-                _ = RefreshAsync(pendingUserTriggered, pendingForceRefresh);
+                _ = RefreshAsync();
             }
         }
+    }
+
+    private bool IsCurrentRefresh(int requestVersion) =>
+        !_isDisposed && requestVersion == Volatile.Read(ref _refreshRequestVersion);
+
+    private void QueueRefresh(bool userTriggered, bool forceRefresh)
+    {
+        _refreshPending = true;
+        _pendingForceRefresh |= forceRefresh || userTriggered;
+        _pendingUserTriggeredRefresh |= userTriggered;
     }
 
     private void RegisterRefreshSuccess(TimeSpan refreshInterval)
@@ -227,11 +247,14 @@ public sealed partial class WeatherWidgetViewModel
 
         if (!visible)
         {
+            // Retire this result, but preserve its refresh obligation until
+            // the host is visible again. Hidden completion must not drain it.
+            if (_isRefreshing)
+            {
+                QueueRefresh(_refreshWasUserTriggered, _activeForceRefresh);
+            }
             _isWindowRevealCompleted = false;
             Interlocked.Increment(ref _refreshRequestVersion);
-            _refreshPending = false;
-            _pendingForceRefresh = false;
-            _pendingUserTriggeredRefresh = false;
             _refreshTimer?.Stop();
         }
     }

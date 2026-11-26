@@ -41,21 +41,15 @@ public sealed partial class WeatherWidgetViewModel
         if (_wasActiveBeforeHide)
         {
             _wasActiveBeforeHide = false;
-            _isWindowRevealCompleted = true;
-            _refreshTimer?.Start();
-            if (!_hasData ||
-                _weatherData?.IsStale == true ||
-                DateTimeOffset.UtcNow >= _automaticRefreshNotBeforeUtc)
-            {
-                _ = RefreshAsync();
-            }
+            OnWindowRevealCompleted();
         }
     }
 
     private async Task LoadCachedWeatherAsync()
     {
+        int requestVersion = Volatile.Read(ref _refreshRequestVersion);
         WeatherCacheState state = await _weatherService.LoadCacheStateAsync();
-        if (_isDisposed)
+        if (!IsCurrentRefresh(requestVersion))
         {
             return;
         }
@@ -160,10 +154,16 @@ public sealed partial class WeatherWidgetViewModel
                 StringComparison.OrdinalIgnoreCase);
     }
 
-    private async Task EnsureLocationAsync()
+    private async Task EnsureLocationAsync(int requestVersion)
     {
         string lang = _localizationService.CurrentCultureName;
         DateTimeOffset now = DateTimeOffset.UtcNow;
+        // Settings are mutable and can change while location/geocoding is
+        // awaiting. Each operation owns the values from its own generation.
+        bool autoLocation = _settingsService?.Settings.WeatherAutoLocation ?? true;
+        double latitude = _settingsService?.Settings.WeatherLatitude ?? 0;
+        double longitude = _settingsService?.Settings.WeatherLongitude ?? 0;
+        string cityName = _settingsService?.Settings.WeatherCityName ?? string.Empty;
 
         if (_settingsService is null)
         {
@@ -175,6 +175,10 @@ public sealed partial class WeatherWidgetViewModel
 
             // No settings service: try auto-detect, fall back to a well-known default.
             var autoLoc = await WindowsLocationHelper.GetLocationAsync(_localizationService);
+            if (!IsCurrentRefresh(requestVersion))
+            {
+                return;
+            }
             if (autoLoc is not null)
             {
                 _latitude = autoLoc.Value.Lat;
@@ -202,8 +206,7 @@ public sealed partial class WeatherWidgetViewModel
             return;
         }
 
-        var settings = _settingsService.Settings;
-        if (settings.WeatherAutoLocation)
+        if (autoLocation)
         {
             if (_locationInitialized && now < _locationRetryNotBeforeUtc)
             {
@@ -219,6 +222,10 @@ public sealed partial class WeatherWidgetViewModel
 
             // Try Windows location API + multi-source IP fallback
             var result = await WindowsLocationHelper.GetLocationAsync(_localizationService);
+            if (!IsCurrentRefresh(requestVersion))
+            {
+                return;
+            }
             if (result is not null)
             {
                 _latitude = result.Value.Lat;
@@ -246,11 +253,15 @@ public sealed partial class WeatherWidgetViewModel
             // Auto-location failed: if user has a saved city, use it.
             // Otherwise fall back to a well-known default so the widget still shows data.
             App.Log("[Weather] Auto-location failed, using saved city or default");
-            if (!string.IsNullOrWhiteSpace(settings.WeatherCityName))
+            if (!string.IsNullOrWhiteSpace(cityName))
             {
                 var item = await _weatherService.ResolveCityAsync(
-                    settings.WeatherCityName,
+                    cityName,
                     lang);
+                if (!IsCurrentRefresh(requestVersion))
+                {
+                    return;
+                }
                 if (item is not null)
                 {
                     _latitude = item.Latitude;
@@ -272,11 +283,11 @@ public sealed partial class WeatherWidgetViewModel
         }
         else
         {
-            if (settings.WeatherLatitude != 0 || settings.WeatherLongitude != 0)
+            if (latitude != 0 || longitude != 0)
             {
-                _latitude = settings.WeatherLatitude;
-                _longitude = settings.WeatherLongitude;
-                _locationName = settings.WeatherCityName;
+                _latitude = latitude;
+                _longitude = longitude;
+                _locationName = cityName;
                 _locationInitialized = true;
                 _locationResolvedAtUtc = now;
                 IsUsingFallbackLocation = false;
@@ -284,11 +295,15 @@ public sealed partial class WeatherWidgetViewModel
             else
             {
                 // Try to resolve the saved city name
-                if (!string.IsNullOrWhiteSpace(settings.WeatherCityName))
+                if (!string.IsNullOrWhiteSpace(cityName))
                 {
                     var item = await _weatherService.ResolveCityAsync(
-                        settings.WeatherCityName,
+                        cityName,
                         lang);
+                    if (!IsCurrentRefresh(requestVersion))
+                    {
+                        return;
+                    }
                     if (item is not null)
                     {
                         _latitude = item.Latitude;
@@ -297,8 +312,9 @@ public sealed partial class WeatherWidgetViewModel
                         _locationInitialized = true;
                         _locationResolvedAtUtc = now;
                         IsUsingFallbackLocation = false;
-                        settings.WeatherLatitude = _latitude;
-                        settings.WeatherLongitude = _longitude;
+                        _settingsService.Settings.WeatherLatitude = _latitude;
+                        _settingsService.Settings.WeatherLongitude = _longitude;
+                        CacheLocationSettings(_settingsService.Settings);
                         _settingsService.SaveDebounced();
                     }
                 }
