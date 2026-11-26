@@ -330,6 +330,31 @@ public sealed class AppUpdateServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task DownloadUpdateAsync_StopsWhenBodyExceedsDeclaredInstallerSize()
+    {
+        byte[] payload = [1, 2, 3, 4];
+        string sha256 = Convert.ToHexString(SHA256.HashData(payload));
+        using var httpClient = CreateHttpClient(_ => new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new ByteArrayContent(payload)
+        });
+        var service = new AppUpdateService(httpClient, updateRootPath: _tempRoot);
+
+        var result = await service.DownloadUpdateAsync(new AppUpdateManifest
+        {
+            Version = "1.2.2",
+            DownloadUrl = "https://deskbox.fun/DeskBox_Setup_1.2.2_x64.exe",
+            Sha256 = sha256,
+            Size = 2
+        });
+
+        Assert.False(result.Success);
+        Assert.Equal(AppUpdateDownloadFailureKind.Network, result.FailureKind);
+        Assert.Null(service.LastDownloadedInstallerPath);
+        Assert.Empty(Directory.GetFiles(_tempRoot, "*.tmp", SearchOption.AllDirectories));
+    }
+
+    [Fact]
     public async Task TryVerifyInstallerHashAsync_MatchesBytesAndDetectsTampering()
     {
         // R1-059: the launch-time re-verification is the only thing between a

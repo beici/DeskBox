@@ -42,6 +42,9 @@ public sealed partial class AppUpdateService : IAppUpdateService
     // the overall bound catches a drip-feed that never triggers it.
     private static readonly TimeSpan OverallDownloadTimeout = TimeSpan.FromMinutes(10);
     private static readonly TimeSpan ReadChunkTimeout = TimeSpan.FromSeconds(30);
+    // Keep installer downloads bounded even when a trusted endpoint omits
+    // Content-Length and the manifest has no size metadata.
+    private const long MaximumInstallerDownloadBytes = 4L * 1024 * 1024 * 1024;
 
     private static HttpClient CreateContentHttpClient()
     {
@@ -561,13 +564,32 @@ public sealed partial class AppUpdateService : IAppUpdateService
                 linkedToken);
             response.EnsureSuccessStatusCode();
 
-            long? totalBytes = response.Content.Headers.ContentLength;
+            long? contentLength = response.Content.Headers.ContentLength;
+            if (contentLength is > MaximumInstallerDownloadBytes ||
+                manifest.Size > MaximumInstallerDownloadBytes)
+            {
+                TryDelete(tempPath);
+                return AppUpdateDownloadResult.Failed(
+                    AppUpdateDownloadFailureKind.InvalidManifest,
+                    "The installer metadata exceeds the supported download size limit.");
+            }
+
+            long? declaredLimit = contentLength is > 0 && manifest.Size > 0
+                ? Math.Min(contentLength.Value, manifest.Size)
+                : contentLength is > 0
+                    ? contentLength
+                    : manifest.Size > 0
+                        ? manifest.Size
+                        : null;
+            long downloadLimit = declaredLimit ?? MaximumInstallerDownloadBytes;
+            long? totalBytes = contentLength;
             if (totalBytes is null && manifest.Size > 0)
             {
                 totalBytes = manifest.Size;
             }
 
             long bytesReceived = 0;
+            bool exceededDownloadLimit = false;
             string actualSha256;
             await using (var remoteStream = await response.Content.ReadAsStreamAsync(linkedToken))
             await using (var fileStream = new FileStream(
@@ -592,6 +614,12 @@ public sealed partial class AppUpdateService : IAppUpdateService
                             break;
                         }
 
+                        if (bytesReceived > downloadLimit - bytesRead)
+                        {
+                            exceededDownloadLimit = true;
+                            break;
+                        }
+
                         await fileStream.WriteAsync(buffer.AsMemory(0, bytesRead), linkedToken);
                         hash.AppendData(buffer, 0, bytesRead);
                         bytesReceived += bytesRead;
@@ -605,6 +633,14 @@ public sealed partial class AppUpdateService : IAppUpdateService
 
                 await fileStream.FlushAsync(linkedToken);
                 actualSha256 = Convert.ToHexString(hash.GetHashAndReset());
+            }
+
+            if (exceededDownloadLimit)
+            {
+                TryDelete(tempPath);
+                return AppUpdateDownloadResult.Failed(
+                    AppUpdateDownloadFailureKind.Network,
+                    "The installer download exceeded its declared size limit.");
             }
 
             if (!string.Equals(actualSha256, expectedSha256, StringComparison.OrdinalIgnoreCase))
