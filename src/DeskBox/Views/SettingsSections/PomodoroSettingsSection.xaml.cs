@@ -9,7 +9,7 @@ using Microsoft.UI.Xaml.Controls;
 namespace DeskBox.Views.SettingsSections;
 
 /// <summary>Edits a draft; the main process owns durable per-feature settings.</summary>
-public sealed partial class PomodoroSettingsSection : UserControl
+public sealed partial class PomodoroSettingsSection : UserControl, ISettingsPendingSaveParticipant
 {
     private ISettingsFeatureStoreActions? _featureStores;
     private LocalizationService? _localization;
@@ -296,22 +296,27 @@ public sealed partial class PomodoroSettingsSection : UserControl
         _ = SaveDraftAsync();
     }
 
-    private async Task SaveDraftAsync()
+    public Task<bool> FlushPendingSavesAsync() => SaveDraftAsync();
+
+    private async Task<bool> SaveDraftAsync()
     {
         await _saveGate.WaitAsync();
         try
         {
-            if (!_isDirty || _featureStores is null) return;
+            if (!_isDirty) return true;
+            if (_featureStores is null) return false;
             long version = _editVersion;
             string json = JsonSerializer.Serialize(_draft, PomodoroSettingsJsonContext.Default.Settings);
             bool saved = await _featureStores.SaveSnapshotAsync("pomodoro", json);
             if (saved && version == _editVersion) _isDirty = false;
             PersistenceStatus.IsOpen = !saved;
+            return saved && !_isDirty;
         }
         catch (Exception ex)
         {
             App.Log($"[PomodoroSettings] Save failed; draft retained: {ex}");
             PersistenceStatus.IsOpen = true;
+            return false;
         }
         finally { _saveGate.Release(); }
     }

@@ -147,7 +147,11 @@ public sealed class BackupSettingsCoordinator : IBackupSettings, IDisposable
     public bool IsValidLocalDirectory(string path, out string? rejectionReasonKey) =>
         _local.IsValidCustomAutomaticBackupDirectory(path, out rejectionReasonKey);
 
-    public Task SaveAsync() => _settings.SaveAsync();
+    public async Task SaveAsync()
+    {
+        if (!await _settings.SaveCheckedAsync().ConfigureAwait(false))
+            throw new IOException("Backup settings could not be persisted.");
+    }
 
     private CloudBackupOptions CurrentOptions(BackupEndpoint endpoint)
     {

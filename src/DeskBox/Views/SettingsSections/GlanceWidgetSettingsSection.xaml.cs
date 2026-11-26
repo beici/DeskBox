@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text.Json;
 using DeskBox.Controls;
 using DeskBox.Contracts;
 using DeskBox.Helpers;
@@ -11,7 +12,7 @@ using Microsoft.Windows.Storage.Pickers;
 
 namespace DeskBox.Views.SettingsSections;
 
-public sealed partial class GlanceWidgetSettingsSection : UserControl
+public sealed partial class GlanceWidgetSettingsSection : UserControl, ISettingsPendingSaveParticipant
 {
     private static async Task RunGuardedAsync(string operationName, Func<Task> action)
     {
@@ -37,8 +38,17 @@ public sealed partial class GlanceWidgetSettingsSection : UserControl
     private readonly DispatcherTimer _imageTransparencySaveTimer = new() { Interval = TimeSpan.FromMilliseconds(280) };
     private readonly DispatcherTimer _calendarTransparencySaveTimer = new() { Interval = TimeSpan.FromMilliseconds(280) };
     private readonly SemaphoreSlim _instanceSelectionGate = new(1, 1);
+    private sealed record GlanceDraft(GlanceWidgetStore Store, GlanceWidgetData Settings);
+    private readonly PendingSettingsSaveQueue<GlanceDraft> _saveQueue = new(
+        async draft =>
+        {
+            await draft.Store.SaveAsync(draft.Settings).ConfigureAwait(false);
+            return true;
+        }, ex => App.Log($"[GlanceSettings] Save failed: {ex}"));
+    private bool _hasUnqueuedChanges;
     private GlanceWidgetData _settings = new();
     private string? _selectedWidgetId;
+    private string? _requestedWidgetId;
     private IntPtr _ownerWindow;
     private ISettingsWidgetActions _widgetActions = null!;
     private bool _isLoading;
@@ -73,13 +83,14 @@ public sealed partial class GlanceWidgetSettingsSection : UserControl
     {
         if (!string.IsNullOrWhiteSpace(widgetId))
         {
-            _selectedWidgetId = widgetId;
+            _requestedWidgetId = widgetId;
         }
     }
 
     public async Task RefreshFromStoreAsync()
     {
-        await RefreshInstancesAsync(_selectedWidgetId);
+        await RefreshInstancesAsync(_requestedWidgetId ?? _selectedWidgetId);
+        _requestedWidgetId = null;
     }
 
     private async void OnLoaded(object sender, RoutedEventArgs e)
@@ -97,7 +108,7 @@ public sealed partial class GlanceWidgetSettingsSection : UserControl
     {
         _isSectionLoaded = false;
         App.Current.SettingsService.SettingsChanged -= OnAppSettingsChanged;
-        _ = RunGuardedAsync("unload-flush", FlushPendingSavesAsync);
+        _ = RunGuardedAsync("unload-flush", async () => { await FlushPendingSavesAsync(); });
     }
 
     private void OnAppSettingsChanged()
@@ -144,14 +155,21 @@ public sealed partial class GlanceWidgetSettingsSection : UserControl
     }
 
     private async Task RefreshInstancesAsync(string? preferredWidgetId)
+        => await RunInstanceTransitionAsync(() => RefreshInstancesCoreAsync(preferredWidgetId));
+
+    private async Task RunInstanceTransitionAsync(Func<Task> transition)
     {
         await _instanceSelectionGate.WaitAsync();
+        bool wasEnabled = IsEnabled;
+        if (wasEnabled) IsEnabled = false;
         try
         {
-            await RefreshInstancesCoreAsync(preferredWidgetId);
+            await EnsurePendingSavesAsync();
+            await transition();
         }
         finally
         {
+            if (wasEnabled) IsEnabled = true;
             _instanceSelectionGate.Release();
         }
     }
@@ -159,7 +177,7 @@ public sealed partial class GlanceWidgetSettingsSection : UserControl
     private async Task RefreshInstancesCoreAsync(string? preferredWidgetId)
     {
         UpdateInstanceLocalization();
-        await FlushPendingSavesAsync();
+        await EnsurePendingSavesAsync();
         if (!_widgetActions.IsHostAvailable)
         {
             ApplyEmptyInstanceState();
@@ -167,14 +185,16 @@ public sealed partial class GlanceWidgetSettingsSection : UserControl
         }
 
         IReadOnlyList<GlanceWidgetInstanceInfo> instances = _widgetActions.GetGlanceWidgetInstances();
-        _instanceStateSignature = CreateInstanceStateSignature(_widgetActions, instances);
         GlanceWidgetInstanceInfo? selected = instances.FirstOrDefault(instance =>
             string.Equals(instance.Id, preferredWidgetId, StringComparison.Ordinal)) ??
             instances.FirstOrDefault();
+        GlanceWidgetStore? store = selected is null ? null : GlanceWidgetStore.ForWidget(selected!.Id);
+        GlanceWidgetData settings = store is null ? new() : await store.LoadAsync();
 
         _isLoading = true;
         try
         {
+            _instanceStateSignature = CreateInstanceStateSignature(_widgetActions, instances);
             _selectedWidgetId = selected?.Id;
             InstanceComboBox.SelectedItem = SynchronizeInstanceOptions(
                 instances,
@@ -189,8 +209,8 @@ public sealed partial class GlanceWidgetSettingsSection : UserControl
                 return;
             }
 
-            _store = GlanceWidgetStore.ForWidget(selected!.Id);
-            _settings = await _store.LoadAsync();
+            _store = store;
+            _settings = settings;
             ApplySettingsToControls();
             UpdateCacheSize();
         }
@@ -475,14 +495,19 @@ public sealed partial class GlanceWidgetSettingsSection : UserControl
     
             try
             {
-                await FlushPendingSavesAsync();
-                await _widgetActions.SetFeatureWidgetEnabled(WidgetKind.Glance, GlanceMasterEnableToggle.IsOn);
-                await RefreshInstancesAsync(_selectedWidgetId);
+                bool enabled = GlanceMasterEnableToggle.IsOn;
+                await RunInstanceTransitionAsync(async () =>
+                {
+                    await _widgetActions.SetFeatureWidgetEnabled(WidgetKind.Glance, enabled);
+                    await RefreshInstancesCoreAsync(_selectedWidgetId);
+                });
             }
             catch (Exception ex)
             {
                 App.Log($"[GlanceSettings] Toggle glance master state failed: {ex.Message}");
-                await RefreshInstancesAsync(_selectedWidgetId);
+                _isLoading = true;
+                try { GlanceMasterEnableToggle.IsOn = _widgetActions.IsGlanceFeatureEnabled; }
+                finally { _isLoading = false; }
             }
         });
     }
@@ -575,45 +600,68 @@ public sealed partial class GlanceWidgetSettingsSection : UserControl
         await SaveSettingsToStoreAsync(store);
     }
 
-    /// <summary>
-    /// Persists the in-memory settings through the store. A failed save
-    /// (locked data file, refused relay) must not escape into the async void
-    /// event handlers that reach this — that path crash-killed the settings
-    /// host with no log. The in-memory state stays applied; the UI keeps
-    /// reflecting what the user chose while the failure is logged for
-    /// diagnosis.
-    /// </summary>
-    private async Task SaveSettingsToStoreAsync(GlanceWidgetStore store)
+    private async Task<bool> SaveSettingsToStoreAsync(GlanceWidgetStore store)
     {
+        _hasUnqueuedChanges = true;
         try
         {
-            await store.SaveAsync(_settings);
+            // Capture on the UI thread before any await: later edits and instance
+            // changes must never mutate a draft already waiting in the save queue.
+            string json = JsonSerializer.Serialize(_settings, GlancePreferencesJsonContext.Default.Preferences);
+            GlanceWidgetData snapshot = JsonSerializer.Deserialize(
+                json, GlancePreferencesJsonContext.Default.Preferences)!;
+            Task<bool> pending = _saveQueue.Enqueue(new(store, snapshot));
+            _hasUnqueuedChanges = false;
+            return await pending;
         }
         catch (Exception ex)
         {
             App.Log($"[GlanceSettings] Save failed instance={_selectedWidgetId}: {ex}");
+            return false;
         }
     }
 
-    private async Task FlushPendingSavesAsync()
+    public async Task<bool> FlushPendingSavesAsync()
     {
-        bool hasPendingSave = _scaleSaveTimer.IsEnabled ||
+        await _instanceSelectionGate.WaitAsync();
+        bool wasEnabled = IsEnabled;
+        if (wasEnabled) IsEnabled = false;
+        try { return await FlushPendingSavesCoreAsync(); }
+        finally
+        {
+            if (wasEnabled) IsEnabled = true;
+            _instanceSelectionGate.Release();
+        }
+    }
+
+    private async Task EnsurePendingSavesAsync()
+    {
+        if (!await FlushPendingSavesCoreAsync())
+            throw new IOException("Glance settings could not be persisted; the current instance remains selected.");
+    }
+
+    // Call only while holding _instanceSelectionGate. Taking it here would
+    // deadlock refresh/selection, which already own the same asynchronous gate.
+    private async Task<bool> FlushPendingSavesCoreAsync()
+    {
+        bool hasPendingSave = _hasUnqueuedChanges || _scaleSaveTimer.IsEnabled ||
             _imageTransparencySaveTimer.IsEnabled ||
             _calendarTransparencySaveTimer.IsEnabled;
         _scaleSaveTimer.Stop();
         _imageTransparencySaveTimer.Stop();
         _calendarTransparencySaveTimer.Stop();
-        if (hasPendingSave && _store is { } store)
+        if (hasPendingSave)
         {
-            await SaveSettingsToStoreAsync(store);
+            if (_store is not { } store || !await SaveSettingsToStoreAsync(store)) return false;
         }
+        return await _saveQueue.FlushAsync();
     }
 
     private async void InstanceComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         await RunGuardedAsync("InstanceComboBox_SelectionChanged", async () =>
         {
-            if (InstanceComboBox.SelectedItem is not SelectionItem { Value: string selectedWidgetId })
+            if (_isLoading || InstanceComboBox.SelectedItem is not SelectionItem { Value: string selectedWidgetId })
             {
                 return;
             }
@@ -624,29 +672,29 @@ public sealed partial class GlanceWidgetSettingsSection : UserControl
                 return;
             }
     
-            await _instanceSelectionGate.WaitAsync();
             try
             {
-                if (selectionVersion != _instanceSelectionVersion)
+                await RunInstanceTransitionAsync(async () =>
                 {
-                    return;
-                }
-    
-                await FlushPendingSavesAsync();
-                if (selectionVersion != _instanceSelectionVersion)
-                {
-                    return;
-                }
-    
-                await LoadSelectedInstanceAsync(selectedWidgetId, selectionVersion);
+                    if (selectionVersion == _instanceSelectionVersion)
+                        await LoadSelectedInstanceAsync(selectedWidgetId, selectionVersion);
+                });
             }
             catch (Exception ex)
             {
                 App.Log($"[GlanceSettings] Instance selection failed: {ex}");
-            }
-            finally
-            {
-                _instanceSelectionGate.Release();
+                // A refused save leaves the old store/draft bound. Restore the
+                // selector as well, without treating restoration as a new request.
+                if (selectionVersion == _instanceSelectionVersion)
+                {
+                    _isLoading = true;
+                    try
+                    {
+                        InstanceComboBox.SelectedItem = InstanceComboBox.Items.OfType<SelectionItem>()
+                            .FirstOrDefault(option => Equals(option.Value, _selectedWidgetId));
+                    }
+                    finally { _isLoading = false; }
+                }
             }
         });
     }
@@ -664,14 +712,26 @@ public sealed partial class GlanceWidgetSettingsSection : UserControl
     
             try
             {
-                await _widgetActions.SetGlanceWidgetInstanceEnabledAsync(
-                    _selectedWidgetId,
-                    InstanceEnabledToggle.IsOn);
-                await RefreshInstancesAsync(_selectedWidgetId);
+                bool enabled = InstanceEnabledToggle.IsOn;
+                string widgetId = _selectedWidgetId;
+                await RunInstanceTransitionAsync(async () =>
+                {
+                    await _widgetActions.SetGlanceWidgetInstanceEnabledAsync(widgetId, enabled);
+                    await RefreshInstancesCoreAsync(_selectedWidgetId);
+                });
             }
             catch (Exception ex)
             {
                 App.Log($"[GlanceSettings] Toggle instance failed id={_selectedWidgetId}: {ex}");
+                bool wasLoading = _isLoading;
+                _isLoading = true;
+                try
+                {
+                    InstanceEnabledToggle.IsOn = _widgetActions.GetGlanceWidgetInstances()
+                        .FirstOrDefault(instance => string.Equals(
+                            instance.Id, _selectedWidgetId, StringComparison.Ordinal))?.IsEnabled == true;
+                }
+                finally { _isLoading = wasLoading; }
             }
         });
     }
@@ -687,9 +747,11 @@ public sealed partial class GlanceWidgetSettingsSection : UserControl
     
             try
             {
-                await FlushPendingSavesAsync();
-                GlanceWidgetInstanceInfo created = await _widgetActions.CreateGlanceWidgetAsync(null);
-                await RefreshInstancesAsync(created.Id);
+                await RunInstanceTransitionAsync(async () =>
+                {
+                    GlanceWidgetInstanceInfo created = await _widgetActions.CreateGlanceWidgetAsync(null);
+                    await RefreshInstancesCoreAsync(created.Id);
+                });
             }
             catch (Exception ex)
             {
@@ -729,9 +791,12 @@ public sealed partial class GlanceWidgetSettingsSection : UserControl
     
             try
             {
-                await FlushPendingSavesAsync();
-                GlanceWidgetInstanceInfo created = await _widgetActions.CreateGlanceWidgetAsync(_selectedWidgetId);
-                await RefreshInstancesAsync(created.Id);
+                string widgetId = _selectedWidgetId;
+                await RunInstanceTransitionAsync(async () =>
+                {
+                    GlanceWidgetInstanceInfo created = await _widgetActions.CreateGlanceWidgetAsync(widgetId);
+                    await RefreshInstancesCoreAsync(created.Id);
+                });
             }
             catch (Exception ex)
             {
@@ -784,8 +849,11 @@ public sealed partial class GlanceWidgetSettingsSection : UserControl
     
             try
             {
-                await _widgetActions.RenameWidgetAsync(selected.Id, nameBox.Text);
-                await RefreshInstancesAsync(selected.Id);
+                await RunInstanceTransitionAsync(async () =>
+                {
+                    await _widgetActions.RenameWidgetAsync(selected.Id, nameBox.Text);
+                    await RefreshInstancesCoreAsync(selected.Id);
+                });
             }
             catch (Exception ex)
             {
@@ -834,10 +902,11 @@ public sealed partial class GlanceWidgetSettingsSection : UserControl
     
             try
             {
-                await FlushPendingSavesAsync();
-                await _widgetActions.RemoveGlanceWidgetAsync(selected.Id);
-                _selectedWidgetId = null;
-                await RefreshInstancesAsync(null);
+                await RunInstanceTransitionAsync(async () =>
+                {
+                    await _widgetActions.RemoveGlanceWidgetAsync(selected.Id);
+                    await RefreshInstancesCoreAsync(null);
+                });
             }
             catch (Exception ex)
             {
@@ -1051,12 +1120,13 @@ public sealed partial class GlanceWidgetSettingsSection : UserControl
         object sender,
         RangeBaseValueChangedEventArgs e)
     {
-        if (_isLoading)
+        if (_isLoading || _store is null)
         {
             return;
         }
 
         _settings.BackgroundImageTransparency = Math.Clamp(e.NewValue, 0.0, 1.0);
+        _hasUnqueuedChanges = true;
         UpdateBackgroundImageTransparencyState();
         _imageTransparencySaveTimer.Stop();
         _imageTransparencySaveTimer.Start();
@@ -1079,12 +1149,13 @@ public sealed partial class GlanceWidgetSettingsSection : UserControl
         object sender,
         RangeBaseValueChangedEventArgs e)
     {
-        if (_isLoading)
+        if (_isLoading || _store is null)
         {
             return;
         }
 
         _settings.CalendarImageMaterialTransparency = Math.Clamp(e.NewValue, 0.0, 1.0);
+        _hasUnqueuedChanges = true;
         UpdateCalendarMaterialState();
         _calendarTransparencySaveTimer.Stop();
         _calendarTransparencySaveTimer.Start();
@@ -1138,12 +1209,13 @@ public sealed partial class GlanceWidgetSettingsSection : UserControl
 
     private void TimeScaleSlider_ValueChanged(object sender, RangeBaseValueChangedEventArgs e)
     {
-        if (_isLoading)
+        if (_isLoading || _store is null)
         {
             return;
         }
 
         _settings.TimeScale = e.NewValue;
+        _hasUnqueuedChanges = true;
         UpdateTimeScaleState();
         _scaleSaveTimer.Stop();
         _scaleSaveTimer.Start();
@@ -1275,11 +1347,12 @@ public sealed partial class GlanceWidgetSettingsSection : UserControl
             ResetGlanceButton.IsEnabled = false;
             try
             {
-                await FlushPendingSavesAsync();
-                await _widgetActions.ResetFeatureWidgetAsync(WidgetKind.Glance);
-                ResetGlanceRequested?.Invoke(this, EventArgs.Empty);
-                _selectedWidgetId = null;
-                await RefreshInstancesAsync(null);
+                await RunInstanceTransitionAsync(async () =>
+                {
+                    await _widgetActions.ResetFeatureWidgetAsync(WidgetKind.Glance);
+                    ResetGlanceRequested?.Invoke(this, EventArgs.Empty);
+                    await RefreshInstancesCoreAsync(null);
+                });
             }
             catch (Exception ex)
             {

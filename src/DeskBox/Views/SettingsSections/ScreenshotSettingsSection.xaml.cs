@@ -9,7 +9,7 @@ using Microsoft.UI.Xaml.Controls;
 namespace DeskBox.Views.SettingsSections;
 
 /// <summary>Edits screenshot preferences through the resident process's settings and hotkey ports.</summary>
-public sealed partial class ScreenshotSettingsSection : UserControl
+public sealed partial class ScreenshotSettingsSection : UserControl, ISettingsPendingSaveParticipant
 {
     private ISettingsFeatureStoreActions? _featureStores;
     private ISettingsHotkeyActions? _hotkeyActions;
@@ -114,12 +114,15 @@ public sealed partial class ScreenshotSettingsSection : UserControl
         await SaveDraftAsync();
     }
 
-    private async Task SaveDraftAsync()
+    public Task<bool> FlushPendingSavesAsync() => SaveDraftAsync();
+
+    private async Task<bool> SaveDraftAsync()
     {
         await _saveGate.WaitAsync();
         try
         {
-            if (!_isDirty || _featureStores is null) return;
+            if (!_isDirty) return true;
+            if (_featureStores is null) return false;
             long version = _editVersion;
             bool saved = await _featureStores.SaveSnapshotAsync("screenshot",
                 JsonSerializer.Serialize(_draft, ScreenshotSettingsJsonContext.Default.Settings));
@@ -130,11 +133,13 @@ public sealed partial class ScreenshotSettingsSection : UserControl
             }
             PersistenceStatus.IsOpen = !saved;
             if (saved) await RefreshFromSettingsAsync();
+            return saved && !_isDirty;
         }
         catch (Exception ex)
         {
             App.Log($"[ScreenshotSettings] Save failed; draft retained: {ex}");
             PersistenceStatus.IsOpen = true;
+            return false;
         }
         finally { _saveGate.Release(); }
     }

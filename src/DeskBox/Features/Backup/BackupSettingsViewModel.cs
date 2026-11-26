@@ -1,5 +1,6 @@
 using CommunityToolkit.Mvvm.ComponentModel;
 using DeskBox.Contracts;
+using DeskBox.Helpers;
 
 namespace DeskBox.Features.Backup;
 
@@ -15,7 +16,7 @@ public sealed record BackupPageMessage(BackupPageMessageKind Kind, string? Error
 }
 
 /// <summary>Owns one visible cloud settings visit and its endpoint-scoped reads.</summary>
-public sealed partial class BackupSettingsViewModel : ObservableObject, IDisposable
+public sealed partial class BackupSettingsViewModel : ObservableObject, IDisposable, ISettingsPendingSaveParticipant
 {
     private readonly IBackupSettings _settings;
     private readonly Func<Action, bool> _tryEnqueue;
@@ -34,8 +35,13 @@ public sealed partial class BackupSettingsViewModel : ObservableObject, IDisposa
     // throws ObjectDisposedException from token members such as WaitHandle.
     private Task _readDrain = Task.CompletedTask;
 
-    /// <summary>Awaits every queued background read/update (tests, batch R11).</summary>
-    internal Task PendingReads => _readDrain;
+    /// <summary>Compatibility drain for callers observing both reads and settings writes.</summary>
+    internal Task PendingReads => Task.WhenAll(_readDrain, _writeQueue.PendingSaves);
+    private readonly object _writeGate = new();
+    private readonly List<(long Revision, BackupSettingsChange Change)> _pendingChanges = [];
+    private readonly PendingSettingsSaveQueue<BackupDraft> _writeQueue;
+    private long _writeRevision;
+    private sealed record BackupDraft(long Revision, BackupSettingsChange Change);
     private int _visitGeneration;
     private int _endpointGeneration;
     private int _commandGeneration;
@@ -56,6 +62,7 @@ public sealed partial class BackupSettingsViewModel : ObservableObject, IDisposa
         _settings = settings;
         _tryEnqueue = tryEnqueue;
         _reportError = reportError;
+        _writeQueue = new(ApplyDraftAsync, reportError);
         _delay = delay ?? ((duration, token) => Task.Delay(duration, token));
         _localize = localize ?? (key => key);
         _format = format ?? ((key, args) => key);
@@ -167,48 +174,77 @@ public sealed partial class BackupSettingsViewModel : ObservableObject, IDisposa
     private void RefreshState(bool recheckCredential)
     {
         if (_disposed) return;
+        lock (_writeGate)
+        {
+            if (_pendingChanges.Count != 0) return;
+        }
         BackupEndpoint before = State.Endpoint;
         State = _settings.Read();
         if (before == State.Endpoint) return;
         InvalidateEndpoint(recheckCredential);
     }
 
-    // Batch R11: the write+read-back pair is two pipe roundtrips. On the
-    // host UI thread (every backup toggle/combo/text binding setter lands
-    // here) that is the modal-loop wedge family — both calls now run on a
-    // serialized background drain: writes leave in the order the user made
-    // them, and the authoritative re-read hops back to the UI thread
-    // through the injected enqueuer.
-    private readonly SemaphoreSlim _updateDrain = new(1, 1);
-
     public void Update(BackupSettingsChange change)
     {
         if (_disposed) return;
-        TrackRead(Task.Run(async () =>
+        lock (_writeGate)
         {
-            await _updateDrain.WaitAsync().ConfigureAwait(false);
-            try
-            {
-                await _settings.UpdateAsync(change).ConfigureAwait(false);
-            }
-            catch (Exception ex)
-            {
-                _reportError(ex);
-                return;
-            }
-            finally
-            {
-                _updateDrain.Release();
-            }
+            long revision = ++_writeRevision;
+            _pendingChanges.Add((revision, change));
+            BackupSettingsChange combined = new();
+            foreach (var pending in _pendingChanges) combined = CombineChanges(combined, pending.Change);
+            _ = _writeQueue.Enqueue(new(revision, combined));
+        }
+    }
 
-            _tryEnqueue(() =>
+    private async Task<bool> ApplyDraftAsync(BackupDraft draft)
+    {
+        await _settings.UpdateAsync(draft.Change).ConfigureAwait(false);
+        lock (_writeGate) _pendingChanges.RemoveAll(change => change.Revision <= draft.Revision);
+        _tryEnqueue(() =>
+        {
+            lock (_writeGate)
             {
-                if (!_disposed)
-                {
-                    RefreshState();
-                }
-            });
-        }));
+                if (_disposed || draft.Revision != _writeRevision || _pendingChanges.Count != 0) return;
+            }
+            RefreshState();
+        });
+        return true;
+    }
+
+    public async Task<bool> FlushPendingSavesAsync()
+    {
+        if (!await _writeQueue.FlushAsync().ConfigureAwait(false)) return false;
+        try
+        {
+            await _settings.SaveAsync().ConfigureAwait(false);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            _reportError(ex);
+            return false;
+        }
+    }
+
+    private static BackupSettingsChange CombineChanges(BackupSettingsChange previous, BackupSettingsChange next)
+    {
+        bool disabled = next.CloudProvider == BackupOptionKinds.ProviderNone;
+        return new(
+            LocalEnabled: next.LocalEnabled ?? previous.LocalEnabled,
+            LocalIntervalMinutes: next.LocalIntervalMinutes ?? previous.LocalIntervalMinutes,
+            LocalRetentionCount: next.LocalRetentionCount ?? previous.LocalRetentionCount,
+            LocalDirectory: next.LocalDirectory ?? previous.LocalDirectory,
+            CloudProvider: next.CloudProvider ?? previous.CloudProvider,
+            CloudServerUrl: next.CloudServerUrl ?? previous.CloudServerUrl,
+            CloudRemotePath: next.CloudRemotePath ?? previous.CloudRemotePath,
+            CloudUsername: next.CloudUsername ?? previous.CloudUsername,
+            CloudTodoEnabled: next.CloudTodoEnabled ?? (disabled ? false : previous.CloudTodoEnabled),
+            CloudQuickCaptureEnabled: next.CloudQuickCaptureEnabled ?? (disabled ? false : previous.CloudQuickCaptureEnabled),
+            CloudWidgetStyleEnabled: next.CloudWidgetStyleEnabled ?? (disabled ? false : previous.CloudWidgetStyleEnabled),
+            CloudIntervalMinutes: next.CloudIntervalMinutes ?? previous.CloudIntervalMinutes,
+            CloudRetentionCount: next.CloudRetentionCount ?? previous.CloudRetentionCount,
+            CloudCustomWidgetsEnabled: next.CloudCustomWidgetsEnabled ?? (disabled ? false : previous.CloudCustomWidgetsEnabled));
     }
 
     public bool IsValidLocalDirectory(string path, out string? reason) =>

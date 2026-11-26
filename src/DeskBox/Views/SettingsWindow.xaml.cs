@@ -81,6 +81,8 @@ public sealed partial class SettingsWindow : Window
     // one the user was shown.
     private bool _isRestoring;
     private bool _allowRealClose;
+    private bool _isFlushingClose;
+    private readonly SettingsPendingSaveCoordinator _pendingSaveCoordinator = new();
 
     // Set only by the settings-host process (batch 3c-3b): user close means
     // real close there — the process exits with the window.
@@ -223,6 +225,8 @@ public sealed partial class SettingsWindow : Window
         _backupSettingsViewModel = backupSettings;
         _backupRestoreActions = backupRestoreActions;
         _musicSettingsViewModel = musicSettings;
+        _pendingSaveCoordinator.Register(_musicSettingsViewModel);
+        _pendingSaveCoordinator.Register(_backupSettingsViewModel);
         _musicSettingsViewModel.SaveFailed += OnMusicSettingsSaveFailed;
         _quickCaptureSettingsViewModel = quickCaptureSettingsEditor;
         _todoSettingsViewModel = todoSettings;
@@ -627,12 +631,18 @@ public sealed partial class SettingsWindow : Window
         global::DeskBox.Views.Dialogs.HotkeyRecorderDialog.ShutdownActiveRecorder();
         PersistWindowPlacement();
 
-        if (_allowRealClose || _isHostProcessWindow)
+        if (_allowRealClose)
         {
             return;
         }
 
         args.Cancel = true;
+        if (_isHostProcessWindow)
+        {
+            if (!_isFlushingClose) _ = FlushAndCloseAsync();
+            return;
+        }
+
         _appWindow.Hide();
         UpdateSearchSettingsActivity();
         UpdateBackupSettingsActivity();
@@ -640,6 +650,37 @@ public sealed partial class SettingsWindow : Window
             _hWnd,
             "settings-hidden");
         _appActions.ScheduleSettingsHiddenCleanup();
+    }
+
+    private async Task FlushAndCloseAsync()
+    {
+        _isFlushingClose = true;
+        bool wasEnabled = SettingsNavigationView.IsEnabled;
+        SettingsNavigationView.IsEnabled = false;
+        try
+        {
+            bool saved = await _pendingSaveCoordinator.FlushAsync(
+                () => _settingsService.FlushPendingSaveAsync());
+            if (_isClosed) return;
+            if (!saved)
+            {
+                ShowSaveFailedBanner();
+                return;
+            }
+
+            _allowRealClose = true;
+            Close();
+        }
+        catch (Exception ex)
+        {
+            App.Log($"[SettingsWindow] Close deferred because saving failed: {ex.Message}");
+            if (!_isClosed) ShowSaveFailedBanner();
+        }
+        finally
+        {
+            if (!_isClosed) SettingsNavigationView.IsEnabled = wasEnabled;
+            _isFlushingClose = false;
+        }
     }
 
     private void SettingsRoot_ActualThemeChanged(FrameworkElement sender, object args)

@@ -171,16 +171,18 @@ public sealed class MusicSettingsEditorPilotTests : IAsyncLifetime
     }
 
     [Fact]
-    public void RemoteStoreFailure_RetainsDraftAcrossBroadcasts_AndNextSuccessPersistsIt()
+    public async Task RemoteStoreFailure_RetainsDraftAcrossBroadcasts_AndNextSuccessPersistsIt()
     {
         SettingsService settings = CreateSettings(_root);
         var remote = new FeatureStoreStub();
         var editor = new MusicSettingsViewModel(
             new FeatureWidgetsSettingsCoordinator(settings), PassthroughLocalize, remote);
         int failures = 0;
-        editor.SaveFailed += () => failures++;
+        var failed = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        editor.SaveFailed += () => { failures++; failed.TrySetResult(true); };
 
         editor.UseArtworkBackdrop = false;
+        await failed.Task.WaitAsync(TimeSpan.FromSeconds(5));
         editor.SyncPresentation();
 
         Assert.Equal(1, failures);
@@ -190,6 +192,7 @@ public sealed class MusicSettingsEditorPilotTests : IAsyncLifetime
 
         remote.SaveSucceeds = true;
         editor.EnableCoverHoverMotion = false;
+        Assert.True(await editor.FlushPendingSavesAsync());
         editor.SyncPresentation();
 
         Assert.False(editor.UseArtworkBackdrop);
@@ -197,6 +200,27 @@ public sealed class MusicSettingsEditorPilotTests : IAsyncLifetime
         using var persisted = System.Text.Json.JsonDocument.Parse(remote.Stored);
         Assert.False(persisted.RootElement.GetProperty("useArtworkBackdrop").GetBoolean());
         Assert.False(persisted.RootElement.GetProperty("enableCoverHoverMotion").GetBoolean());
+    }
+
+    [Fact]
+    public async Task FlushUsesActualAcknowledgmentWhileUiDispatchIsDelayed()
+    {
+        SettingsService settings = CreateSettings(_root);
+        var acknowledged = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var remote = new FeatureStoreStub { SaveAcknowledgment = acknowledged.Task };
+        var callbacks = new System.Collections.Concurrent.ConcurrentQueue<Action>();
+        var editor = new MusicSettingsViewModel(new FeatureWidgetsSettingsCoordinator(settings),
+            PassthroughLocalize, remote, callbacks.Enqueue);
+        editor.UseArtworkBackdrop = false;
+        Task<bool> flush = editor.FlushPendingSavesAsync();
+        Assert.False(flush.IsCompleted);
+        acknowledged.SetResult(true);
+        Assert.True(await flush.WaitAsync(TimeSpan.FromSeconds(5)));
+        // A broadcast before the queued ACK callback cannot re-project the old graph.
+        editor.SyncPresentation();
+        Assert.False(editor.UseArtworkBackdrop);
+        while (callbacks.TryDequeue(out Action? callback)) callback();
+        Assert.False(editor.UseArtworkBackdrop);
     }
 
     [Fact]
@@ -292,6 +316,7 @@ public sealed class MusicSettingsEditorPilotTests : IAsyncLifetime
     private sealed class FeatureStoreStub : ISettingsFeatureStoreActions
     {
         internal bool SaveSucceeds { get; set; }
+        internal Task<bool>? SaveAcknowledgment { get; set; }
         internal int Reads { get; private set; }
         internal string Stored { get; private set; } =
             "{\"useArtworkBackdrop\":true,\"enableCoverHoverMotion\":true,\"displayMode\":\"Auto\"}";
@@ -303,11 +328,12 @@ public sealed class MusicSettingsEditorPilotTests : IAsyncLifetime
             return Task.FromResult(Stored);
         }
 
-        public Task<bool> SaveSnapshotAsync(string featureId, string json)
+        public async Task<bool> SaveSnapshotAsync(string featureId, string json)
         {
             Assert.Equal("music", featureId);
-            if (SaveSucceeds) Stored = json;
-            return Task.FromResult(SaveSucceeds);
+            bool saved = SaveAcknowledgment is { } acknowledgment ? await acknowledgment : SaveSucceeds;
+            if (saved) Stored = json;
+            return saved;
         }
     }
 

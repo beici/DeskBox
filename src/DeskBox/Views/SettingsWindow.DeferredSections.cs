@@ -201,6 +201,9 @@ public sealed partial class SettingsWindow
                 break;
         }
 
+        if (section is DeskBox.Contracts.ISettingsPendingSaveParticipant participant)
+            _pendingSaveCoordinator.Register(participant);
+
         if (sectionTag == "MusicSettings")
         {
             section.DataContext = _musicSettingsViewModel;

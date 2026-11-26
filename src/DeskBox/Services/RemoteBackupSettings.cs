@@ -49,7 +49,7 @@ public sealed class RemoteBackupSettings : IBackupSettings
             SettingsIpcPayload.Encode(change, SettingsIpcJsonContext.Default.BackupSettingsChange));
 
     public Task UpdateAsync(BackupSettingsChange change, CancellationToken cancellationToken = default) =>
-        RequestVoidAsync(
+        RequireOkAsync(
             SettingsIpcMethods.BackupSettingsUpdate,
             SettingsIpcPayload.Encode(change, SettingsIpcJsonContext.Default.BackupSettingsChange),
             cancellationToken);
@@ -68,7 +68,7 @@ public sealed class RemoteBackupSettings : IBackupSettings
     }
 
     public Task SaveAsync() =>
-        RequestVoidAsync(SettingsIpcMethods.BackupSettingsSave);
+        RequireOkAsync(SettingsIpcMethods.BackupSettingsSave, null, CancellationToken.None);
     public Task<bool> HasCredentialAsync(BackupEndpoint endpoint, CancellationToken cancellationToken) =>
         RequestBoolAsync(
             SettingsIpcMethods.BackupSettingsHasCredential,
@@ -102,7 +102,7 @@ public sealed class RemoteBackupSettings : IBackupSettings
             cancellationToken);
     }
 
-    private async Task RequireOkAsync(string method, string payload, CancellationToken cancellationToken)
+    private async Task RequireOkAsync(string method, string? payload, CancellationToken cancellationToken)
     {
         (bool ok, _, string? error) = await _client.RequestAsync(method, payload, cancellationToken);
         if (!ok)
@@ -133,6 +133,4 @@ public sealed class RemoteBackupSettings : IBackupSettings
         return ok && SettingsIpcPayload.DecodeBoolean(result);
     }
 
-    private Task RequestVoidAsync(string method, string? payload = null, CancellationToken cancellationToken = default) =>
-        SettingsIpcShell.RequestVoidAsync(_client, method, payload, cancellationToken);
 }

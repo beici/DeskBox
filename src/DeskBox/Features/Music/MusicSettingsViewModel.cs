@@ -1,6 +1,7 @@
 using CommunityToolkit.Mvvm.ComponentModel;
 using DeskBox.Contracts;
 using DeskBox.Models;
+using DeskBox.Helpers;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -20,7 +21,7 @@ namespace DeskBox.Features.Music;
 /// Todo editor, this class references neither App nor WinUI nor the
 /// settings adapter; localization arrives as a delegate.
 /// </summary>
-public sealed partial class MusicSettingsViewModel : ObservableObject
+public sealed partial class MusicSettingsViewModel : ObservableObject, ISettingsPendingSaveParticipant
 {
     private static readonly string[] DisplayModes =
     [
@@ -69,11 +70,10 @@ public sealed partial class MusicSettingsViewModel : ObservableObject
     private readonly ISettingsFeatureStoreActions? _featureStores;
     private readonly Action<Action> _dispatch;
     private readonly Action<Exception>? _reportError;
-    private Task _featureStoreSaveTask = Task.CompletedTask;
+    private readonly PendingSettingsSaveQueue<string>? _featureStoreSaves;
     private int _featureStoreGeneration;
-    private int _pendingFeatureStoreSaves;
     private bool _hasFeatureStoreSnapshot;
-    private bool _featureStoreDraftDirty;
+    private bool _hasFeatureStoreDraft;
     private bool _isSyncingPresentation;
     private string[]? _cachedDisplayModeNames;
     private string[]? _cachedSpectrumStyleNames;
@@ -92,6 +92,8 @@ public sealed partial class MusicSettingsViewModel : ObservableObject
         _featureStores = featureStores;
         _dispatch = dispatch ?? (action => action());
         _reportError = reportError;
+        if (featureStores is not null)
+            _featureStoreSaves = new(json => featureStores.SaveSnapshotAsync("music", json), reportError);
         SyncPresentation();
     }
 
@@ -256,7 +258,7 @@ public sealed partial class MusicSettingsViewModel : ObservableObject
         _isSyncingPresentation = true;
         try
         {
-            if (!_hasFeatureStoreSnapshot && _pendingFeatureStoreSaves == 0 && !_featureStoreDraftDirty)
+            if (!_hasFeatureStoreSnapshot && !_hasFeatureStoreDraft)
             {
                 UseArtworkBackdrop = snapshot.UseArtworkBackdrop;
                 EnableCoverHoverMotion = snapshot.EnableCoverHoverMotion;
@@ -275,7 +277,7 @@ public sealed partial class MusicSettingsViewModel : ObservableObject
 
         OnPropertyChanged(nameof(HasLocalLyricsFolder));
         OnPropertyChanged(nameof(LocalLyricsFolderDisplayText));
-        if (_featureStores is not null && _pendingFeatureStoreSaves == 0 && !_featureStoreDraftDirty)
+        if (_featureStores is not null && _featureStoreSaves?.HasPendingChanges != true)
         {
             _ = RefreshFeatureStoreSnapshotAsync(++_featureStoreGeneration);
         }
@@ -283,10 +285,9 @@ public sealed partial class MusicSettingsViewModel : ObservableObject
 
     private void QueueFeatureStoreSave()
     {
-        if (_featureStores is null) return;
+        if (_featureStoreSaves is null) return;
+        _hasFeatureStoreDraft = true;
         int generation = ++_featureStoreGeneration;
-        _featureStoreDraftDirty = true;
-        _pendingFeatureStoreSaves++;
         var snapshot = new MusicFeatureStoreSnapshot
         {
             UseArtworkBackdrop = UseArtworkBackdrop,
@@ -294,34 +295,23 @@ public sealed partial class MusicSettingsViewModel : ObservableObject
             DisplayMode = DisplayMode
         };
         string json = JsonSerializer.Serialize(snapshot, MusicFeatureStoreJsonContext.Default.Snapshot);
-        _featureStoreSaveTask = SaveFeatureStoreSnapshotAsync(_featureStoreSaveTask, json, generation);
+        _ = ObserveFeatureStoreSaveAsync(_featureStoreSaves.Enqueue(json), generation);
     }
 
-    private async Task SaveFeatureStoreSnapshotAsync(Task previous, string json, int generation)
+    public Task<bool> FlushPendingSavesAsync() => _featureStoreSaves?.FlushAsync() ?? Task.FromResult(true);
+
+    private async Task ObserveFeatureStoreSaveAsync(Task<bool> pending, int generation)
     {
-        bool saved = false;
-        try
+        bool saved = await pending.ConfigureAwait(false);
+        _dispatch(() =>
         {
-            await previous.ConfigureAwait(false);
-            saved = await _featureStores!.SaveSnapshotAsync("music", json).ConfigureAwait(false);
-        }
-        catch (Exception ex)
-        {
-            _reportError?.Invoke(ex);
-        }
-        finally
-        {
-            _dispatch(() =>
+            if (generation != _featureStoreGeneration) return;
+            if (!saved) SaveFailed?.Invoke();
+            if (saved && _featureStoreSaves?.HasPendingChanges != true)
             {
-                _pendingFeatureStoreSaves--;
-                if (!saved) SaveFailed?.Invoke();
-                if (saved && _pendingFeatureStoreSaves == 0 && generation == _featureStoreGeneration)
-                {
-                    _featureStoreDraftDirty = false;
-                    _ = RefreshFeatureStoreSnapshotAsync(generation);
-                }
-            });
-        }
+                _ = RefreshFeatureStoreSnapshotAsync(generation);
+            }
+        });
     }
 
     private async Task RefreshFeatureStoreSnapshotAsync(int generation)
@@ -334,7 +324,7 @@ public sealed partial class MusicSettingsViewModel : ObservableObject
             if (snapshot is null) return;
             _dispatch(() =>
             {
-                if (generation != _featureStoreGeneration || _pendingFeatureStoreSaves != 0 || _featureStoreDraftDirty) return;
+                if (generation != _featureStoreGeneration || _featureStoreSaves?.HasPendingChanges == true) return;
                 _isSyncingPresentation = true;
                 try
                 {
@@ -342,6 +332,7 @@ public sealed partial class MusicSettingsViewModel : ObservableObject
                     EnableCoverHoverMotion = snapshot.EnableCoverHoverMotion;
                     DisplayMode = snapshot.DisplayMode;
                     _hasFeatureStoreSnapshot = true;
+                    _hasFeatureStoreDraft = false;
                 }
                 finally
                 {
