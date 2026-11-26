@@ -219,6 +219,65 @@ public sealed class CustomWidgetTests
     }
 
     [Fact]
+    public async Task DataStore_FailedDirectoryDropCopy_CleansStagingAndDoesNotPublishPartialAttachment()
+    {
+        string tempRoot = Path.Combine(Path.GetTempPath(), "DeskBoxCustomWidgetDropFailureTests_" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            string sourceDirectory = Path.Combine(tempRoot, "source-folder");
+            string nestedDirectory = Path.Combine(sourceDirectory, "nested");
+            Directory.CreateDirectory(nestedDirectory);
+
+            string copiedBeforeFailure = Path.Combine(sourceDirectory, "copied-first.txt");
+            string lockedSource = Path.Combine(nestedDirectory, "locked-later.txt");
+            await File.WriteAllTextAsync(copiedBeforeFailure, "copied before failure");
+            await File.WriteAllTextAsync(lockedSource, "held open");
+
+            var store = new CustomWidgetDataStore("custom-drop-failure", tempRoot);
+            using (var sourceLock = new FileStream(
+                       lockedSource,
+                       FileMode.Open,
+                       FileAccess.ReadWrite,
+                       FileShare.None))
+            {
+                await Assert.ThrowsAnyAsync<IOException>(() =>
+                    store.ResolveDroppedFileWithPortablePathAsync(sourceDirectory, "copy"));
+            }
+
+            Assert.True(Directory.Exists(store.AttachmentsDirectory));
+            Assert.Empty(Directory.EnumerateFileSystemEntries(store.AttachmentsDirectory));
+        }
+        finally
+        {
+            if (Directory.Exists(tempRoot))
+            {
+                Directory.Delete(tempRoot, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task DataStore_DirectoryDropCopy_RejectsAttachmentDirectoryOverlap()
+    {
+        string tempRoot = Path.Combine(Path.GetTempPath(), "DeskBoxCustomWidgetDropOverlapTests_" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var store = new CustomWidgetDataStore("custom-drop-overlap", tempRoot);
+            Directory.CreateDirectory(store.AttachmentsDirectory);
+            await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                store.ResolveDroppedFileWithPortablePathAsync(store.AttachmentsDirectory, "copy"));
+            Assert.Empty(Directory.EnumerateFileSystemEntries(store.AttachmentsDirectory));
+        }
+        finally
+        {
+            if (Directory.Exists(tempRoot))
+            {
+                Directory.Delete(tempRoot, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
     public async Task Templates_EnsureAiAgentDocsAndReadDbboxPackage()
     {
         string tempRoot = Path.Combine(Path.GetTempPath(), "DeskBoxCustomTemplateTests_" + Guid.NewGuid().ToString("N"));

@@ -1295,23 +1295,86 @@ public sealed class CustomWidgetDataStore
 
         if (mode == "copy" && Directory.Exists(fullSourcePath))
         {
-            Directory.CreateDirectory(_attachmentsDirectory);
-            string folderBase = string.IsNullOrWhiteSpace(fileName) ? "Folder" : fileName;
-            string targetDir = Path.Combine(_attachmentsDirectory, folderBase);
-            int counter = 2;
-            while (Directory.Exists(targetDir) || File.Exists(targetDir))
+            if (PathsOverlap(fullSourcePath, _attachmentsDirectory))
             {
-                targetDir = Path.Combine(_attachmentsDirectory, $"{folderBase} ({counter})");
-                counter++;
+                throw new InvalidOperationException(
+                    "A directory cannot be copied when it overlaps the widget attachments directory.");
             }
 
-            await Task.Run(() => CopyDirectoryWithoutReparse(fullSourcePath, targetDir));
+            Directory.CreateDirectory(_attachmentsDirectory);
+            string folderBase = string.IsNullOrWhiteSpace(fileName) ? "Folder" : fileName;
+            string targetDir = await Task.Run(() => CopyDirectoryToAttachmentsAtomically(fullSourcePath, folderBase));
             string actualDirName = Path.GetFileName(targetDir);
             string portablePath = $"attachments/{actualDirName}";
             return (portablePath, targetDir, actualDirName, "copy");
         }
 
         return (fullSourcePath, fullSourcePath, fileName, "link");
+    }
+
+    private static bool PathsOverlap(string firstPath, string secondPath) =>
+        IsSameOrDescendantPath(firstPath, secondPath) ||
+        IsSameOrDescendantPath(secondPath, firstPath);
+
+    private static bool IsSameOrDescendantPath(string path, string possibleAncestor)
+    {
+        string normalizedPath = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+        string normalizedAncestor = Path.TrimEndingDirectorySeparator(Path.GetFullPath(possibleAncestor));
+        string boundary = normalizedAncestor.EndsWith(Path.DirectorySeparatorChar) ||
+                          normalizedAncestor.EndsWith(Path.AltDirectorySeparatorChar)
+            ? normalizedAncestor
+            : normalizedAncestor + Path.DirectorySeparatorChar;
+        return string.Equals(normalizedPath, normalizedAncestor, StringComparison.OrdinalIgnoreCase) ||
+               normalizedPath.StartsWith(boundary, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private string CopyDirectoryToAttachmentsAtomically(string sourceDir, string folderBase)
+    {
+        string stagingDir;
+        do
+        {
+            stagingDir = Path.Combine(_attachmentsDirectory, $".staging-{Guid.NewGuid():N}");
+        }
+        while (Directory.Exists(stagingDir) || File.Exists(stagingDir));
+
+        try
+        {
+            CopyDirectoryWithoutReparse(sourceDir, stagingDir);
+
+            int counter = 1;
+            while (true)
+            {
+                string targetName = counter == 1 ? folderBase : $"{folderBase} ({counter})";
+                string targetDir = Path.Combine(_attachmentsDirectory, targetName);
+                try
+                {
+                    Directory.Move(stagingDir, targetDir);
+                    return targetDir;
+                }
+                catch (IOException) when (Directory.Exists(targetDir) || File.Exists(targetDir))
+                {
+                    // The destination appeared after name selection. Directory.Move
+                    // preserves it and reports the collision; retry with another name.
+                    counter++;
+                }
+            }
+        }
+        catch
+        {
+            try
+            {
+                if (Directory.Exists(stagingDir))
+                {
+                    CustomWidgetStorageFileOps.DeleteDirectoryRecursive(stagingDir);
+                }
+            }
+            catch
+            {
+                // Preserve the original copy or publish exception.
+            }
+
+            throw;
+        }
     }
 
     private static void CopyDirectoryWithoutReparse(string sourceDir, string destDir)
