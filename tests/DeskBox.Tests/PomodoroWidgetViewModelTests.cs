@@ -4,7 +4,7 @@ using DeskBox.ViewModels;
 
 namespace DeskBox.Tests;
 
-public sealed class PomodoroWidgetViewModelTests
+public sealed class PomodoroWidgetViewModelTests : IDisposable
 {
     private const string CompletionAlertMetadataKey =
         "Pomodoro.CompletionAlertActive";
@@ -22,7 +22,7 @@ public sealed class PomodoroWidgetViewModelTests
             };
             var localizationService = TestServices.CreateLocalizationService();
 
-            using var viewModel = new PomodoroWidgetViewModel(
+            using var viewModel = CreateViewModel(
                 config,
                 localizationService);
 
@@ -44,7 +44,7 @@ public sealed class PomodoroWidgetViewModelTests
             Name = "Pomodoro",
             WidgetKind = WidgetKind.Pomodoro
         };
-        using var viewModel = new PomodoroWidgetViewModel(
+        using var viewModel = CreateViewModel(
             config,
             TestServices.CreateLocalizationService(),
             utcNowProvider: () => now);
@@ -79,7 +79,7 @@ public sealed class PomodoroWidgetViewModelTests
             Name = "Pomodoro",
             WidgetKind = WidgetKind.Pomodoro
         };
-        using var viewModel = new PomodoroWidgetViewModel(
+        using var viewModel = CreateViewModel(
             config,
             TestServices.CreateLocalizationService(),
             utcNowProvider: () => now);
@@ -113,7 +113,7 @@ public sealed class PomodoroWidgetViewModelTests
         WidgetConfig config = CreateConfig("pomodoro-completion-alert");
         int completionCount = 0;
 
-        using (var viewModel = new PomodoroWidgetViewModel(
+        using (var viewModel = CreateViewModel(
                    config,
                    TestServices.CreateLocalizationService(),
                    utcNowProvider: () => now))
@@ -133,7 +133,7 @@ public sealed class PomodoroWidgetViewModelTests
                 config.Metadata[CompletionAlertMetadataKey]);
         }
 
-        using var restoredViewModel = new PomodoroWidgetViewModel(
+        using var restoredViewModel = CreateViewModel(
             config,
             TestServices.CreateLocalizationService(),
             utcNowProvider: () => now);
@@ -148,7 +148,7 @@ public sealed class PomodoroWidgetViewModelTests
         DateTimeOffset now = new(2026, 9, 4, 8, 0, 0, TimeSpan.Zero);
         WidgetConfig config = CreateConfig("pomodoro-alert-retention");
 
-        using (var seedViewModel = new PomodoroWidgetViewModel(
+        using (var seedViewModel = CreateViewModel(
                    config,
                    TestServices.CreateLocalizationService(),
                    utcNowProvider: () => now))
@@ -158,7 +158,7 @@ public sealed class PomodoroWidgetViewModelTests
         }
 
         config.Metadata[CompletionAlertMetadataKey] = bool.TrueString;
-        using var viewModel = new PomodoroWidgetViewModel(
+        using var viewModel = CreateViewModel(
             config,
             TestServices.CreateLocalizationService(),
             utcNowProvider: () => now);
@@ -183,7 +183,7 @@ public sealed class PomodoroWidgetViewModelTests
     {
         DateTimeOffset now = new(2026, 9, 4, 8, 0, 0, TimeSpan.Zero);
         WidgetConfig config = CreateConfig("pomodoro-hidden-completion");
-        using var viewModel = new PomodoroWidgetViewModel(
+        using var viewModel = CreateViewModel(
             config,
             TestServices.CreateLocalizationService(),
             utcNowProvider: () => now);
@@ -219,7 +219,7 @@ public sealed class PomodoroWidgetViewModelTests
             WidgetConfig config = CreateConfig(
                 "pomodoro-alert-settings",
                 completionAlertActive: true);
-            using var viewModel = new PomodoroWidgetViewModel(
+            using var viewModel = CreateViewModel(
                 config,
                 TestServices.CreateLocalizationService(),
                 settingsStore: store,
@@ -257,7 +257,7 @@ public sealed class PomodoroWidgetViewModelTests
         WidgetConfig startConfig = CreateConfig(
             "pomodoro-alert-start",
             completionAlertActive: true);
-        using (var viewModel = new PomodoroWidgetViewModel(
+        using (var viewModel = CreateViewModel(
                    startConfig,
                    TestServices.CreateLocalizationService()))
         {
@@ -272,7 +272,7 @@ public sealed class PomodoroWidgetViewModelTests
         WidgetConfig skipConfig = CreateConfig(
             "pomodoro-alert-skip",
             completionAlertActive: true);
-        using (var viewModel = new PomodoroWidgetViewModel(
+        using (var viewModel = CreateViewModel(
                    skipConfig,
                    TestServices.CreateLocalizationService()))
         {
@@ -287,7 +287,7 @@ public sealed class PomodoroWidgetViewModelTests
         WidgetConfig resetConfig = CreateConfig(
             "pomodoro-alert-reset",
             completionAlertActive: true);
-        using var resetViewModel = new PomodoroWidgetViewModel(
+        using var resetViewModel = CreateViewModel(
             resetConfig,
             TestServices.CreateLocalizationService());
         await resetViewModel.InitializeAsync();
@@ -296,6 +296,33 @@ public sealed class PomodoroWidgetViewModelTests
         Assert.False(resetViewModel.IsCompletionAlertActive);
         Assert.False(resetConfig.Metadata.ContainsKey(
             CompletionAlertMetadataKey));
+    }
+
+    private readonly string _settingsRoot = Path.Combine(
+        Path.GetTempPath(), "DeskBox.Tests", "pomodoro-" + Guid.NewGuid().ToString("N"));
+    private PomodoroSettingsStore? _defaultSettingsStore;
+
+    private PomodoroWidgetViewModel CreateViewModel(
+        WidgetConfig config,
+        LocalizationService localizationService,
+        SettingsService? settingsService = null,
+        PomodoroSettingsStore? settingsStore = null,
+        Microsoft.UI.Dispatching.DispatcherQueue? dispatcherQueue = null,
+        Func<DateTimeOffset>? utcNowProvider = null) => new(
+            config,
+            localizationService,
+            settingsService,
+            settingsStore ?? (_defaultSettingsStore ??= new PomodoroSettingsStore(_settingsRoot)),
+            dispatcherQueue,
+            utcNowProvider);
+
+    public void Dispose()
+    {
+        _defaultSettingsStore?.WaitForPendingPersist();
+        if (Directory.Exists(_settingsRoot))
+        {
+            Directory.Delete(_settingsRoot, recursive: true);
+        }
     }
 
     private static WidgetConfig CreateConfig(

@@ -303,6 +303,8 @@ public abstract partial class WidgetWindowBase
                     // Activation is retained for keyboard-oriented controls, but
                     // the HWND is returned to the desktop bottom before this input
                     // dispatch completes, so activation never creates a layer lease.
+                    // (Literal call kept: pinned by WidgetZOrderRestoreContractTests
+                    // DesktopPinnedKeyboardInput_BypassesBlankAreaSuppressionAndRestoresBottomLayer.)
                     base.Activate();
                     _ = Win32Helper.SetForegroundWindow(HWnd);
                 }

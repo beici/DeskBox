@@ -52,6 +52,10 @@ public sealed partial class MusicWidgetViewModel : ObservableObject, IDisposable
     private bool _canGoPrevious;
     private bool _canGoNext;
     private bool _canSeek;
+    // The raw session capability from the last playback-info update; the
+    // public CanSeek additionally requires a known positive duration, so a
+    // duration change has to re-evaluate it.
+    private bool _sessionCanSeek;
     private bool _canChangeShuffle;
     private bool _canChangeRepeat;
     private bool _isRefreshing;
@@ -280,6 +284,10 @@ public sealed partial class MusicWidgetViewModel : ObservableObject, IDisposable
         {
             if (SetProperty(ref _duration, value))
             {
+                // A known duration arriving (or dropping to zero) flips the
+                // duration half of CanSeek (:834's formula) without any
+                // playback-info update in between.
+                CanSeek = _sessionCanSeek && value > TimeSpan.Zero;
                 OnPropertyChanged(nameof(SeekMaximum));
                 OnPropertyChanged(nameof(HasSeekableTimeline));
                 OnPropertyChanged(nameof(CanInteractWithProgress));
@@ -834,6 +842,7 @@ public sealed partial class MusicWidgetViewModel : ObservableObject, IDisposable
             CanPause = info.CanPause;
             CanGoPrevious = info.CanGoPrevious;
             CanGoNext = info.CanGoNext;
+            _sessionCanSeek = info.CanSeek;
             CanSeek = info.CanSeek && Duration > TimeSpan.Zero;
             CanChangeShuffle = info.CanChangeShuffle;
             CanChangeRepeat = info.CanChangeRepeat;

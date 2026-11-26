@@ -83,13 +83,16 @@ internal static class ShellUnelevatedLaunch
     [DllImport("kernel32.dll")]
     private static extern void LocalFree(IntPtr hMem);
 
+    // R20-S9-01: the native signature takes PSIZE_T (pointer-sized), not int.
+    // Declaring `ref int` made the API write 8 bytes into a 4-byte local on
+    // x64, corrupting the stack slot next to it on every unelevated launch.
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool InitializeProcThreadAttributeList(
         IntPtr lpAttributeList,
         int dwAttributeCount,
         int dwFlags,
-        ref int lpSize);
+        ref IntPtr lpSize);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -316,7 +319,9 @@ internal static class ShellUnelevatedLaunch
 
         try
         {
-            int attributeListSize = 0;
+            // R20-S9-01: PSIZE_T — keep the size in a pointer-sized local so the
+            // native write cannot overrun it.
+            IntPtr attributeListSize = IntPtr.Zero;
             _ = InitializeProcThreadAttributeList(IntPtr.Zero, 1, 0, ref attributeListSize);
             IntPtr attributeList = Marshal.AllocHGlobal(attributeListSize);
             try

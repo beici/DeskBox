@@ -326,6 +326,38 @@ public sealed class CloudBackupScopedTests : IDisposable
             dataDir, "widgets", "todo-widget", "todo.json")));
     }
 
+    [Fact]
+    public async Task ScopedRestore_OverwriteMode_EmptyDomainClearsTheLiveStore()
+    {
+        // Live state: a todo widget with one item the snapshot never had.
+        string dataDir = Directory.CreateDirectory(Path.Combine(_appDataRoot, "data")).FullName;
+        await File.WriteAllTextAsync(Path.Combine(dataDir, "settings.json"), "{}");
+        var liveTodo = new TodoWidgetStore(Path.Combine(dataDir, "widgets"), "todo-widget");
+        await liveTodo.SaveAsync(new TodoWidgetData
+        {
+            Items = [new TodoItem { Id = "stale", Text = "stale local task" }]
+        });
+
+        // Snapshot: the todo domain is declared in the manifest but ships no
+        // files at all, because the source device had no todo widget yet.
+        string sourceRoot = Path.Combine(_tempRoot, "source-app-data");
+        Directory.CreateDirectory(Path.Combine(sourceRoot, "data"));
+        string backupPath = await new DeskBoxDataBackupService(sourceRoot)
+            .ExportScopedBackupAsync(_exportRoot, CloudBackupDomain.TodoData);
+
+        var service = new DeskBoxDataBackupService(_appDataRoot);
+        await service.PrepareScopedRestoreAsync(backupPath, CloudBackupDomain.TodoData);
+        Assert.True(await service.SetPendingRestoreItemReplaceModeAsync(true));
+        DeskBoxRestoreApplyResult result = await service.ApplyPendingRestoreAsync();
+
+        Assert.True(result.Succeeded, result.ErrorMessage);
+        // Overwrite mode promises to replace the domain with the snapshot's
+        // content, so an empty snapshot domain must clear the live store
+        // instead of silently keeping stale items.
+        Assert.False(File.Exists(Path.Combine(
+            dataDir, "widgets", "todo-widget", "todo.json")));
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

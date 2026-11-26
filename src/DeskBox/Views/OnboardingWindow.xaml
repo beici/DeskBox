@@ -14,7 +14,6 @@
     <Grid
         x:Name="RootGrid"
         MinWidth="660"
-        MinHeight="540"
         Padding="40"
         Background="{ThemeResource SolidBackgroundFillColorBaseBrush}">
 

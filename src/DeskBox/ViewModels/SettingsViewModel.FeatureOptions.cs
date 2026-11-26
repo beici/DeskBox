@@ -1,4 +1,4 @@
-﻿using System.Globalization;
+using System.Globalization;
 using System.Collections.ObjectModel;
 using System.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
@@ -106,8 +106,30 @@ public partial class SettingsViewModel
             return;
         }
 
-        App.Current?.GlobalHotkeyService?.SetEnabled(value);
-        RefreshGlobalHotkeyState();
+        // Fire-and-forget: SetEnabledAsync awaits the reserved-hook
+        // handshake off the blocking path, so the switch never freezes the
+        // UI; the projection refreshes once registration settles.
+        _ = ApplyHotkeyEnabledAsync(value);
+    }
+
+    private async Task ApplyHotkeyEnabledAsync(bool value)
+    {
+        try
+        {
+            if (App.Current?.GlobalHotkeyService is { } service)
+            {
+                await service.SetEnabledAsync(value);
+            }
+        }
+        catch (Exception ex)
+        {
+            App.Log(
+                $"[Settings] Global hotkey enable change failed: {ex.Message}");
+        }
+        finally
+        {
+            RefreshGlobalHotkeyState();
+        }
     }
 
     public IEnumerable<FeatureWidgetEntry> FeatureWidgetEntries

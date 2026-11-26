@@ -52,11 +52,14 @@ public partial class App : Application
     // The unelevated relaunch waits out the elevated instance's graceful
     // shutdown (which releases the single-instance mutex); the timeout only
     // guards a shutdown that wedges, after which the launch continues into
-    // the normal secondary-instance path. The graceful shutdown sequence has
-    // five bounded 15s steps plus teardown margins (worst case ~50s), so the
-    // wait must outlast that budget or a slow-but-healthy shutdown reads as
-    // wedged and the relaunch gives up.
-    private const int AwaitParentExitTimeoutMs = 60_000;
+    // the normal secondary-instance path. R2 ⑧-SH02: the graceful shutdown
+    // sequence has SIX bounded 10s steps (shutdownGrace below) plus the 3s
+    // exit backstop and teardown margins — a worst case around 65s — and the
+    // updater's WaitForParentExit allows 120s (DeskBox.Updater/Program.cs),
+    // so this wait must outlast that whole budget or a slow-but-healthy
+    // shutdown reads as wedged and the relaunch gives up while the parent
+    // still holds the mutex.
+    private const int AwaitParentExitTimeoutMs = 120_000;
     private const int MaxQueuedLogLines = 4096;
     private const long MaxLogFileSizeBytes = 5 * 1024 * 1024; // 5 MB before rotation
     private const string TodoReminderNotificationSource = "source=todoReminder";
@@ -83,7 +86,6 @@ public partial class App : Application
     private const string SearchFeatureRuntimeId = "search";
     private const string QuickCaptureFeatureRuntimeId = "quick-capture";
     private const string TodoRemindersFeatureRuntimeId = "todo-reminders";
-    private const string PendingJumpListArgumentFileName = "pending-jumplist-arg.txt";
     private const string VerboseLoggingEnvironmentVariable = "DESKBOX_VERBOSE_LOG";
     private static readonly bool EnableVerboseLogging = IsEnabledEnvironmentValue(
         Environment.GetEnvironmentVariable(VerboseLoggingEnvironmentVariable));
@@ -92,9 +94,12 @@ public partial class App : Application
     private static readonly NativeNotificationActivationEnvelopeStore
         PendingNativeNotificationActivationStore = new(
             DeskBoxDataPathService.Current.RootPath);
-    private static readonly string PendingJumpListArgumentPath = Path.Combine(
+    private const string PendingJumpListArgumentDirectoryName =
+        "pending-jumplist-args";
+    private const string PendingJumpListArgumentExtension = ".arg";
+    private static readonly string PendingJumpListArgumentDirectory = Path.Combine(
         DeskBoxDataPathService.Current.RootPath,
-        PendingJumpListArgumentFileName);
+        PendingJumpListArgumentDirectoryName);
     private static readonly System.Collections.Concurrent.ConcurrentQueue<string> s_logQueue = new();
     private static readonly SemaphoreSlim s_logSignal = new(0);
     private static int s_logWorkerStarted;
@@ -400,6 +405,16 @@ public partial class App : Application
             {
                 if (jumpListArg is not null)
                 {
+                    // Known limitation (wontfix R1-057): Store and direct are
+                    // separate distribution channels by design (see
+                    // docs/workflows/distribution_channel_workflow.md) — each
+                    // owns its own data root, and MSIX additionally
+                    // virtualizes LocalCache, so a secondary of one channel
+                    // forwarding to a primary of the other can drop its
+                    // pending-jumplist argument at this seam. Cross-channel
+                    // argument relay is out of scope: the shared mutex still
+                    // blocks the second launch, and each channel's own
+                    // relays work end to end.
                     StorePendingJumpListArgument(jumpListArg);
                 }
             }
@@ -906,28 +921,35 @@ public partial class App : Application
         }
     }
 
+    private static readonly object s_logDrainGate = new();
+
     private static void DrainLogQueue()
     {
-        var builder = new System.Text.StringBuilder();
-        while (s_logQueue.TryDequeue(out string? line))
+        // Serialize appends (and rotation) across the async log worker, the
+        // shutdown steps and fatal-exit paths that all drain explicitly.
+        lock (s_logDrainGate)
         {
-            Interlocked.Decrement(ref s_pendingLogLineCount);
-            builder.Append(line);
-        }
+            var builder = new System.Text.StringBuilder();
+            while (s_logQueue.TryDequeue(out string? line))
+            {
+                Interlocked.Decrement(ref s_pendingLogLineCount);
+                builder.Append(line);
+            }
 
-        if (builder.Length == 0)
-        {
-            return;
-        }
+            if (builder.Length == 0)
+            {
+                return;
+            }
 
-        try
-        {
-            EnsureLogDirectory();
-            TryRotateLogFileIfNeeded();
-            File.AppendAllText(LogPath, builder.ToString());
-        }
-        catch
-        {
+            try
+            {
+                EnsureLogDirectory();
+                TryRotateLogFileIfNeeded();
+                File.AppendAllText(LogPath, builder.ToString());
+            }
+            catch
+            {
+            }
         }
     }
 
@@ -1058,10 +1080,29 @@ public partial class App : Application
         try
         {
             using Process parent = Process.GetProcessById(parentProcessId);
+            // Snapshot the identity: if the wait times out but the pid now
+            // belongs to a different process (pid reuse after the real parent
+            // exited), treat the parent as gone instead of stalling startup.
+            DateTime parentStartTime = parent.StartTime;
             Log($"[Elevation] Relaunched unelevated; waiting for elevated pid={parentProcessId} to exit");
             if (!parent.WaitForExit(AwaitParentExitTimeoutMs))
             {
-                Log($"[Elevation] Timed out waiting for pid={parentProcessId}; continuing startup");
+                try
+                {
+                    using Process? current = Process.GetProcessById(parentProcessId);
+                    if (current is null || current.StartTime != parentStartTime)
+                    {
+                        Log($"[Elevation] pid={parentProcessId} was reused; original parent exited; proceeding");
+                    }
+                    else
+                    {
+                        Log($"[Elevation] Timed out waiting for pid={parentProcessId}; continuing startup");
+                    }
+                }
+                catch (ArgumentException)
+                {
+                    Log($"[Elevation] Elevated pid={parentProcessId} exited during recheck; proceeding");
+                }
             }
             else
             {
@@ -1085,6 +1126,7 @@ public partial class App : Application
         {
             "cancelled" => "cancelled",
             "path-mismatch" => "path-mismatch",
+            "restart-failed" => "restart-failed",
             "failed" => "failed",
             _ => null
         };
@@ -1451,12 +1493,17 @@ public partial class App : Application
             // Non-null past this point: the critical step above rethrows on
             // failure, so the launch never reaches here without a manager.
             WidgetManager widgetManager = WidgetManager!;
-            RunOptionalStartupStep("desktop-double-click-activation", () =>
+            await RunOptionalStartupStepAsync("desktop-double-click-activation", async () =>
             {
                 DesktopDoubleClickActivationService = new DesktopDoubleClickActivationService(
                     SettingsService,
                     ToggleWidgetsFromDesktopDoubleClickAsync);
-                DesktopDoubleClickActivationService.RefreshRegistration();
+                // DEF-087 follow-up: the synchronous twin blocks the calling
+                // thread for up to 1.5 s while the hook thread handshakes, and
+                // this step runs on the UI thread during launch. Await the
+                // non-blocking variant instead; it reports failures through
+                // LastErrorCode rather than by stalling the launch.
+                await DesktopDoubleClickActivationService.RefreshRegistrationAsync();
             });
             RunOptionalStartupStep("display-topology-coordinator", () =>
             {
@@ -1473,20 +1520,16 @@ public partial class App : Application
                     WidgetManager.NotifyScreenHomeChangedAction = NotifyScreenHomeChanged;
                     WidgetManager.SessionManager.InteractionActiveChanged += () =>
                     {
-                        var g = _displayTopologyTransitionCoordinator?.Gate;
-                        if (g is null)
+                        // V3-02: the gate keeps a plain HashSet of reasons, so the
+                        // handler must run on the UI thread even though the event
+                        // can be raised from batch paths.
+                        if (!UiDispatch.HasAccess)
                         {
+                            UiDispatch.RunOrDefer(ApplyInteractionGateState);
                             return;
                         }
 
-                        if (WidgetManager.SessionManager.IsInteractionActive)
-                        {
-                            g.Close(DisplayTopologyGateReason.UserInteraction);
-                        }
-                        else
-                        {
-                            g.Open(DisplayTopologyGateReason.UserInteraction);
-                        }
+                        ApplyInteractionGateState();
                     };
                 }
             });
@@ -1515,12 +1558,29 @@ public partial class App : Application
             }
             else
             {
+                // The tray-icon critical step runs earlier in startup and
+                // rethrows on failure, so the tray host window exists here.
+                // Its HWND lets RecoverPendingAsync include Public-desktop
+                // origin items in the same recovery batch — Restore skips
+                // them without an owner window because the confirmation
+                // prompts are parented to it. Zero (tray window somehow
+                // missing) keeps the previous behavior as a fallback subset.
+                IntPtr recoveryOwnerHandle = _trayWindow is null
+                    ? IntPtr.Zero
+                    : WindowNative.GetWindowHandle(_trayWindow);
                 await RunOptionalStartupStepAsync(
                     "desktop-organization-recovery",
                     async () => recoveredDesktopItems = await new DesktopOrganizationTransaction(
                         SettingsService,
                         FileService,
-                        widgetManager: WidgetManager).RecoverPendingAsync());
+                        widgetManager: WidgetManager)
+                    {
+                        // R2 ①-1: without the suppression registry, a restored
+                        // file whose CreationTimeUtc predates the watcher's
+                        // stale baseline was re-collected by auto-organization
+                        // right after recovery — silently undoing the restore.
+                        AutoOrganizationSuppressions = OrganizerService.AutoOrganizationSuppressions
+                    }.RecoverPendingAsync(recoveryOwnerHandle));
                 if (recoveredDesktopItems > 0)
                 {
                     Log($"[DesktopOrganization] Recovered {recoveredDesktopItems} items from an interrupted transaction.");
@@ -1806,6 +1866,22 @@ public partial class App : Application
                 }
 
                 ApplyDefaultAutoStartOnce();
+
+                // B1: reclaim updates\<old-version>\ folders left behind by
+                // previous installs; runs only after the surface lifeline
+                // (awaited above) so cleanup never competes with startup.
+                if (AppUpdateService is AppUpdateServiceStatic updateService)
+                {
+                    updateService.SweepStaleInstallerDirectories(
+                        AppUpdateServiceStatic.GetCurrentAppVersion());
+                }
+
+                // B11: finish or roll back case-only renames stranded under
+                // their temporary name by a crash between the two moves.
+                // Journals younger than this process may belong to a rename
+                // still in flight, so recovery must not race them.
+                FileService.RecoverPendingCaseOnlyRenames(
+                    new DateTimeOffset(Process.GetCurrentProcess().StartTime).UtcDateTime);
             });
 #if DESKBOX_NATIVE_AOT && DESKBOX_AOT_SMOKE_HARNESS
             StartAotShortcutSmokeIfRequested();
@@ -1831,6 +1907,35 @@ public partial class App : Application
             // failed (when localization is already up — it may itself be the
             // failing stage) and keep the full detail in the log.
             Log($"Exception in OnLaunched phase={startupPhase}: {ex}");
+
+            // R1-062: a rethrown CRITICAL step failure means no lifeline
+            // surface is coming. Swallowing it here kept the process alive
+            // holding the single-instance mutex with nothing but a toast,
+            // until the stall watchdog killed it 90 seconds later. Route
+            // critical failures straight into the fatal path; only failures
+            // outside the lifeline (post-lifeline trailing work) stay
+            // non-fatal with the toast.
+            if (StartupStepResults.Any(result =>
+                    result.Criticality == StartupCriticality.Critical &&
+                    result.Outcome == StartupStepOutcome.Failed))
+            {
+                FailStartup($"critical startup step failed at '{startupPhase}'", ex);
+                return;
+            }
+
+            // ST-01: any failure that lands before a lifeline surface exists
+            // (tray, widget, or hotkey) leaves the process holding the
+            // single-instance mutex with nothing on screen — the stall
+            // watchdog would only reap it after 90 seconds. Route pre-
+            // lifeline failures into the fatal path as well; post-lifeline
+            // trailing failures stay non-fatal with the toast below.
+            if (!IsStartupLifelineEstablished)
+            {
+                FailStartup(
+                    $"startup failed before a usable surface was established at '{startupPhase}'", ex);
+                return;
+            }
+
             ShowStartupFailureNotification(startupPhase, ex);
         }
     }
@@ -2145,6 +2250,28 @@ public partial class App : Application
     /// the screen, and advances an open removal grace. Cheap single P/Invoke
     /// per tick.
     /// </summary>
+    /// <summary>
+    /// V3-02: applies the interaction state to the display-topology gate. Runs on
+    /// the UI thread only; the gate's reason set is not thread-safe.
+    /// </summary>
+    private void ApplyInteractionGateState()
+    {
+        var gate = _displayTopologyTransitionCoordinator?.Gate;
+        if (gate is null)
+        {
+            return;
+        }
+
+        if (WidgetManager?.SessionManager.IsInteractionActive == true)
+        {
+            gate.Close(DisplayTopologyGateReason.UserInteraction);
+        }
+        else
+        {
+            gate.Open(DisplayTopologyGateReason.UserInteraction);
+        }
+    }
+
     private void StartTopologyGatePolling()
     {
         if (_topologyGatePollTimer is not null || UiDispatcherQueue is null)
@@ -3459,8 +3586,16 @@ public partial class App : Application
     {
         try
         {
-            Directory.CreateDirectory(DeskBoxDataPathService.Current.RootPath);
-            File.WriteAllText(PendingJumpListArgumentPath, argument);
+            // Each forwarded activation gets its own file (timestamp + GUID,
+            // both sortable), so two secondary instances forwarding at nearly
+            // the same instant cannot overwrite each other the way the old
+            // single pending-jumplist-arg.txt did.
+            Directory.CreateDirectory(PendingJumpListArgumentDirectory);
+            File.WriteAllText(
+                Path.Combine(
+                    PendingJumpListArgumentDirectory,
+                    $"{DateTimeOffset.UtcNow.UtcTicks:D19}-{Guid.NewGuid():N}{PendingJumpListArgumentExtension}"),
+                argument);
             Log($"[JumpList] Forwarded jump list activation to running instance arg={argument}");
         }
         catch (Exception ex)
@@ -3473,13 +3608,25 @@ public partial class App : Application
     {
         try
         {
-            if (!File.Exists(PendingJumpListArgumentPath))
+            if (!Directory.Exists(PendingJumpListArgumentDirectory))
             {
                 return null;
             }
 
-            string argument = File.ReadAllText(PendingJumpListArgumentPath);
-            File.Delete(PendingJumpListArgumentPath);
+            // Oldest first: the tick-prefixed names sort lexicographically.
+            string? pendingPath = Directory
+                .EnumerateFiles(
+                    PendingJumpListArgumentDirectory,
+                    $"*{PendingJumpListArgumentExtension}")
+                .OrderBy(static path => path, StringComparer.OrdinalIgnoreCase)
+                .FirstOrDefault();
+            if (pendingPath is null)
+            {
+                return null;
+            }
+
+            string argument = File.ReadAllText(pendingPath);
+            File.Delete(pendingPath);
             return string.IsNullOrWhiteSpace(argument) ? null : argument;
         }
         catch (Exception ex)
@@ -3801,6 +3948,22 @@ public partial class App : Application
                 {
                     await JumpListService.HandleActivationAsync(jumpListArgument);
                     activationHandled = true;
+                    // B2: activations that arrive while a handler awaits
+                    // coalesce into one _externalActivationRequestedWhileBusy
+                    // flag but each spools its own argument file, so the
+                    // outer loop only re-runs once and strands the rest
+                    // until the NEXT activation. Drain them here instead,
+                    // bounded so a runaway spool cannot pin the UI thread.
+                    for (int drained = 0; drained < 32; drained++)
+                    {
+                        string? nextArgument = TakePendingJumpListArgument();
+                        if (string.IsNullOrWhiteSpace(nextArgument))
+                        {
+                            break;
+                        }
+
+                        await JumpListService.HandleActivationAsync(nextArgument);
+                    }
                 }
 
                 if (activationHandled)
@@ -6581,12 +6744,26 @@ public partial class App : Application
 
     private async Task ShutdownApplicationAsync()
     {
-        // Recorded first so a death anywhere inside teardown still reads as
-        // an intentional exit on the next launch (storm-guard semantics).
-        _startupSessionLedger?.MarkCleanExit();
         bool dependentTeardownCompleted = true;
         try
         {
+            // Recorded first so a death anywhere inside teardown still reads as
+            // an intentional exit on the next launch (storm-guard semantics).
+            // Kept inside the try: an exception escaping this method (it is
+            // called from a fire-and-forget event handler) would be swallowed by
+            // OnUnhandledException and the whole teardown - flush, dispose,
+            // Exit, backstop - would never run.
+            _startupSessionLedger?.MarkCleanExit();
+            // R2 ⑧-SH01: the tail-only backstop (3s, armed after the last step)
+            // covers only an Exit() that fails to unwind the XAML loop. Any sync
+            // teardown step blocking on the UI thread never reaches it: no
+            // backstop, no Exit(), watchdog retired, mutex held — a silent zombie
+            // every later launch dodges via the secondary path. This long fuse
+            // covers the whole sequence (budget: 6 bounded steps x 10s + the
+            // tail's 3s + slack); every normal path Exit()s long inside it and
+            // the fuse thread is background, so it costs a healthy shutdown
+            // nothing.
+            ArmShutdownExitBackstop(TimeSpan.FromSeconds(150));
             dependentTeardownCompleted = await ShutdownCoreAsync();
         }
         catch (Exception ex)
@@ -6678,7 +6855,10 @@ public partial class App : Application
         // The canonical shutdown moment for UI dispatch: drop pending
         // deferrals and refuse further dispatch so nothing replays post-exit.
         DeskBox.Platform.UiDispatch.MarkShutdown();
-        TimeSpan shutdownGrace = TimeSpan.FromSeconds(15);
+        // R2 ⑧-SH02: 10s per bounded step (six of them) keeps the whole
+        // graceful sequence under ~63s + the 3s exit backstop, inside the
+        // 120s AwaitParentExit / updater WaitForParentExit budgets.
+        TimeSpan shutdownGrace = TimeSpan.FromSeconds(10);
         return await _shutdownSequence.RunAsync(
             ShutdownStep.Sync("backup-subscriptions", () =>
             {
@@ -6780,18 +6960,33 @@ public partial class App : Application
             ShutdownStep.Sync("recovery-offer-window", () => { _recoveryOfferWindow?.Close(); _recoveryOfferWindow = null; }),
             ShutdownStep.Sync("elevation-notice-window", () => { _elevationNoticeWindow?.Close(); _elevationNoticeWindow = null; }),
             // Closing a surface may commit its final edit/order. Flush after
-            // those consumers are closed, while persistence services still live.
-            new("settings-flush", async () =>
-            {
-                if (!await SettingsService.FlushPendingSaveAsync(notifySubscribers: false))
-                    throw new IOException("Final settings flush failed.");
-                // Per-kind store write-chain flush: their production writers
-                // are settings-section instances this sequence cannot reach,
-                // so draining the static chains is the only way the last
-                // per-kind settings write reaches the disk before exit.
-                PomodoroSettingsStore.WaitForAllPendingPersists();
-                ScreenshotSettingsStore.WaitForAllPendingPersists();
-            }),
+            // those consumers are closed, while persistence services still
+            // live. Bounded + pool-thread body: the step's drains block a
+            // pool thread, so even a wedged write chain lets the deadline
+            // WhenAny complete on the UI thread and reach
+            // ShutdownApplicationAsync's finally (arm exit backstop, release
+            // the single-instance lock).
+            // With the body on the UI thread, that finally could never run
+            // because the WhenAny continuation itself needs the thread the
+            // drain is blocking.
+            ShutdownStep.Bounded("settings-flush",
+                () => Task.Run(async () =>
+                {
+                    if (!await SettingsService.FlushPendingSaveAsync(notifySubscribers: false))
+                        throw new IOException("Final settings flush failed.");
+                    // Per-kind store write-chain flush: their production writers
+                    // are settings-section instances this sequence cannot reach,
+                    // so draining the static chains is the only way the last
+                    // per-kind settings write reaches the disk before exit.
+                    PomodoroSettingsStore.WaitForAllPendingPersists();
+                    ScreenshotSettingsStore.WaitForAllPendingPersists();
+                    SearchHistoryService.WaitForAllPendingPersists();
+                    // R2 ⑨-2: the music store's chains are per-instance
+                    // (settings page / widget view models); its aggregate
+                    // drain covers every live instance.
+                    MusicSettingsStore.WaitForAllPendingPersists();
+                }),
+                shutdownGrace),
             ShutdownStep.Sync("app-subscriptions", () =>
             {
                 SettingsService.PersistenceFailed -= OnSettingsPersistenceFailed;
@@ -6804,14 +6999,11 @@ public partial class App : Application
             // The currently registered disposables are synchronous; container
             // disposal stays on the UI thread for ThemeService's WinRT objects.
             ShutdownStep.Sync("service-container", () => Services.Dispose()),
-            ShutdownStep.Sync("log-drain", DrainLogQueue),
-            ShutdownStep.Sync("single-instance", () =>
-            {
-                try { _singleInstanceMutex?.ReleaseMutex(); }
-                catch (ApplicationException) { }
-                _singleInstanceMutex?.Dispose();
-                _singleInstanceMutex = null;
-            }));
+            // The single-instance mutex is released by ShutdownApplicationAsync's
+            // finally once every teardown step (including this drain) is done:
+            // releasing it here would let a new instance start while this
+            // process is still writing logs to disk.
+            ShutdownStep.Sync("log-drain", DrainLogQueue));
     }
 
     private void OnUnhandledException(object sender, Microsoft.UI.Xaml.UnhandledExceptionEventArgs e)

@@ -16,7 +16,7 @@ public sealed partial class ContentWidgetWindow
         }
 
         base.Activate();
-        Win32Helper.SetForegroundWindow(HWnd);
+        Win32Helper.TrySetForegroundWindow(HWnd, "quick-look-navigation");
         content.FocusQuickLookNavigationTarget();
     }
 

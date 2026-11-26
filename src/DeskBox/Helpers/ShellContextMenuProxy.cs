@@ -724,7 +724,12 @@ internal static class ShellContextMenuProxy
         {
             if (!process.HasExited)
             {
-                process.Kill(entireProcessTree: true);
+                // R2 ⑦-3: one-shot rounds can still have INVOKE-launched user
+                // applications attached as children by the time a transport
+                // failure triggers the kill — killing the tree would take
+                // those apps down with the proxy. The proxy process alone is
+                // the misbehaving party; the caller reaps it.
+                process.Kill(entireProcessTree: false);
             }
         }
         catch
@@ -915,7 +920,11 @@ internal static class ShellContextMenuProxy
             {
                 if (!_process.HasExited)
                 {
-                    _process.Kill(entireProcessTree: true);
+                    // Kill only the proxy itself. entireProcessTree:true would
+                    // also kill anything the proxy INVOKE-launched on our
+                    // behalf — i.e. the user's own applications opened from
+                    // the context menu.
+                    _process.Kill(entireProcessTree: false);
                 }
             }
             catch

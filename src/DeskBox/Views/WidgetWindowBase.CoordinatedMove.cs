@@ -79,6 +79,16 @@ public abstract partial class WidgetWindowBase
             {
                 OnDragEnd(hasMoved);
             }
+            // The source window's Ctrl-drag early-exit paths return before
+            // reaching their own RestoreBackdropAfterInteraction call, and
+            // QueueBackdropRefresh alone short-circuits when the backdrop
+            // signature did not change (Backdrop.cs documents this), which
+            // would leave a Win10 legacy-acrylic window dimmed until the
+            // next manual drag. RestoreBackdropAfterInteraction is
+            // idempotent (guarded by _isInteractionBackdropDowngraded), so
+            // running it for every participant covers both early exits
+            // without disturbing windows that already restored.
+            RestoreBackdropAfterInteraction();
             QueueBackdropRefresh();
         }
     }

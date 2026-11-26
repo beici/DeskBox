@@ -6,7 +6,7 @@ namespace DeskBox.Tests;
 public sealed class FileSurfaceParityContractTests
 {
     [Fact]
-    public void UnifiedFileSurface_AutoHidesScrollBarsAfterInactivity()
+    public void UnifiedFileSurface_UsesNativeScrollBarAutoHideWithoutViewportChurn()
     {
         string root = FindRepositoryRoot();
         XDocument document = XDocument.Load(Path.Combine(
@@ -31,11 +31,11 @@ public sealed class FileSurfaceParityContractTests
             "Hidden",
             (string?)view.Attribute(
                 "ScrollViewer.VerticalScrollBarVisibility")));
-        Assert.Contains("TimeSpan.FromSeconds(3)", behavior, StringComparison.Ordinal);
-        Assert.Contains("UIElement.PointerMovedEvent", behavior, StringComparison.Ordinal);
+        Assert.DoesNotContain("DispatcherTimer", behavior, StringComparison.Ordinal);
+        Assert.DoesNotContain("UIElement.PointerMovedEvent", behavior, StringComparison.Ordinal);
         Assert.Contains("UIElement.PointerWheelChangedEvent", behavior, StringComparison.Ordinal);
         Assert.Contains("ScrollBarVisibility.Auto", behavior, StringComparison.Ordinal);
-        Assert.Contains("ScrollBarVisibility.Hidden", behavior, StringComparison.Ordinal);
+        Assert.DoesNotContain("ScrollBarVisibility.Hidden", behavior, StringComparison.Ordinal);
     }
 
     [Fact]

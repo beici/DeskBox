@@ -121,10 +121,7 @@ public sealed partial class WidgetManager
         IntPtr ownerWindowHandle = default)
     {
         string normalizedPath = ValidateOrphanManagedStorageFolderPath(folderPath);
-        IntPtr ownerHandle = Directory.Exists(normalizedPath) &&
-            FileService.IsNetworkVolumePath(normalizedPath)
-                ? ownerWindowHandle
-                : IntPtr.Zero;
+        IntPtr ownerHandle = ResolveDeleteOwnerHandle(normalizedPath, ownerWindowHandle);
         if (!await _fileService.DeleteEntryAsync(
                 normalizedPath,
                 recycle: _recycleManagedFolderDeletes,
@@ -140,6 +137,19 @@ public sealed partial class WidgetManager
     // the key itself is the best available fallback message there.
     private string LocalizeOrKey(string key)
         => _localizationService?.T(key) ?? key;
+
+    /// <summary>
+    /// A headless (zero-handle) delete stays silent, so it is only safe where a
+    /// Recycle Bin can actually catch the folder. Everywhere else — network
+    /// volumes, removable media, a bin that rejects the item — the delete is
+    /// handed to the interactive Shell confirmation whenever an owner window
+    /// exists; without one, FileService refuses instead of deleting for good.
+    /// </summary>
+    private static IntPtr ResolveDeleteOwnerHandle(string folderPath, IntPtr ownerWindowHandle)
+        => ownerWindowHandle != IntPtr.Zero &&
+            !FileService.CanRecycleHeadless(folderPath)
+                ? ownerWindowHandle
+                : IntPtr.Zero;
 
     public async Task<int> RestoreOrphanManagedStorageFoldersAsync(IEnumerable<string> folderPaths)
     {
@@ -575,12 +585,11 @@ public sealed partial class WidgetManager
 
         if (removalAction == WidgetRemovalAction.DeleteManagedFolder)
         {
-            // Local volumes recycle silently as before; on a network volume
-            // the Recycle Bin cannot catch a mistake, so route through the
-            // interactive Shell confirmation when an owner is available.
-            IntPtr ownerHandle = FileService.IsNetworkVolumePath(folderPath)
-                ? ownerWindowHandle
-                : IntPtr.Zero;
+            // Local volumes with a working Recycle Bin recycle silently as
+            // before; anywhere the bin cannot catch the item the Shell would
+            // permanently delete without asking, so route those through the
+            // interactive confirmation when an owner is available.
+            IntPtr ownerHandle = ResolveDeleteOwnerHandle(folderPath, ownerWindowHandle);
             if (!await _fileService.DeleteEntryAsync(
                     folderPath,
                     recycle: _recycleManagedFolderDeletes,

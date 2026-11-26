@@ -202,7 +202,8 @@ public sealed partial class FileSurfaceContent
         Border? overlay = isPopoverView
             ? _stackPopoverNameExpansionOverlay
             : NameExpansionOverlay;
-        if (overlay is null && _nameExpansionSuppressedTile is null)
+        if ((overlay is null || overlay.Visibility == Visibility.Collapsed) &&
+            _nameExpansionSuppressedTile is null)
         {
             return;
         }
@@ -666,7 +667,7 @@ public sealed partial class FileSurfaceContent
         // Surface-level and folder-target drops share the same acquisition
         // phase. Show preparation feedback before resolving StorageItems so a
         // large external payload never leaves the widget looking frozen.
-        BeginTrackedImport();
+        CancellationTokenSource importSession = BeginTrackedImport();
         try
         {
             using DroppedFileBatch batch = await GetSurfaceDropFilesAsync(e.DataView);
@@ -743,7 +744,8 @@ public sealed partial class FileSurfaceContent
                 e.DataView.Properties,
                 DeskBoxDragData.SourceWidgetIdProperty);
 
-            EnsureTrackedImportStarted();
+            // Re-adopt the live session in case the preparation phase replaced it.
+            importSession = EnsureTrackedImportStarted() ?? importSession;
             IProgress<FileService.FileTransferProgress> progress =
                 new CallbackProgress<FileService.FileTransferProgress>(
                     ReportImportProgress);
@@ -895,10 +897,7 @@ public sealed partial class FileSurfaceContent
         }
         finally
         {
-            if (_activeImportCancellation is not null)
-            {
-                CancelAndResetTrackedImport();
-            }
+            CancelAndResetTrackedImport(importSession);
             ResetDragPayloadCache();
             deferral.Complete();
         }
@@ -975,7 +974,7 @@ public sealed partial class FileSurfaceContent
             return false;
         }
 
-        BeginTrackedImport();
+        CancellationTokenSource importSession = BeginTrackedImport();
         var stopwatch = System.Diagnostics.Stopwatch.StartNew();
         App.Log(
             $"[Import] Native folder import start widget={WidgetId} " +
@@ -983,7 +982,8 @@ public sealed partial class FileSurfaceContent
             $"move={move}");
         try
         {
-            EnsureTrackedImportStarted();
+            // Re-adopt the live session in case the preparation phase replaced it.
+            importSession = EnsureTrackedImportStarted() ?? importSession;
             IProgress<FileService.FileTransferProgress> progress =
                 new CallbackProgress<FileService.FileTransferProgress>(
                     ReportImportProgress);
@@ -1112,10 +1112,7 @@ public sealed partial class FileSurfaceContent
         }
         finally
         {
-            if (_activeImportCancellation is not null)
-            {
-                CancelAndResetTrackedImport();
-            }
+            CancelAndResetTrackedImport(importSession);
         }
     }
 
@@ -1169,7 +1166,7 @@ public sealed partial class FileSurfaceContent
             .Select(item => Path.GetFullPath(item.Path))
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
-        BeginTrackedImport();
+        CancellationTokenSource importSession = BeginTrackedImport();
         var stopwatch = System.Diagnostics.Stopwatch.StartNew();
         App.Log(
             $"[Import] Native stack import start widget={WidgetId} " +
@@ -1207,6 +1204,15 @@ public sealed partial class FileSurfaceContent
                 $"[Import] Native stack import canceled widget={WidgetId} " +
                 $"stack='{targetStackKey}' " +
                 $"elapsedMs={stopwatch.ElapsedMilliseconds}");
+            // Show the same short "canceled" terminal overlay the folder
+            // import path shows (:870) — without it the import badge hangs
+            // with no end state until the next interaction.
+            if (_activeImportCancellation is not null)
+            {
+                await CompleteTrackedImportAsync(
+                    ImportCompletionState.Canceled);
+            }
+
             return false;
         }
         catch (Exception ex)
@@ -1222,10 +1228,7 @@ public sealed partial class FileSurfaceContent
         }
         finally
         {
-            if (_activeImportCancellation is not null)
-            {
-                CancelAndResetTrackedImport();
-            }
+            CancelAndResetTrackedImport(importSession);
         }
     }
 
@@ -2387,7 +2390,7 @@ public sealed partial class FileSurfaceContent
             HashSet<string> existingPaths = ViewModel.Items
                 .Select(item => Path.GetFullPath(item.Path))
                 .ToHashSet(StringComparer.OrdinalIgnoreCase);
-            BeginTrackedImport();
+            CancellationTokenSource importSession = BeginTrackedImport();
             try
             {
                 using DroppedFileBatch batch =
@@ -2398,7 +2401,7 @@ public sealed partial class FileSurfaceContent
                 {
                     e.AcceptedOperation = DataPackageOperation.None;
                     ShowSameDirectoryDropFeedback();
-                    CancelAndResetTrackedImport();
+                    CancelAndResetTrackedImport(importSession);
                     return;
                 }
                 FileDropIntent resolvedIntent = ResolveSurfaceDropIntent(
@@ -2412,7 +2415,7 @@ public sealed partial class FileSurfaceContent
                 if (accepted == DataPackageOperation.None)
                 {
                     e.AcceptedOperation = DataPackageOperation.None;
-                    CancelAndResetTrackedImport();
+                    CancelAndResetTrackedImport(importSession);
                     return;
                 }
 
@@ -2702,6 +2705,44 @@ public sealed partial class FileSurfaceContent
 
     private void RefreshItemSelectionVisuals() =>
         UpdateItemSurfaceVisuals();
+
+    /// <summary>
+    /// Refreshes the surfaces of items whose selection state just changed.
+    /// A marquee that crosses one more item used to pay a full pass over every
+    /// item in the view (container lookup plus a recursive visual-tree search
+    /// each); the caller already knows the delta, so only that delta is walked.
+    /// </summary>
+    private void RefreshItemSelectionVisuals(
+        IReadOnlyCollection<WidgetItem> changedItems)
+    {
+        if (changedItems.Count == 0)
+        {
+            return;
+        }
+
+        ListViewBase activeView = GetActiveItemsView();
+        foreach (WidgetItem item in changedItems)
+        {
+            if (item is WidgetStackItem)
+            {
+                continue;
+            }
+
+            if (activeView.ContainerFromItem(item) is not SelectorItem container ||
+                FindDescendantByTag(container, "InteractiveSurface") is not Border border)
+            {
+                continue;
+            }
+
+            _itemSurfaces.Add(border);
+            FileItemSurfaceVisualState state =
+                FileItemSurface.FindOwner(border)?.VisualState ??
+                    FileItemSurfaceVisualState.Normal;
+            ApplyItemSurfaceVisual(border, state);
+        }
+
+        UpdateNameExpansionOverlay(activeView);
+    }
 
     private void ClearOtherWidgetSelections()
     {

@@ -46,6 +46,12 @@ public sealed partial class DeskBoxDataBackupService
         new(CreateDataJsonOptions());
 
     private readonly SemaphoreSlim _gate = new(1, 1);
+
+    // Set by CancelPendingRestoreAsync so a restore that is already applying
+    // can stop at its next domain boundary. It cannot rely on the cancel
+    // token: the apply runs on its own token, and waiting for _gate to be free
+    // would only deliver the cancel after the swap had already happened.
+    private volatile bool _restoreCancelRequested;
     private readonly string _rootPath;
     private readonly string _recoveryRootPath;
     private volatile AutomaticBackupOptions _automaticBackupOptions = AutomaticBackupOptions.Default;
@@ -542,7 +548,6 @@ public sealed partial class DeskBoxDataBackupService
         string? stagingRoot = null;
         try
         {
-            DeletePendingRestoreCore();
             stagingRoot = Path.Combine(RestoreStagingDirectory, Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(stagingRoot);
 
@@ -582,10 +587,21 @@ public sealed partial class DeskBoxDataBackupService
                 Domains: null,
                 AllowMissingSettings: allowMissingSettings,
                 SourceDataPath: archiveInfo.Manifest.SourceDataPath);
+            // R21-S1-02: drop the previous pending restore only now, after the
+            // new archive has been extracted and validated. Doing it up front
+            // meant a rejected archive silently cancelled the restore the user
+            // had already prepared.
+            // R21-V6-04: record what the old marker pointed at, publish the new
+            // marker first, and only then delete the old staging tree. Deleting
+            // the marker first left a window where a crash (or a failed marker
+            // write) cancelled the prepared restore without recording its
+            // replacement.
+            string? previousStagingRoot = TryReadPendingRestoreMarker()?.StagingRoot;
             await WritePendingRestoreMarkerAtomicallyAsync(
                 PendingRestoreMarkerPath,
                 marker,
                 cancellationToken);
+            DeletePreviousPendingRestore(stagingRoot, previousStagingRoot);
             App.Log($"[DataBackup] Prepared restore from '{archivePath}'.");
             return new DeskBoxRestorePreparation(
                 archiveInfo.Manifest.CreatedAtUtc,
@@ -594,7 +610,9 @@ public sealed partial class DeskBoxDataBackupService
                 archiveInfo.TotalUncompressedBytes,
                 archiveInfo.Manifest.SchemaVersion,
                 archiveInfo.Manifest.SchemaVersion >= 2,
-                IsFromNewerAppVersion: IsBackupFromNewerApp(archiveInfo.Manifest.AppVersion));
+                IsFromNewerAppVersion: IsBackupFromNewerApp(archiveInfo.Manifest.AppVersion),
+                ArchivePath: archivePath,
+                PreparedAtUtc: marker.PreparedAtUtc);
         }
         catch
         {
@@ -638,7 +656,6 @@ public sealed partial class DeskBoxDataBackupService
         string? stagingRoot = null;
         try
         {
-            DeletePendingRestoreCore();
             stagingRoot = Path.Combine(RestoreStagingDirectory, Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(stagingRoot);
 
@@ -728,10 +745,16 @@ public sealed partial class DeskBoxDataBackupService
                 archiveInfo.Manifest.AppVersion,
                 CloudBackupDomains.ToManifestNames(appliedScope),
                 ScopedRestoreConfirmed: false);
+            // R21-S1-02: same ordering rule as PrepareRestoreAsync - the
+            // previous pending restore survives a rejected archive.
+            // R21-V6-04: publish the replacement marker before deleting what the
+            // old one pointed at.
+            string? previousStagingRoot = TryReadPendingRestoreMarker()?.StagingRoot;
             await WritePendingRestoreMarkerAtomicallyAsync(
                 PendingRestoreMarkerPath,
                 marker,
                 cancellationToken);
+            DeletePreviousPendingRestore(stagingRoot, previousStagingRoot);
             App.Log($"[DataBackup] Prepared scoped restore from '{archivePath}' (domains: {appliedScope}).");
             return new DeskBoxRestorePreparation(
                 archiveInfo.Manifest.CreatedAtUtc,
@@ -1254,10 +1277,42 @@ public sealed partial class DeskBoxDataBackupService
 
     public async Task CancelPendingRestoreAsync(CancellationToken cancellationToken = default)
     {
-        await _gate.WaitAsync(cancellationToken);
+        // Signal the abort before touching _gate. ApplyPendingRestoreAsync
+        // holds the gate for its whole run, so waiting on it here only
+        // delivered the cancel after the live data had already been replaced,
+        // and a token that fired during the wait threw out of this method
+        // while the restore carried on to completion.
+        //
+        // A token that is already cancelled would throw out of the wait below
+        // before any apply could observe the flag, and nothing would clear it:
+        // the next apply would then discard a payload the user never
+        // cancelled. Check it first, and undo the flag if the wait still
+        // throws.
+        cancellationToken.ThrowIfCancellationRequested();
+
+        _restoreCancelRequested = true;
+        bool gateAcquired;
+        try
+        {
+            gateAcquired = await _gate.WaitAsync(TimeSpan.Zero, cancellationToken);
+        }
+        catch
+        {
+            _restoreCancelRequested = false;
+            throw;
+        }
+
+        if (!gateAcquired)
+        {
+            // An apply owns the gate; it observes the flag at its next domain
+            // boundary and discards the staging payload itself.
+            return;
+        }
+
         try
         {
             DeletePendingRestoreCore();
+            _restoreCancelRequested = false;
         }
         finally
         {
@@ -1270,8 +1325,18 @@ public sealed partial class DeskBoxDataBackupService
     {
         await _gate.WaitAsync(cancellationToken);
         string? rollbackRoot = null;
+        bool swapCompleted = false;
         try
         {
+            if (_restoreCancelRequested)
+            {
+                // The cancel arrived while this apply was queued behind another
+                // gate holder. Discard the payload instead of swapping it in.
+                DeletePendingRestoreCore();
+                App.Log("[DataBackup] Discarded a pending restore the user cancelled.");
+                return DeskBoxRestoreApplyResult.NoPendingRestore;
+            }
+
             // A full restore moves the live data aside before it swaps the
             // staged copy in. When the swap and its move-back both fail — or
             // the process dies between them — the live directory is left
@@ -1332,6 +1397,16 @@ public sealed partial class DeskBoxDataBackupService
 
             marker = await EnsurePreRestoreSafetyBackupAsync(marker, cancellationToken);
 
+            if (_restoreCancelRequested)
+            {
+                // The safety backup can take a while on a large data set, so
+                // re-check before the swap: past this point the live directory
+                // is moved aside and a cancel could no longer be honoured
+                // without a rollback.
+                throw new OperationCanceledException(
+                    "The restore was cancelled by the user.");
+            }
+
             rollbackRoot = Path.Combine(_rootPath, "restore-rollback", Guid.NewGuid().ToString("N"));
             string rollbackDataDirectory = Path.Combine(rollbackRoot, "data");
             Directory.CreateDirectory(rollbackRoot);
@@ -1343,6 +1418,7 @@ public sealed partial class DeskBoxDataBackupService
             try
             {
                 Directory.Move(stagedDataDirectory, DataDirectory);
+                swapCompleted = true;
             }
             catch
             {
@@ -1377,13 +1453,27 @@ public sealed partial class DeskBoxDataBackupService
         }
         finally
         {
+            // Only drop the rollback copy when it can no longer be the user's
+            // only data: a completed swap makes it redundant, and an empty
+            // shell has nothing to preserve. When the swap failed and the old
+            // copy is still in there, leave it for
+            // TryRecoverStrandedRollback() on the next launch — testing
+            // "DataDirectory exists" instead used to delete that copy whenever
+            // a concurrent writer re-created the live directory (R16-M2-03).
             if (!string.IsNullOrWhiteSpace(rollbackRoot) &&
-                Directory.Exists(rollbackRoot) &&
-                Directory.Exists(DataDirectory))
+                Directory.Exists(rollbackRoot))
             {
-                TryDeleteDirectory(rollbackRoot);
+                bool holdsOldData = Directory.Exists(Path.Combine(rollbackRoot, "data"));
+                if (swapCompleted || !holdsOldData)
+                {
+                    TryDeleteDirectory(rollbackRoot);
+                }
             }
 
+            // Every abort path above has consumed the flag; clearing it here
+            // keeps a cancel that raced the final boundary check from leaking
+            // into the next restore.
+            _restoreCancelRequested = false;
             _gate.Release();
         }
     }
@@ -1415,6 +1505,17 @@ public sealed partial class DeskBoxDataBackupService
                 if (!scope.HasFlag(domain))
                 {
                     continue;
+                }
+
+                if (_restoreCancelRequested)
+                {
+                    // Each file replacement is atomic, so stopping here leaves
+                    // every live file either untouched or fully replaced. The
+                    // flag-only cancel handler below deletes the marker and
+                    // staging payload, which turns the cancel into a real abort
+                    // instead of a request that the restore outruns.
+                    throw new OperationCanceledException(
+                        "The restore was cancelled by the user.");
                 }
 
                 if (!marker.ReplaceItemData)
@@ -1471,24 +1572,35 @@ public sealed partial class DeskBoxDataBackupService
 
                 if (stagedFiles.Length == 0)
                 {
+                    // A manifest domain can legally ship zero files (the
+                    // backup was taken before any data existed). Overwrite
+                    // mode promises to replace the domain with the
+                    // snapshot's content, so the live domain must be
+                    // emptied — skipping it left stale local data behind
+                    // while the restore reported success. Falling through
+                    // with an empty staged set does exactly that: the
+                    // delete loop below removes every live file the
+                    // snapshot does not carry, and no staged file is
+                    // written.
                     App.Log(
-                        $"[DataBackup] Scoped restore skipped domain {domain}: the staged " +
-                        "snapshot carries no files for it, so the live data is left untouched.");
-                    continue;
+                        $"[DataBackup] Scoped restore empties domain {domain}: the staged " +
+                        "snapshot carries no files for it.");
                 }
 
-                foreach (string liveFile in Directory
-                             .EnumerateFiles(DataDirectory, "*", SearchOption.AllDirectories)
-                             .ToArray())
-                {
-                    string liveRelative = Path
-                        .GetRelativePath(DataDirectory, liveFile)
-                        .Replace(Path.DirectorySeparatorChar, '/');
-                    if (CloudBackupDomains.IsInDomain(domain, liveRelative))
-                    {
-                        File.Delete(liveFile);
-                    }
-                }
+                // R20-S1-02: stage every file next to its destination and move it
+                // into place, then delete only the live files the snapshot does
+                // not carry. The previous order (delete the whole live domain,
+                // then copy) could be interrupted between the two loops — by the
+                // apply-token cancellation or by an IO failure — leaving the live
+                // store with files deleted and not yet copied, and the retry
+                // budget could not undo that. Each individual replacement is now
+                // atomic, so any interruption leaves every live file either
+                // untouched or fully replaced.
+                var stagedRelativePaths = new HashSet<string>(
+                    stagedFiles.Select(stagedFile => Path
+                        .GetRelativePath(stagedDataDirectory, stagedFile)
+                        .Replace(Path.DirectorySeparatorChar, '/')),
+                    StringComparer.OrdinalIgnoreCase);
 
                 foreach (string stagedFile in stagedFiles)
                 {
@@ -1500,7 +1612,27 @@ public sealed partial class DeskBoxDataBackupService
                         DataDirectory,
                         stagedRelative.Replace('/', Path.DirectorySeparatorChar));
                     Directory.CreateDirectory(Path.GetDirectoryName(destinationPath)!);
-                    File.Copy(stagedFile, destinationPath, overwrite: true);
+                    // V1-08: keep the ".tmp" tail so the backup/domain filters
+            // (ShouldIncludeInBackup) already exclude a staged file left behind
+            // by an interrupted restore instead of shipping it in the next
+            // snapshot.
+            string temporaryPath = destinationPath + ".restore.tmp";
+                    File.Copy(stagedFile, temporaryPath, overwrite: true);
+                    File.Move(temporaryPath, destinationPath, overwrite: true);
+                }
+
+                foreach (string liveFile in Directory
+                             .EnumerateFiles(DataDirectory, "*", SearchOption.AllDirectories)
+                             .ToArray())
+                {
+                    string liveRelative = Path
+                        .GetRelativePath(DataDirectory, liveFile)
+                        .Replace(Path.DirectorySeparatorChar, '/');
+                    if (CloudBackupDomains.IsInDomain(domain, liveRelative) &&
+                        !stagedRelativePaths.Contains(liveRelative))
+                    {
+                        File.Delete(liveFile);
+                    }
                 }
             }
 
@@ -1535,6 +1667,22 @@ public sealed partial class DeskBoxDataBackupService
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             throw;
+        }
+        catch (OperationCanceledException) when (_restoreCancelRequested)
+        {
+            // A mid-apply cancel arrives as a flag, not a token, so the OCE the
+            // domain boundary throws lands here instead of the rethrow above.
+            // The retry handler below would count it as a failed attempt and keep
+            // the marker, so the next launch would happily apply what the user
+            // just cancelled. Drop the payload like the full path does.
+            TryDeleteFile(PendingRestoreMarkerPath);
+            TryDeleteDirectory(stagingRoot);
+            App.Log("[DataBackup] Discarded the scoped restore the user cancelled.");
+            return new DeskBoxRestoreApplyResult(
+                true,
+                false,
+                null,
+                DeskBoxRestoreApplyKind.Scoped);
         }
         catch (Exception ex)
         {
@@ -1624,6 +1772,8 @@ public sealed partial class DeskBoxDataBackupService
     /// restores confirm through their own item-mode call).
     /// </summary>
     internal async Task<bool> ConfirmPendingFullRestoreAsync(
+        string? expectedArchivePath = null,
+        DateTimeOffset? expectedPreparedAtUtc = null,
         CancellationToken cancellationToken = default)
     {
         await _gate.WaitAsync(cancellationToken);
@@ -1637,6 +1787,33 @@ public sealed partial class DeskBoxDataBackupService
             PendingRestoreMarker marker = await ReadPendingRestoreMarkerAsync(cancellationToken);
             if (marker.Domains is { Count: > 0 })
             {
+                return false;
+            }
+
+            // R20-S3-03: refuse to confirm a transaction the caller did not
+            // prepare. The marker is shared state; without this check a second
+            // prepare (another snapshot row, a double click) could swap the
+            // archive between "the user read the dialog" and "the user clicked
+            // restore", and the confirmed restore would replace live data with
+            // an archive nobody was warned about.
+            if (!string.IsNullOrWhiteSpace(expectedArchivePath) &&
+                !string.Equals(
+                    Path.GetFullPath(marker.ArchivePath),
+                    Path.GetFullPath(expectedArchivePath),
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                App.Log(
+                    $"[DataBackup] Refusing to confirm a restore prepared for '{marker.ArchivePath}' " +
+                    $"when the caller expected '{expectedArchivePath}'.");
+                return false;
+            }
+
+            if (expectedPreparedAtUtc is { } expectedPreparedAt &&
+                marker.PreparedAtUtc != expectedPreparedAt)
+            {
+                App.Log(
+                    $"[DataBackup] Refusing to confirm a restore prepared at {marker.PreparedAtUtc:O} " +
+                    $"when the caller expected {expectedPreparedAt:O}.");
                 return false;
             }
 
@@ -2081,14 +2258,28 @@ public sealed partial class DeskBoxDataBackupService
             }
         }
 
+        // A scoped snapshot can legally carry zero data entries (the domain
+        // existed in the manifest but held no files when the backup was
+        // taken). Materialize the data root unconditionally so the apply
+        // stage can tell "this payload is empty" apart from "the staging
+        // tree was wiped after the marker survived" — the latter must keep
+        // failing loudly instead of emptying the live domain.
+        Directory.CreateDirectory(destinationRoot);
+
         bool isScopedArchive = manifest.Domains is { Count: > 0 };
         if (fileCount == 0 && !isScopedArchive)
         {
             throw new InvalidDataException("The backup contains no DeskBox data files.");
         }
 
+        // Validate whenever the manifest actually declares files: a scoped
+        // archive whose manifest lists entries but whose data/ tree yielded
+        // nothing is corrupt, and skipping the check there would let the apply
+        // stage empty the live domain on the strength of a truncated payload.
+        // Only a scoped archive that legitimately declares no files may skip.
+        bool hasDeclaredFiles = manifest.Files is { Count: > 0 };
         if (manifest.SchemaVersion >= 2 &&
-            (extractedFiles.Count > 0 || !isScopedArchive))
+            (extractedFiles.Count > 0 || hasDeclaredFiles || !isScopedArchive))
         {
             ValidateIntegrityManifest(manifest.Files, extractedFiles);
         }
@@ -2596,9 +2787,24 @@ public sealed partial class DeskBoxDataBackupService
 
     /// <summary>
     /// True when the data directory holds something a restore could destroy:
-    /// a settings document, the widget layout, or any file belonging to a
-    /// user-owned store. Empty store folders do not count.
+    /// any file the backup pipeline would carry, i.e. anything
+    /// <see cref="ShouldIncludeInBackup"/> does not classify as a disposable or
+    /// machine-local artifact. Empty store folders do not count.
     /// </summary>
+    /// <remarks>
+    /// R18-S1-003: the previous hand-written list (settings.json,
+    /// widget-layout.json, widgets/**, quick-capture/attachments/**) missed
+    /// quick-capture.json, the desktop-organization history / suppressions /
+    /// recovery journals, glance|music|pomodoro|screenshot settings and
+    /// search-history.json — a data directory whose only user documents were
+    /// those files was reported as empty, parked aside by an interrupted-restore
+    /// recovery and pruned seven days later. Backup inclusion is this repo's
+    /// single definition of "user data", so reuse it instead of maintaining a
+    /// second list that can drift again.
+    ///
+    /// Enumeration failures answer "yes" (conservative): both callers use a
+    /// true result to avoid touching the directory at all.
+    /// </remarks>
     private static bool HasUserDocuments(string dataDirectory)
     {
         if (!Directory.Exists(dataDirectory))
@@ -2606,49 +2812,114 @@ public sealed partial class DeskBoxDataBackupService
             return false;
         }
 
-        if (File.Exists(Path.Combine(dataDirectory, "settings.json")) ||
-            File.Exists(Path.Combine(dataDirectory, "widget-layout.json")))
+        try
         {
-            return true;
-        }
-
-        foreach (string relative in new[] { "widgets", Path.Combine("quick-capture", "attachments") })
-        {
-            string directory = Path.Combine(dataDirectory, relative);
-            if (Directory.Exists(directory) &&
-                Directory.EnumerateFiles(directory, "*", SearchOption.AllDirectories).Any())
+            foreach (string file in Directory.EnumerateFiles(
+                         dataDirectory,
+                         "*",
+                         SearchOption.AllDirectories))
             {
-                return true;
+                string relative = Path
+                    .GetRelativePath(dataDirectory, file)
+                    .Replace('\\', '/');
+                if (ShouldIncludeInBackup(relative))
+                {
+                    return true;
+                }
             }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            App.LogVerbose(
+                $"[DataBackup] Could not enumerate '{dataDirectory}' while checking for user documents: {ex.Message}");
+            return true;
         }
 
         return false;
     }
 
+    /// <summary>
+    /// Reads the pending-restore marker once, for both cancellation paths.
+    /// Keeping a single read site matters: the JSON serialization inventory
+    /// contract freezes the number of <see cref="JsonSerializer"/> call sites
+    /// in this file (R21-S1-02 follow-up).
+    /// </summary>
+    private PendingRestoreMarker? TryReadPendingRestoreMarker()
+    {
+        if (!File.Exists(PendingRestoreMarkerPath))
+        {
+            return null;
+        }
+
+        try
+        {
+            string json = File.ReadAllText(PendingRestoreMarkerPath);
+            return JsonSerializer.Deserialize(
+                json,
+                BackupJsonContext.Default.PendingRestoreMarker);
+        }
+        catch (Exception ex)
+        {
+            App.Log($"[DataBackup] Failed to read pending restore while cancelling: {ex.Message}");
+            return null;
+        }
+    }
+
     private void DeletePendingRestoreCore()
     {
-        if (File.Exists(PendingRestoreMarkerPath))
+        PendingRestoreMarker? marker = TryReadPendingRestoreMarker();
+        if (marker is not null &&
+            IsPathInsideDirectory(marker.StagingRoot, RestoreStagingDirectory))
         {
-            try
-            {
-                string json = File.ReadAllText(PendingRestoreMarkerPath);
-                PendingRestoreMarker? marker = JsonSerializer.Deserialize(
-                    json,
-                    BackupJsonContext.Default.PendingRestoreMarker);
-                if (marker is not null &&
-                    IsPathInsideDirectory(marker.StagingRoot, RestoreStagingDirectory))
-                {
-                    TryDeleteDirectory(marker.StagingRoot);
-                }
-            }
-            catch (Exception ex)
-            {
-                App.Log($"[DataBackup] Failed to read pending restore while cancelling: {ex.Message}");
-            }
+            TryDeleteDirectory(marker.StagingRoot);
         }
 
         TryDeleteFile(PendingRestoreMarkerPath);
         TryDeleteDirectory(RestoreStagingDirectory);
+    }
+
+    /// <summary>
+    /// Cancels the previously prepared restore without touching the staging
+    /// directory the current preparation just extracted into (R21-S1-02):
+    /// <see cref="DeletePendingRestoreCore"/> wipes the whole staging root,
+    /// which would delete the new payload it is about to be replaced by.
+    /// </summary>
+    private void DeletePreviousPendingRestore(
+        string keepStagingRoot,
+        string? previousStagingRoot)
+    {
+        // R21-V6-04: the replacement marker is already published at this point,
+        // so only the old staging tree is removed - deleting the marker file here
+        // would throw away the restore this preparation just recorded.
+        if (previousStagingRoot is not null &&
+            IsPathInsideDirectory(previousStagingRoot, RestoreStagingDirectory))
+        {
+            TryDeleteDirectory(previousStagingRoot);
+        }
+
+        // Sweep orphaned staging directories left by earlier crashes, keeping
+        // only the one this preparation owns.
+        try
+        {
+            if (Directory.Exists(RestoreStagingDirectory))
+            {
+                string keep = Path.GetFullPath(keepStagingRoot);
+                foreach (string directory in Directory.EnumerateDirectories(RestoreStagingDirectory))
+                {
+                    if (!string.Equals(
+                        Path.GetFullPath(directory),
+                        keep,
+                        StringComparison.OrdinalIgnoreCase))
+                    {
+                        TryDeleteDirectory(directory);
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            App.Log($"[DataBackup] Failed to sweep staging directories: {ex.Message}");
+        }
     }
 
     private static async Task WritePendingRestoreMarkerAtomicallyAsync(
@@ -2715,6 +2986,18 @@ public sealed partial class DeskBoxDataBackupService
         }
     }
 
+    /// <summary>
+    /// R01-S1-01: the snapshot directories are visible in Explorer and the
+    /// automatic one can be a user-chosen folder, so matching "*.zip" alone
+    /// treated a user's own archive as a DeskBox snapshot — and "delete
+    /// snapshot" removed it permanently. Only DeskBox-written archive names
+    /// qualify for listing and deletion.
+    /// </summary>
+    internal static bool IsManagedSnapshotFileName(string? fileName) =>
+        !string.IsNullOrWhiteSpace(fileName) &&
+        fileName.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) &&
+        fileName.StartsWith("DeskBox-", StringComparison.OrdinalIgnoreCase);
+
     public async Task<IReadOnlyList<DeskBoxBackupSnapshotInfo>> GetSnapshotInventoryAsync(
         CancellationToken cancellationToken = default)
     {
@@ -2734,6 +3017,7 @@ public sealed partial class DeskBoxDataBackupService
                 .Where(item => Directory.Exists(item.Directory))
                 .DistinctBy(item => item.Directory, StringComparer.OrdinalIgnoreCase)
                 .SelectMany(item => Directory.EnumerateFiles(item.Directory, "*.zip")
+                    .Where(path => IsManagedSnapshotFileName(Path.GetFileName(path)))
                     .Select(path => (path, item.Kind)))
                 .OrderByDescending(item => File.GetLastWriteTimeUtc(item.path))
                 .ToList();
@@ -2922,7 +3206,7 @@ public sealed partial class DeskBoxDataBackupService
         ArgumentException.ThrowIfNullOrWhiteSpace(snapshotPath);
         snapshotPath = Path.GetFullPath(snapshotPath);
 
-        if (!snapshotPath.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) ||
+        if (!IsManagedSnapshotFileName(Path.GetFileName(snapshotPath)) ||
             (!IsPathInsideDirectory(snapshotPath, EffectiveAutomaticSnapshotDirectory) &&
              !IsPathInsideDirectory(snapshotPath, AutomaticSnapshotDirectory) &&
              !IsPathInsideDirectory(snapshotPath, LegacyAutomaticSnapshotDirectory) &&
@@ -2963,8 +3247,19 @@ public sealed partial class DeskBoxDataBackupService
                 bufferSize: 81920,
                 useAsync: true);
             using var archive = new ZipArchive(input, ZipArchiveMode.Read, leaveOpen: false);
-            ZipArchiveEntry? manifestEntry = archive.Entries.SingleOrDefault(entry =>
-                string.Equals(entry.FullName, "manifest.json", StringComparison.Ordinal));
+            // R19-S1-02: a duplicated manifest.json entry used to throw
+            // InvalidOperationException out of SingleOrDefault and fail the whole
+            // backup inventory page; keep the first entry and record the anomaly.
+            List<ZipArchiveEntry> manifestEntries = archive.Entries
+                .Where(entry => string.Equals(entry.FullName, "manifest.json", StringComparison.Ordinal))
+                .ToList();
+            if (manifestEntries.Count > 1)
+            {
+                App.Log(
+                    $"[DataBackup] Archive '{snapshotPath}' contains {manifestEntries.Count} manifest.json entries; using the first.");
+            }
+
+            ZipArchiveEntry? manifestEntry = manifestEntries.Count == 0 ? null : manifestEntries[0];
             if (manifestEntry is null || manifestEntry.Length > 1024 * 1024)
             {
                 return SnapshotManifestSummary.Unreadable;
@@ -3811,7 +4106,13 @@ public sealed record DeskBoxRestorePreparation(
     // is allowed — the schema version is the real compatibility gate — but
     // the confirm dialog warns that newer-version-only fields may not
     // survive being saved again by this older build.
-    bool IsFromNewerAppVersion = false);
+    bool IsFromNewerAppVersion = false,
+    // R20-S3-03: identity of the pending-restore transaction this preparation
+    // created. The caller must hand both values back to
+    // ConfirmPendingFullRestoreAsync so a confirmation can never authorize a
+    // marker that another prepare rewrote in the meantime.
+    string? ArchivePath = null,
+    DateTimeOffset? PreparedAtUtc = null);
 
 /// <summary>One todo-store directory remapped from source to target widget id.</summary>
 public sealed record DeskBoxTodoWidgetRemap(string SourceWidgetId, string TargetWidgetId);

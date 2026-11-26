@@ -315,6 +315,7 @@ public partial class WidgetViewModel
         {
             UpdateDependentProperties();
             RebuildStackDisplayItems();
+            RaiseItemLocalizedProperties();
             return;
         }
 
@@ -322,7 +323,18 @@ public partial class WidgetViewModel
         {
             UpdateDependentProperties();
             RebuildStackDisplayItems();
+            RaiseItemLocalizedProperties();
         });
+    }
+
+    private void RaiseItemLocalizedProperties()
+    {
+        // SecondaryInfo embeds localized labels but its inputs do not change
+        // on a language switch, so each item needs an explicit nudge.
+        foreach (WidgetItem item in Items)
+        {
+            item.RaiseLocalizedPropertiesChanged();
+        }
     }
 
     private async Task ApplySettingsChangesAsync()

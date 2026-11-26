@@ -188,16 +188,6 @@ public sealed class WidgetTitleIconAssetStore
             directory,
             fileStem + extension!.ToLowerInvariant());
 
-        // Replace semantics: a previous pick with a different extension must
-        // not survive as a second {stem}.* file.
-        foreach (string stale in Directory.EnumerateFiles(directory, fileStem + ".*"))
-        {
-            if (!string.Equals(stale, targetPath, StringComparison.OrdinalIgnoreCase))
-            {
-                File.Delete(stale);
-            }
-        }
-
         // Atomic replace: the scheduled backup snapshots data/ while the
         // app runs, and an in-flight streamed decode can hold the current
         // file open — write a sibling temp file (the backup filter skips
@@ -219,13 +209,29 @@ public sealed class WidgetTitleIconAssetStore
                 try
                 {
                     File.Move(tempPath, targetPath, overwrite: true);
-                    return WidgetTitleIconAssetResult.Copied;
+                    break;
                 }
                 catch (IOException) when (attempt == 0)
                 {
                     await Task.Delay(50);
                 }
             }
+
+            // Replace semantics: a previous pick with a different extension must
+            // not survive as a second {stem}.* file. Sweep only once the new file
+            // is in place — deleting first left the settings pointing at a file
+            // that no longer existed whenever the copy failed, which broke the
+            // widget image until the user picked again.
+            foreach (string stale in Directory.EnumerateFiles(directory, fileStem + ".*"))
+            {
+                if (!string.Equals(stale, targetPath, StringComparison.OrdinalIgnoreCase) &&
+                    !string.Equals(stale, tempPath, StringComparison.OrdinalIgnoreCase))
+                {
+                    File.Delete(stale);
+                }
+            }
+
+            return WidgetTitleIconAssetResult.Copied;
         }
         finally
         {

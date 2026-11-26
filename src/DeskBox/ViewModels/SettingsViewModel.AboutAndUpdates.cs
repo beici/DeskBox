@@ -1,4 +1,4 @@
-﻿using System.Reflection;
+using System.Reflection;
 using DeskBox.Models;
 using DeskBox.Services;
 using Microsoft.UI.Xaml;
@@ -425,7 +425,7 @@ public partial class SettingsViewModel
         }
     }
 
-    public AppUpdateInstallResult StartDownloadedUpdateInstall()
+    public async Task<AppUpdateInstallResult> StartDownloadedUpdateInstallAsync()
     {
         string? installerPath = _appUpdateService.LastDownloadedInstallerPath;
         if (!CanInstallUpdate || string.IsNullOrWhiteSpace(installerPath))
@@ -433,7 +433,7 @@ public partial class SettingsViewModel
             return AppUpdateInstallResult.Failed(_localizationService.T("Settings.Update.Detail.DownloadMissing"));
         }
 
-        var result = _appUpdateService.StartInstallerHelper(
+        var result = await _appUpdateService.StartInstallerHelperAsync(
             installerPath,
             appCultureName: _localizationService.CurrentCultureName);
         if (result.Success)

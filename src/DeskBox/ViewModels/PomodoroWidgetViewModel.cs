@@ -26,6 +26,7 @@ public sealed class PomodoroWidgetViewModel : ObservableObject, IDisposable
     private readonly Func<DateTimeOffset> _utcNowProvider;
     private readonly PomodoroTimerStateMachine _stateMachine;
     private PomodoroTimerSnapshot _snapshot;
+    private PresentationSnapshot _publishedPresentation;
     private bool _isInitialized;
     private bool _isCompletionAlertActive;
     private bool _isDisposed;
@@ -72,6 +73,7 @@ public sealed class PomodoroWidgetViewModel : ObservableObject, IDisposable
         {
             completionAlertMetadataChanged |= SetCompletionAlertActive(true);
         }
+        _publishedPresentation = CapturePresentation();
 
         if (_dispatcherQueue is { } queue)
         {
@@ -428,11 +430,12 @@ public sealed class PomodoroWidgetViewModel : ObservableObject, IDisposable
 
         if (_dispatcherQueue is null || _dispatcherQueue.HasThreadAccess)
         {
-            PublishPresentation();
+            PublishPresentation(localizedTextChanged: true);
         }
         else
         {
-            _dispatcherQueue.TryEnqueue(PublishPresentation);
+            _dispatcherQueue.TryEnqueue(() =>
+                PublishPresentation(localizedTextChanged: true));
         }
     }
 
@@ -485,35 +488,106 @@ public sealed class PomodoroWidgetViewModel : ObservableObject, IDisposable
         }
     }
 
-    private void PublishPresentation()
+    private readonly record struct PresentationSnapshot(
+        PomodoroTimerPhase Phase,
+        TimeSpan Remaining,
+        bool IsRunning,
+        bool IsCompletionAlertActive,
+        int CompletedFocusRounds,
+        int RoundCount,
+        int CompletedRoundsInCycle,
+        int RoundNumber,
+        TimeSpan PhaseDuration,
+        double Progress);
+
+    private PresentationSnapshot CapturePresentation() => new(
+        Phase,
+        Remaining,
+        IsRunning,
+        IsCompletionAlertActive,
+        CompletedFocusRounds,
+        RoundCount,
+        CompletedRoundsInCycle,
+        RoundNumber,
+        PhaseDuration,
+        Progress);
+
+    private void PublishPresentation(bool localizedTextChanged = false)
     {
-        OnPropertyChanged(nameof(CountdownText));
-        OnPropertyChanged(nameof(Phase));
-        OnPropertyChanged(nameof(Remaining));
-        OnPropertyChanged(nameof(PhaseText));
-        OnPropertyChanged(nameof(DescriptionText));
-        OnPropertyChanged(nameof(RoundSummaryText));
-        OnPropertyChanged(nameof(PrimaryActionText));
-        OnPropertyChanged(nameof(PrimaryActionGlyph));
-        OnPropertyChanged(nameof(ResetActionText));
-        OnPropertyChanged(nameof(SkipActionText));
-        OnPropertyChanged(nameof(IsRunning));
-        OnPropertyChanged(nameof(IsFocusPhase));
-        OnPropertyChanged(nameof(IsShortBreakPhase));
-        OnPropertyChanged(nameof(IsLongBreakPhase));
-        OnPropertyChanged(nameof(IsBreakPhase));
-        OnPropertyChanged(nameof(IsCompletionAlertActive));
-        OnPropertyChanged(nameof(CompletedFocusRounds));
-        OnPropertyChanged(nameof(RoundCount));
-        OnPropertyChanged(nameof(CompletedRoundsInCycle));
-        OnPropertyChanged(nameof(RoundNumber));
-        OnPropertyChanged(nameof(PhaseDuration));
-        OnPropertyChanged(nameof(Progress));
+        if (_isDisposed)
+        {
+            return;
+        }
+
+        PresentationSnapshot previous = _publishedPresentation;
+        PresentationSnapshot current = CapturePresentation();
+        // Publish the baseline before notifying synchronous consumers. A
+        // re-entrant refresh must not replay the same state transition.
+        _publishedPresentation = current;
+        bool phaseChanged = previous.Phase != current.Phase;
+        bool runningChanged = previous.IsRunning != current.IsRunning;
+        bool roundSummaryChanged = previous.RoundNumber != current.RoundNumber ||
+            previous.RoundCount != current.RoundCount;
+        bool focusChanged =
+            (previous.Phase == PomodoroTimerPhase.Focus) !=
+            (current.Phase == PomodoroTimerPhase.Focus);
+
+        NotifyPresentationChange(
+            GetCountdownSeconds(previous.Remaining) != GetCountdownSeconds(current.Remaining),
+            nameof(CountdownText));
+        NotifyPresentationChange(phaseChanged, nameof(Phase));
+        NotifyPresentationChange(previous.Remaining != current.Remaining, nameof(Remaining));
+        NotifyPresentationChange(phaseChanged || localizedTextChanged, nameof(PhaseText));
+        NotifyPresentationChange(phaseChanged || localizedTextChanged, nameof(DescriptionText));
+        NotifyPresentationChange(roundSummaryChanged || localizedTextChanged, nameof(RoundSummaryText));
+        NotifyPresentationChange(runningChanged || localizedTextChanged, nameof(PrimaryActionText));
+        NotifyPresentationChange(runningChanged, nameof(PrimaryActionGlyph));
+        NotifyPresentationChange(localizedTextChanged, nameof(ResetActionText));
+        NotifyPresentationChange(localizedTextChanged, nameof(SkipActionText));
+        NotifyPresentationChange(runningChanged, nameof(IsRunning));
+        NotifyPresentationChange(focusChanged, nameof(IsFocusPhase));
+        NotifyPresentationChange(
+            (previous.Phase == PomodoroTimerPhase.ShortBreak) !=
+                (current.Phase == PomodoroTimerPhase.ShortBreak),
+            nameof(IsShortBreakPhase));
+        NotifyPresentationChange(
+            (previous.Phase == PomodoroTimerPhase.LongBreak) !=
+                (current.Phase == PomodoroTimerPhase.LongBreak),
+            nameof(IsLongBreakPhase));
+        NotifyPresentationChange(focusChanged, nameof(IsBreakPhase));
+        NotifyPresentationChange(
+            previous.IsCompletionAlertActive != current.IsCompletionAlertActive,
+            nameof(IsCompletionAlertActive));
+        NotifyPresentationChange(
+            previous.CompletedFocusRounds != current.CompletedFocusRounds,
+            nameof(CompletedFocusRounds));
+        NotifyPresentationChange(previous.RoundCount != current.RoundCount, nameof(RoundCount));
+        NotifyPresentationChange(
+            previous.CompletedRoundsInCycle != current.CompletedRoundsInCycle,
+            nameof(CompletedRoundsInCycle));
+        NotifyPresentationChange(previous.RoundNumber != current.RoundNumber, nameof(RoundNumber));
+        NotifyPresentationChange(previous.PhaseDuration != current.PhaseDuration, nameof(PhaseDuration));
+        NotifyPresentationChange(previous.Progress != current.Progress, nameof(Progress));
+    }
+
+    private void NotifyPresentationChange(bool changed, string propertyName)
+    {
+        if (changed)
+        {
+            OnPropertyChanged(propertyName);
+        }
     }
 
     private void RunOnUiThread(Action action)
     {
-        ThrowIfDisposed();
+        // Disposed is a soft skip here, mirroring the enqueue path below: a
+        // timer tick that races disposal must not throw from a thread-pool
+        // callback. The public entry points (:212/:221) keep ThrowIfDisposed.
+        if (_isDisposed)
+        {
+            return;
+        }
+
         if (_dispatcherQueue is null || _dispatcherQueue.HasThreadAccess)
         {
             action();
@@ -534,11 +608,12 @@ public sealed class PomodoroWidgetViewModel : ObservableObject, IDisposable
 
     private static string FormatCountdown(TimeSpan remaining)
     {
-        long totalSeconds = (long)Math.Ceiling(Math.Max(
-            0,
-            remaining.TotalMilliseconds) / 1000d);
+        long totalSeconds = GetCountdownSeconds(remaining);
         return $"{totalSeconds / 60:00}:{totalSeconds % 60:00}";
     }
+
+    private static long GetCountdownSeconds(TimeSpan remaining) =>
+        (long)Math.Ceiling(Math.Max(0, remaining.TotalMilliseconds) / 1000d);
 
     private void ThrowIfDisposed()
     {

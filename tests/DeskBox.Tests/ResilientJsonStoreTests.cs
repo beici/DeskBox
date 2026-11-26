@@ -349,6 +349,46 @@ public sealed class ResilientJsonStoreTests : IDisposable
         Assert.Empty(Directory.EnumerateFiles(_tempRoot, "*.tmp"));
     }
 
+    [Fact]
+    public async Task LoadWithResultAsync_SuccessfulRetryClearsTheUnreadableMark()
+    {
+        // SettingsService re-reads once when the profile exists but was locked.
+        // That second, successful read must clear the "preserve aside" mark the
+        // failed attempt left behind; otherwise the next save renames a
+        // perfectly healthy store to settings.json.unreadable-<ts>.
+        string storePath = Path.Combine(_tempRoot, "settings.json");
+        await File.WriteAllTextAsync(storePath, "{\"value\":\"original\"}");
+
+        using (new FileStream(
+                   storePath,
+                   FileMode.Open,
+                   FileAccess.ReadWrite,
+                   FileShare.None))
+        {
+            ResilientJsonLoadResult<Dictionary<string, string>> locked =
+                await ResilientJsonStore.LoadWithResultAsync(
+                    storePath,
+                    json => JsonSerializer.Deserialize<Dictionary<string, string>>(json)!,
+                    () => new Dictionary<string, string>(),
+                    "ResilientJsonStoreTests");
+            Assert.Equal(ResilientJsonLoadSource.DefaultAfterFailure, locked.Source);
+        }
+
+        ResilientJsonLoadResult<Dictionary<string, string>> retried =
+            await ResilientJsonStore.LoadWithResultAsync(
+                storePath,
+                json => JsonSerializer.Deserialize<Dictionary<string, string>>(json)!,
+                () => new Dictionary<string, string>(),
+                "ResilientJsonStoreTests");
+        Assert.Equal(ResilientJsonLoadSource.Primary, retried.Source);
+        Assert.Equal("original", retried.Value["value"]);
+
+        await ResilientJsonStore.SaveAsync(storePath, "{\"value\":\"updated\"}");
+
+        Assert.Empty(Directory.EnumerateFiles(_tempRoot, "*.unreadable-*"));
+        Assert.Equal("{\"value\":\"updated\"}", await File.ReadAllTextAsync(storePath));
+    }
+
     public void Dispose()
     {
         if (Directory.Exists(_tempRoot))

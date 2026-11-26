@@ -13,11 +13,11 @@ using Windows.Foundation;
 namespace DeskBox.Controls.WidgetContents;
 
 /// <summary>
-/// 番茄钟的原生番茄圆盘界面。布局变化只调整视觉尺寸，计时真值由 ViewModel 持有。
+/// 番茄钟的轻量环形计时界面。布局变化只调整视觉尺寸，计时真值由 ViewModel 持有。
 /// </summary>
 public sealed partial class PomodoroWidgetContent : UserControl, IDisposable
 {
-    private const double TomatoVisualAspectRatio = 208d / 190d;
+    private const double DialAspectRatio = 1;
     private const double ProgressRingCenter = 95;
     private const double ProgressRingRadius = 90;
     private static readonly TimeSpan ProgressFrameInterval =
@@ -40,12 +40,18 @@ public sealed partial class PomodoroWidgetContent : UserControl, IDisposable
     private int _renderedRoundNumber = -1;
     private bool _renderedIsFocusPhase;
     private bool _isResponsiveLayoutTransitionActive;
+    private bool _isResponsiveLayoutTransitionExpanding;
     private double _responsiveTargetWidth;
     private double _responsiveTargetHeight;
     private double _progressAnchor;
     private double _progressDurationSeconds = 1;
     private bool _progressShouldAdvance;
     private bool _isLoaded;
+    private bool _isHostWindowVisible;
+    private bool _isHostCompactCollapsed;
+    private bool _isCompactBoundsTransitionActive;
+    private bool _isSynchronizingVisuals;
+    private bool _forceVisualRefresh;
     private bool _visualUpdateQueued;
     private bool _isDisposed;
 
@@ -70,17 +76,81 @@ public sealed partial class PomodoroWidgetContent : UserControl, IDisposable
         UpdateVisuals(force: true);
     }
 
+    private bool CanUpdateVisuals => !_isDisposed &&
+        _isLoaded &&
+        _isHostWindowVisible &&
+        !_isHostCompactCollapsed &&
+        !_isCompactBoundsTransitionActive &&
+        !_isResponsiveLayoutTransitionActive;
+
+    internal void SetHostPresentationState(
+        bool windowVisible,
+        bool compactCollapsed,
+        bool boundsTransitionActive)
+    {
+        bool wasActive = CanUpdateVisuals;
+        bool wasWindowVisible = _isHostWindowVisible;
+        _isHostWindowVisible = windowVisible;
+        _isHostCompactCollapsed = compactCollapsed;
+        _isCompactBoundsTransitionActive = boundsTransitionActive;
+        if (!CanUpdateVisuals)
+        {
+            StopProgressAnimationTimer();
+            if (!wasWindowVisible && windowVisible)
+            {
+                RefreshVisiblePresentation();
+            }
+        }
+        else if (!wasActive)
+        {
+            RefreshVisiblePresentation();
+        }
+    }
+
+    internal void RefreshVisiblePresentation()
+    {
+        bool prepareExpansionFrame = !_isDisposed &&
+            _isLoaded &&
+            _isHostWindowVisible &&
+            _isResponsiveLayoutTransitionActive &&
+            _isResponsiveLayoutTransitionExpanding;
+        if (_isDisposed || (!CanUpdateVisuals && !prepareExpansionFrame))
+        {
+            return;
+        }
+
+        // A native hide does not unload XAML. Re-anchor from the logical
+        // clock before exposing a retained or newly materialized view.
+        _isSynchronizingVisuals = true;
+        try
+        {
+            ViewModel.OnActivated();
+        }
+        finally
+        {
+            _isSynchronizingVisuals = false;
+        }
+
+        UpdateResponsiveLayout();
+        UpdateVisuals(prepareExpansionFrame: prepareExpansionFrame);
+    }
+
     internal void BeginResponsiveLayoutTransition(
         double targetContentWidth,
         double targetContentHeight,
         bool isCollapsing)
     {
         _isResponsiveLayoutTransitionActive = true;
+        _isResponsiveLayoutTransitionExpanding = !isCollapsing;
+        StopProgressAnimationTimer();
         _responsiveTargetWidth = Math.Max(0, targetContentWidth);
         _responsiveTargetHeight = Math.Max(0, targetContentHeight);
         if (!isCollapsing)
         {
             ApplyResponsiveLayout(_responsiveTargetWidth, _responsiveTargetHeight);
+            // Prepare one current frame before the shell exposes the content;
+            // repeated visual work stays suspended until the morph settles.
+            RefreshVisiblePresentation();
         }
     }
 
@@ -89,24 +159,28 @@ public sealed partial class PomodoroWidgetContent : UserControl, IDisposable
         double finalContentHeight)
     {
         _isResponsiveLayoutTransitionActive = false;
+        _isResponsiveLayoutTransitionExpanding = false;
         _responsiveTargetWidth = 0;
         _responsiveTargetHeight = 0;
         ApplyResponsiveLayout(finalContentWidth, finalContentHeight);
+        RefreshVisiblePresentation();
     }
 
     internal void CancelResponsiveLayoutTransition()
     {
         _isResponsiveLayoutTransitionActive = false;
+        _isResponsiveLayoutTransitionExpanding = false;
         _responsiveTargetWidth = 0;
         _responsiveTargetHeight = 0;
         UpdateResponsiveLayout();
+        RefreshVisiblePresentation();
     }
 
     private void PomodoroWidgetContent_Loaded(object sender, RoutedEventArgs e)
     {
         _isLoaded = true;
-        UpdateResponsiveLayout();
-        UpdateVisuals(force: true);
+        _forceVisualRefresh = true;
+        RefreshVisiblePresentation();
     }
 
     private void PomodoroWidgetContent_Unloaded(object sender, RoutedEventArgs e)
@@ -133,7 +207,7 @@ public sealed partial class PomodoroWidgetContent : UserControl, IDisposable
     /// </summary>
     private void QueueVisualUpdate()
     {
-        if (_isDisposed || _visualUpdateQueued)
+        if (!CanUpdateVisuals || _isSynchronizingVisuals || _visualUpdateQueued)
         {
             return;
         }
@@ -152,12 +226,16 @@ public sealed partial class PomodoroWidgetContent : UserControl, IDisposable
         UpdateVisuals();
     }
 
-    private void UpdateVisuals(bool force = false)
+    private void UpdateVisuals(bool force = false, bool prepareExpansionFrame = false)
     {
-        if (_isDisposed)
+        _forceVisualRefresh |= force;
+        if (_isDisposed || (!CanUpdateVisuals && !prepareExpansionFrame))
         {
             return;
         }
+
+        force = _forceVisualRefresh;
+        _forceVisualRefresh = false;
 
         PomodoroTimerPhase phase = ViewModel.Phase;
         bool phaseVisualChanged = force || _renderedPhase != phase;
@@ -222,16 +300,12 @@ public sealed partial class PomodoroWidgetContent : UserControl, IDisposable
 
         if (phaseVisualChanged)
         {
-            AmbientDisc.Fill = softAccent;
-            TomatoDiscShape.Fill = accent;
-            TomatoDiscShape.Stroke = strongAccent;
-            ProgressTrackRing.Stroke = softAccent;
+            PhaseEmblem.Fill = accent;
+            ProgressTrackRing.Stroke = GetThemeBrush("PomodoroTrackBrush");
             ProgressArc.Stroke = accent;
             PrimaryActionButton.Background = accent;
             PrimaryActionButton.BorderBrush = strongAccent;
             PrimaryActionButton.Foreground = GetThemeBrush("PomodoroAccentTextBrush");
-            ResetButton.Foreground = strongAccent;
-            SkipButton.Foreground = strongAccent;
             _renderedPhase = phase;
         }
 
@@ -336,7 +410,7 @@ public sealed partial class PomodoroWidgetContent : UserControl, IDisposable
 
     private void UpdateProgressAnimationTimer()
     {
-        if (_isLoaded && _progressShouldAdvance)
+        if (CanUpdateVisuals && _progressShouldAdvance)
         {
             StartProgressAnimationTimer();
             return;
@@ -376,7 +450,7 @@ public sealed partial class PomodoroWidgetContent : UserControl, IDisposable
         DispatcherQueueTimer sender,
         object args)
     {
-        if (_isDisposed || !_isLoaded || !_progressShouldAdvance)
+        if (!CanUpdateVisuals || !_progressShouldAdvance)
         {
             StopProgressAnimationTimer();
             return;
@@ -465,7 +539,7 @@ public sealed partial class PomodoroWidgetContent : UserControl, IDisposable
 
     private void UpdateResponsiveLayout()
     {
-        if (_isResponsiveLayoutTransitionActive || RootGrid is null)
+        if (!CanUpdateVisuals || RootGrid is null)
         {
             return;
         }
@@ -506,18 +580,15 @@ public sealed partial class PomodoroWidgetContent : UserControl, IDisposable
         double diameter = Math.Clamp(
             Math.Min(
                 width - horizontalPadding,
-                availableDialHeight / TomatoVisualAspectRatio),
+                availableDialHeight / DialAspectRatio),
             42,
-            270);
+            246);
         DialHost.Width = diameter;
-        DialHost.Height = diameter * TomatoVisualAspectRatio;
+        DialHost.Height = diameter * DialAspectRatio;
         DialHost.Margin = dense
             ? new Thickness(0, 2, 0, 4)
             : new Thickness(0, 4, 0, 8);
 
-        LeafCrownViewbox.Visibility = diameter >= 68
-            ? Visibility.Visible
-            : Visibility.Collapsed;
 
         bool showPrimaryActionText = showActions && width >= 220;
         double sideButtonSize = width < 190 ? 32 : dense ? 36 : 40;
@@ -549,8 +620,7 @@ public sealed partial class PomodoroWidgetContent : UserControl, IDisposable
             PrimaryActionButton.MinWidth = buttonSize;
             PrimaryActionButton.MaxWidth = buttonSize;
         }
-        PrimaryActionButton.CornerRadius = new CornerRadius(
-            PrimaryActionButton.Height / 2);
+        PrimaryActionButton.CornerRadius = new CornerRadius(showPrimaryActionText ? 12 : PrimaryActionButton.Height / 2);
     }
 
     private static void SetCircularButtonSize(Button button, double size)

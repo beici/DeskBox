@@ -521,7 +521,8 @@
                     PointerExited="ProgressHost_PointerExited"
                     PointerMoved="ProgressHost_PointerMoved"
                     PointerPressed="ProgressHost_PointerPressed"
-                    PointerReleased="ProgressHost_PointerReleased">
+                    PointerReleased="ProgressHost_PointerReleased"
+                    PointerCaptureLost="ProgressHost_PointerCaptureLost">
                     <Border
                         x:Name="ProgressTrack"
                         Height="4"

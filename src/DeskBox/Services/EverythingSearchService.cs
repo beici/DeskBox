@@ -226,7 +226,21 @@ public sealed class EverythingSearchService : IDisposable, ISearchConnectionClie
             query,
             _settingsService.Settings.SearchEverythingAdvancedSyntaxEnabled);
 
-        await _nativeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        // DEF-044 only rescues the caller that wins the race; a native call
+        // that never returns keeps holding the gate, so every later search
+        // would block here forever. Bound the acquisition itself and report a
+        // distinct diagnostic instead of hanging the search box.
+        if (!await _nativeGate.WaitAsync(NativeQueryTimeout, cancellationToken).ConfigureAwait(false))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            PublishSnapshot(CurrentSnapshot with
+            {
+                DiagnosticCode = "gate-timeout"
+            });
+            App.Log("[Everything] Query skipped: a previous native call still holds the gate.");
+            return SearchFileQueryPage.Empty;
+        }
+
         Task<SearchFileQueryPage>? inFlightQuery = null;
         try
         {

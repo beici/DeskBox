@@ -16,6 +16,14 @@ public sealed class GlanceWidgetContentAdapter :
     private int _compactBackgroundDecodeWidth;
     private ImageSource? _compactBackground;
     private long _compactBackgroundEstimatedBytes;
+    // R1-087: the responsive-layout protocol pushes absolute sizes into the
+    // view model. Remember the last pushed size so a Cancelled transition can
+    // push it back — otherwise the widget keeps the aborted transition's
+    // target layout until the next transition "heals" it.
+    private double _lastPushedLayoutWidth;
+    private double _lastPushedLayoutHeight;
+    private double _preTransitionLayoutWidth;
+    private double _preTransitionLayoutHeight;
 
     public GlanceWidgetContentAdapter(
         WidgetConfig config,
@@ -68,13 +76,37 @@ public sealed class GlanceWidgetContentAdapter :
     public override void OnCompactStateChanged(bool collapsed) => ViewModel.OnCompactStateChanged(collapsed);
 
     public void BeginResponsiveLayoutTransition(double targetContentWidth, double targetContentHeight, bool isCollapsing)
-        => ViewModel.UpdateAvailableSize(targetContentWidth, targetContentHeight);
+    {
+        _preTransitionLayoutWidth = _lastPushedLayoutWidth;
+        _preTransitionLayoutHeight = _lastPushedLayoutHeight;
+        _lastPushedLayoutWidth = targetContentWidth;
+        _lastPushedLayoutHeight = targetContentHeight;
+        ViewModel.UpdateAvailableSize(targetContentWidth, targetContentHeight);
+    }
 
     public void CompleteResponsiveLayoutTransition(double finalContentWidth, double finalContentHeight)
-        => ViewModel.UpdateAvailableSize(finalContentWidth, finalContentHeight);
+    {
+        _lastPushedLayoutWidth = finalContentWidth;
+        _lastPushedLayoutHeight = finalContentHeight;
+        ViewModel.UpdateAvailableSize(finalContentWidth, finalContentHeight);
+    }
 
     public void CancelResponsiveLayoutTransition()
     {
+        // R1-087: push the pre-transition size back so a cancelled collapse or
+        // expansion does not leave the view model laying out for a transition
+        // that never landed. Zero means no prior size was ever pushed through
+        // this protocol — nothing to restore (the VM keeps its own defaults).
+        if (_preTransitionLayoutWidth <= 0 || _preTransitionLayoutHeight <= 0)
+        {
+            return;
+        }
+
+        (_lastPushedLayoutWidth, _preTransitionLayoutWidth) =
+            (_preTransitionLayoutWidth, _lastPushedLayoutWidth);
+        (_lastPushedLayoutHeight, _preTransitionLayoutHeight) =
+            (_preTransitionLayoutHeight, _lastPushedLayoutHeight);
+        ViewModel.UpdateAvailableSize(_lastPushedLayoutWidth, _lastPushedLayoutHeight);
     }
 
     public ImageSource? GetCompactBackgroundImage(int decodePixelWidth)

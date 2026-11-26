@@ -103,6 +103,18 @@ public sealed class TodoWidgetContentAdapter :
         }
     }
 
+    public override void OnDeactivated()
+    {
+        // A deactivated window ends any pending copy box-selection: the
+        // pointer is gone (often released outside the window), and an
+        // un-thresholded press holds no capture so no Released/CaptureLost
+        // will ever arrive to clear it.
+        if (MaterializedView is TodoWidgetContent todoContent)
+        {
+            todoContent.AbandonPendingBoxSelection();
+        }
+    }
+
     public void BeginResponsiveLayoutTransition(
         double targetContentWidth,
         double targetContentHeight,
@@ -155,10 +167,27 @@ public sealed class TodoWidgetContentAdapter :
 
     public object? CaptureTransientState()
     {
+        // R1-087: transient state now also captures the selection surface —
+        // list filters and the open detail item — so a cached group member
+        // restored later comes back where the user left it (aligns with the
+        // File adapter's captured selection). This is view-model selection,
+        // distinct from the pointer marquee box-selection that OnDeactivated
+        // abandons.
+        // R8 B10: a creation-mode draft (open new-detail editor with typed
+        // title) is part of the transient state too — dropping it silently
+        // lost the user's half-written task.
+        bool isCreatingDetail = ViewModel.IsCreatingDetailItem;
         return new TodoTransientState(
             ViewModel.InputText,
             ViewModel.DraftImportant,
-            ViewModel.DraftDueDate);
+            ViewModel.DraftDueDate,
+            ViewModel.SelectedFilter,
+            ViewModel.SelectedColorFilter,
+            ViewModel.SelectedDetailItem?.Id,
+            isCreatingDetail,
+            isCreatingDetail
+                ? ViewModel.SelectedDetailItem?.Text ?? string.Empty
+                : string.Empty);
     }
 
     public void RestoreTransientState(object? state)
@@ -171,6 +200,22 @@ public sealed class TodoWidgetContentAdapter :
         ViewModel.InputText = todoState.InputText;
         ViewModel.DraftImportant = todoState.DraftImportant;
         ViewModel.DraftDueDate = todoState.DraftDueDate;
+        ViewModel.SelectedFilter = todoState.SelectedFilter;
+        ViewModel.SetColorFilter(todoState.SelectedColorFilter);
+        if (todoState.IsCreatingDetail)
+        {
+            // Re-open the creation editor with the captured draft title;
+            // OpenNewDetail builds a fresh transient item, so the draft text
+            // has to be carried over explicitly.
+            ViewModel.OpenNewDetail().Text = todoState.CreatingDraftTitle;
+        }
+        else if (todoState.SelectedDetailItemId is { } detailId)
+        {
+            // Reopens the detail page only when the item still exists;
+            // OpenDetail returns null for a deleted item and the list page
+            // stays up instead of dangling.
+            ViewModel.OpenDetail(detailId);
+        }
     }
 
     public Task AddFromTitleButtonAsync()
@@ -186,7 +231,12 @@ public sealed class TodoWidgetContentAdapter :
     private sealed record TodoTransientState(
         string InputText,
         bool DraftImportant,
-        DateTimeOffset? DraftDueDate);
+        DateTimeOffset? DraftDueDate,
+        TodoFilter SelectedFilter,
+        TodoColorFilter SelectedColorFilter,
+        string? SelectedDetailItemId,
+        bool IsCreatingDetail,
+        string CreatingDraftTitle);
 
     internal bool CanImportExternalDrop(DataPackageView dataView)
     {

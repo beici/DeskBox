@@ -44,13 +44,16 @@ internal static partial class DragDropPermissionNativeMethods
     [DllImport("user32.dll")]
     internal static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
 
+    // R20-S9-01: PSIZE_T, matching the native signature. This declaration has
+    // no call sites today, but the wrong `ref int` shape was copied from here
+    // into ShellUnelevatedLaunch.cs, where it corrupted the stack slot.
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     internal static extern bool InitializeProcThreadAttributeList(
         IntPtr lpAttributeList,
         int dwAttributeCount,
         int dwFlags,
-        ref int lpSize);
+        ref IntPtr lpSize);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]

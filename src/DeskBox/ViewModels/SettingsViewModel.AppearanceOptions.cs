@@ -1,4 +1,4 @@
-﻿using CommunityToolkit.Mvvm.Input;
+using CommunityToolkit.Mvvm.Input;
 using DeskBox.Helpers;
 using DeskBox.Models;
 using DeskBox.Services;
@@ -207,11 +207,13 @@ public partial class SettingsViewModel
         return changed;
     }
 
+    // R18-S4-06: the former `string? mode = null` parameter was never read by
+    // this method body (the mode split lives in the per-category descriptors
+    // above), so it only invited callers to believe they were choosing a mode.
     internal static int ResetWidgetChromeOverrides(
         AppSettings settings,
         WidgetContentFactory widgetContentFactory,
-        WidgetChromeCategory category,
-        string? mode = null)
+        WidgetChromeCategory category)
     {
         int changed = 0;
 

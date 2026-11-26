@@ -441,7 +441,8 @@ public sealed class WidgetTrayAnimationController : IDisposable
         // Capture the destination monitor while the HWND still rests there.
         // Show animations move the native window off-screen during preparation,
         // where a later monitor lookup could otherwise return the wrong display.
-        _preparedRefreshRateHz = Win32Helper.GetDisplayRefreshRateForWindow(_windowHandle);
+        double displayBudgetMs = WidgetCompactAnimationCoordinator.GetFrameBudgetMilliseconds(_windowHandle);
+        _preparedRefreshRateHz = (int)Math.Round(1000d / displayBudgetMs);
         _preparedOffsetX = offsetX;
         _preparedOffsetY = offsetY;
         _preparedOpacity = opacity;

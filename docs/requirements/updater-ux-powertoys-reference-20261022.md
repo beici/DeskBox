@@ -210,4 +210,3 @@ DeskBox 基础设施相当扎实（哈希校验、预更新备份、路径一致
 - 文件虚拟化：release-notes 缓存目录 `%LOCALAPPDATA%\DeskBox\updates\` 在商店版写入会被虚拟化到包 LocalCache——**自写自读透明**（同进程同路径视图一致），批 5 枚举同路径同样一致；本方案不新增注册表写入（注册表虚拟化是既往坑，不触雷）。
 - 商店更新节奏不受我们控制（Store 客户端策略），批 1 在商店版的弹窗时机=「商店装完后的下一次启动」，语义正确。
 - `LastRunVersion` 存设置文件：Direct 在 %LOCALAPPDATA%、商店在包 LocalState，各自一致，无跨渠道串味。
-

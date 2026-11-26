@@ -14,6 +14,12 @@ namespace DeskBox.ViewModels;
 
 public sealed partial class WeatherWidgetViewModel
 {
+    // The default city EnsureLocationAsync lands on when auto-location
+    // fails. The cache-restore fallback check must compare against the
+    // exact point that path fetches, so both share these constants.
+    private const double FallbackCityLatitude = 39.9042;
+    private const double FallbackCityLongitude = 116.4074;
+
     private async Task LoadCachedWeatherAsync()
     {
         WeatherCacheState state = await _weatherService.LoadCacheStateAsync();
@@ -50,6 +56,33 @@ public sealed partial class WeatherWidgetViewModel
                 StringComparison.Ordinal);
             _weatherData = forecast.Data;
             ApplyWeatherData(forecast.Data);
+            // The badge means "location fallback" (EnsureLocationAsync landed
+            // on the default city), not the data-source fallback recomputed
+            // above: a provider switch on the user's real location must not
+            // raise it. The cached coordinates are the persisted location
+            // state — a snapshot at the default city restores the badge
+            // unless it matches the last genuinely resolved location (IP
+            // geolocation commonly returns exactly the default point for
+            // Beijing) or the location is pinned in settings; neither raises
+            // it live either.
+            var weatherSettings = _settingsService?.Settings.Weather;
+            bool pinnedLocation = weatherSettings is not null &&
+                !weatherSettings.WeatherAutoLocation &&
+                (weatherSettings.WeatherLatitude != 0 ||
+                 weatherSettings.WeatherLongitude != 0);
+            bool matchesResolvedLocation = state.LastLocation?.IsValid == true &&
+                WeatherCacheStore.IsSameLocation(
+                    state.LastLocation.Latitude,
+                    state.LastLocation.Longitude,
+                    forecast.Latitude,
+                    forecast.Longitude);
+            IsUsingFallbackLocation = !pinnedLocation &&
+                !matchesResolvedLocation &&
+                WeatherCacheStore.IsSameLocation(
+                    forecast.Latitude,
+                    forecast.Longitude,
+                    FallbackCityLatitude,
+                    FallbackCityLongitude);
             HasData = true;
             _automaticRefreshNotBeforeUtc = isStale
                 ? DateTimeOffset.MinValue
@@ -127,8 +160,8 @@ public sealed partial class WeatherWidgetViewModel
             }
             else
             {
-                _latitude = 39.9042;
-                _longitude = 116.4074;
+                _latitude = FallbackCityLatitude;
+                _longitude = FallbackCityLongitude;
                 _locationName = _localizationService.T("Weather.LocationFallbackCity");
                 _locationInitialized = true;
                 _locationRetryNotBeforeUtc = now + WeatherRefreshBackoffPolicy.LocationFailureDelay;
@@ -199,8 +232,8 @@ public sealed partial class WeatherWidgetViewModel
             }
     
             // Last resort: use a neutral default so the widget renders something.
-            _latitude = 39.9042;
-            _longitude = 116.4074;
+            _latitude = FallbackCityLatitude;
+            _longitude = FallbackCityLongitude;
             _locationName = _localizationService.T("Weather.LocationFallbackCity");
             _locationInitialized = true;
             IsUsingFallbackLocation = true;
@@ -240,8 +273,8 @@ public sealed partial class WeatherWidgetViewModel
 
                 if (!_locationInitialized)
                 {
-                    _latitude = 39.9042;
-                    _longitude = 116.4074;
+                    _latitude = FallbackCityLatitude;
+                    _longitude = FallbackCityLongitude;
                     _locationName = _localizationService.T("Weather.LocationFallbackCity");
                     _locationInitialized = true;
                     IsUsingFallbackLocation = true;
@@ -471,12 +504,23 @@ public sealed partial class WeatherWidgetViewModel
         OnPropertyChanged(nameof(DailyForecastItemsSource));
     }
 
+    // Left unset, SvgImageSource rasterizes at whatever size the layout asks for. The forecast
+    // rows ask for 18 DIP, which at 125% scaling is 22.5 physical pixels, so the vector art lands
+    // on a half-pixel edge and gets resampled. Rasterizing once at a fixed generous size keeps the
+    // icons crisp at every layout size and matches how the widget title icons are decoded
+    // (WidgetTitleIconImageSourceFactory).
+    private const int WeatherIconRasterizePixels = 128;
+
     private ImageSource? CreateIcon(int wmoCode, bool isDay)
     {
         try
         {
             return new SvgImageSource(WeatherCodeMapper.GetIconUri(
-                wmoCode, isDay, _iconStyle));
+                wmoCode, isDay, _iconStyle))
+            {
+                RasterizePixelWidth = WeatherIconRasterizePixels,
+                RasterizePixelHeight = WeatherIconRasterizePixels
+            };
         }
         catch (System.Runtime.InteropServices.COMException)
         {

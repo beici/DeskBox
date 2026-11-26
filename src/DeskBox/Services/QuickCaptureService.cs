@@ -51,6 +51,15 @@ public sealed class QuickCaptureService
     private bool _dataTrusted;
 
     /// <summary>
+    /// True when this process loaded the document from a source that reflects
+    /// disk (Primary, or DefaultMissing on a first run). A successful save
+    /// only preserves this verdict: rebuilding from an unreadable document's
+    /// empty fallback must not re-enable destructive cleanup, because the
+    /// in-memory list still has no idea which images the unread document owned.
+    /// </summary>
+    private bool _loadTrustedSource;
+
+    /// <summary>
     /// DEF-012: image paths belonging to items inside the delete-undo window.
     /// A deleted item lives only in its undo snapshot — outside Items and
     /// RecentItems — so the image cache GC (which keys on "referenced by the
@@ -127,6 +136,7 @@ public sealed class QuickCaptureService
         }
 
         string itemId = Guid.NewGuid().ToString("N");
+        await RegisterAttachmentImportRetentionAsync(itemId);
         var attachments = new List<TodoAttachment>();
         normalizedBody = await ExtractInlineMarkdownImagesAsync(
             itemId,
@@ -396,47 +406,12 @@ public sealed class QuickCaptureService
         try
         {
             await EnsureLoadedCoreAsync();
-            var recentItem = _data!.RecentItems.FirstOrDefault(entry =>
-                string.Equals(entry.Id, recentItemId, StringComparison.Ordinal) &&
-                !entry.IsDeleted);
-            if (recentItem is null ||
-                (string.IsNullOrWhiteSpace(recentItem.Body) &&
-                 string.IsNullOrWhiteSpace(recentItem.ImagePath)))
+            var item = TryConvertRecentToRecordCore(recentItemId, pin, DateTimeOffset.UtcNow);
+            if (item is null)
             {
                 return null;
             }
 
-            var now = DateTimeOffset.UtcNow;
-            var item = new QuickCaptureItem
-            {
-                Body = recentItem.Body,
-                ContentFormat = TextContentFormat.PlainText,
-                Title = recentItem.Title,
-                Type = recentItem.Type,
-                Url = recentItem.Url,
-                ImagePath = recentItem.ImagePath,
-                ContentHash = recentItem.ContentHash,
-                Attachments = recentItem.Attachments.Select(attachment => attachment.Clone()).ToList(),
-                SourceKind = QuickCaptureSourceKind.Clipboard,
-                IsPinned = pin,
-                IsRecent = false,
-                SortOrder = 0,
-                PinnedSortOrder = pin ? 0 : -1,
-                CreatedAt = now,
-                UpdatedAt = now
-            };
-
-            foreach (var existing in _data.Items)
-            {
-                existing.SortOrder++;
-                if (pin && existing.IsPinned)
-                {
-                    existing.PinnedSortOrder++;
-                }
-            }
-
-            _data.Items.Insert(0, item);
-            NormalizePinnedSortOrders(_data.Items);
             await SaveCoreAsync();
             return Clone(item);
         }
@@ -444,6 +419,97 @@ public sealed class QuickCaptureService
         {
             _gate.Release();
         }
+    }
+
+    /// <summary>
+    /// Converts several recent items into records under one gate acquisition and
+    /// one document save (R17-P3-04). The per-item overload saves the whole
+    /// document each time, so dropping ten chips used to rewrite the store ten
+    /// times.
+    /// </summary>
+    public async Task<int> SaveRecentItemsToRecordsAsync(IReadOnlyList<string> recentItemIds, bool pin)
+    {
+        if (recentItemIds is null || recentItemIds.Count == 0)
+        {
+            return 0;
+        }
+
+        await _gate.WaitAsync();
+        try
+        {
+            await EnsureLoadedCoreAsync();
+            var now = DateTimeOffset.UtcNow;
+            int converted = 0;
+            foreach (string recentItemId in recentItemIds)
+            {
+                if (TryConvertRecentToRecordCore(recentItemId, pin, now) is not null)
+                {
+                    converted++;
+                }
+            }
+
+            if (converted == 0)
+            {
+                return 0;
+            }
+
+            await SaveCoreAsync();
+            return converted;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    private QuickCaptureItem? TryConvertRecentToRecordCore(string recentItemId, bool pin, DateTimeOffset now)
+    {
+        if (string.IsNullOrWhiteSpace(recentItemId))
+        {
+            return null;
+        }
+
+        var recentItem = _data!.RecentItems.FirstOrDefault(entry =>
+            string.Equals(entry.Id, recentItemId, StringComparison.Ordinal) &&
+            !entry.IsDeleted);
+        if (recentItem is null ||
+            (string.IsNullOrWhiteSpace(recentItem.Body) &&
+             string.IsNullOrWhiteSpace(recentItem.ImagePath)))
+        {
+            return null;
+        }
+
+        var item = new QuickCaptureItem
+        {
+            Body = recentItem.Body,
+            ContentFormat = TextContentFormat.PlainText,
+            Title = recentItem.Title,
+            Type = recentItem.Type,
+            Url = recentItem.Url,
+            ImagePath = recentItem.ImagePath,
+            ContentHash = recentItem.ContentHash,
+            Attachments = recentItem.Attachments.Select(attachment => attachment.Clone()).ToList(),
+            SourceKind = QuickCaptureSourceKind.Clipboard,
+            IsPinned = pin,
+            IsRecent = false,
+            SortOrder = 0,
+            PinnedSortOrder = pin ? 0 : -1,
+            CreatedAt = now,
+            UpdatedAt = now
+        };
+
+        foreach (var existing in _data.Items)
+        {
+            existing.SortOrder++;
+            if (pin && existing.IsPinned)
+            {
+                existing.PinnedSortOrder++;
+            }
+        }
+
+        _data.Items.Insert(0, item);
+        NormalizePinnedSortOrders(_data.Items);
+        return item;
     }
 
     public async Task<bool> SetPinnedAsync(string itemId, bool isPinned)
@@ -560,6 +626,7 @@ public sealed class QuickCaptureService
         }
 
         string itemId = Guid.NewGuid().ToString("N");
+        await RegisterAttachmentImportRetentionAsync(itemId);
         var attachments = new List<TodoAttachment>();
         foreach (string path in paths)
         {
@@ -908,7 +975,12 @@ public sealed class QuickCaptureService
         try
         {
             await EnsureLoadedCoreAsync();
-            var item = _data!.Items.FirstOrDefault(entry => string.Equals(entry.Id, itemId, StringComparison.Ordinal));
+            // Skip tombstone stubs: they share the live item's id, and
+            // matching one here would re-delete an already-deleted id and
+            // hand back a tombstone clone as the undo snapshot.
+            var item = _data!.Items.FirstOrDefault(entry =>
+                !entry.IsDeleted &&
+                string.Equals(entry.Id, itemId, StringComparison.Ordinal));
             if (item is null)
             {
                 return null;
@@ -953,7 +1025,7 @@ public sealed class QuickCaptureService
             await EnsureLoadedCoreAsync();
             List<QuickCaptureItem> source = isRecent ? _data!.RecentItems : _data!.Items;
             var itemsToDelete = source
-                .Where(item => selectedIds.Contains(item.Id))
+                .Where(item => !item.IsDeleted && selectedIds.Contains(item.Id))
                 .ToList();
             if (itemsToDelete.Count == 0)
             {
@@ -1005,7 +1077,12 @@ public sealed class QuickCaptureService
         try
         {
             await EnsureLoadedCoreAsync();
-            var item = _data!.RecentItems.FirstOrDefault(entry => string.Equals(entry.Id, itemId, StringComparison.Ordinal));
+            // Skip tombstone stubs: matching one would re-delete an
+            // already-deleted id and hand back a tombstone clone as the
+            // undo snapshot (see DeleteItemAsync).
+            var item = _data!.RecentItems.FirstOrDefault(entry =>
+                !entry.IsDeleted &&
+                string.Equals(entry.Id, itemId, StringComparison.Ordinal));
             if (item is null)
             {
                 return null;
@@ -1103,7 +1180,21 @@ public sealed class QuickCaptureService
                 .ToList();
             await SaveCoreAsync();
             CleanupUnusedImageCacheCore();
-            TryDeleteDirectory(_store.AttachmentDirectory);
+            // Same trust gate as the two cleanup passes: on an unreadable
+            // document the in-memory list has no idea which attachments
+            // still belong to records on disk, so the whole-tree delete
+            // must not run — clearing the tombstone document is enough.
+            if (!_dataTrusted)
+            {
+                App.Log(
+                    "[QuickCaptureService] Skipped attachment directory removal during clear: " +
+                    "the stored document was not read successfully, so managed attachments " +
+                    "may still belong to records on disk.");
+            }
+            else
+            {
+                TryDeleteDirectory(_store.AttachmentDirectory);
+            }
         }
         finally
         {
@@ -1521,12 +1612,13 @@ public sealed class QuickCaptureService
         }
 
         _data = await _store.LoadAsync();
-        _dataTrusted = _store.LastLoadSource is ResilientJsonLoadSource.Primary or ResilientJsonLoadSource.DefaultMissing;
+        _loadTrustedSource = _store.LastLoadSource is ResilientJsonLoadSource.Primary or ResilientJsonLoadSource.DefaultMissing;
+        _dataTrusted = _loadTrustedSource;
         if (!_dataTrusted)
         {
             App.Log(
                 $"[QuickCaptureService] Quick capture store could not be read (source={_store.LastLoadSource}); " +
-                "attachment cleanup stays disabled until this process writes the document.");
+                "image-cache and attachment cleanup stay disabled until a later process loads the document.");
         }
         bool migrated = false;
         foreach (QuickCaptureItem item in _data.Items.Where(item => !item.IsDeleted))
@@ -1579,9 +1671,11 @@ public sealed class QuickCaptureService
     private async Task SaveCoreAsync(bool notify = true)
     {
         await _store.SaveAsync(_data!);
-        // The document on disk now matches the in-memory one, so cleanup keyed
-        // on "referenced by the live lists" is authoritative again.
-        _dataTrusted = true;
+        // A successful write only preserves the load verdict. If the load fell
+        // back to defaults, the in-memory document still has no idea which
+        // images the unread document referenced, so destructive cleanup must
+        // stay disabled until a later process loads the document from disk.
+        _dataTrusted = _loadTrustedSource;
         if (notify)
         {
             Changed?.Invoke();
@@ -1761,6 +1855,31 @@ public sealed class QuickCaptureService
         }
     }
 
+    /// <summary>
+    /// An item's attachments are imported outside <see cref="_gate"/>
+    /// (multi-file copies and inline-image extraction can take seconds),
+    /// so its id must join <see cref="_undoWindowItemIds"/> before the
+    /// first file lands — until the item itself is inserted under the
+    /// gate, that set is the only thing stopping a concurrent orphan
+    /// GC pass from deleting attachments/{itemId}/ mid-import. The entry
+    /// is redundant once the item is live and self-expires with the undo
+    /// window; an import that fails or yields no attachment leaves the
+    /// partial directory to the same expiry. The gate is held only for
+    /// the dictionary write, never across the import IO.
+    /// </summary>
+    private async Task RegisterAttachmentImportRetentionAsync(string itemId)
+    {
+        await _gate.WaitAsync();
+        try
+        {
+            _undoWindowItemIds[itemId] = DateTime.UtcNow;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
     private HashSet<string> GetReferencedThumbnailPathsCore(HashSet<string> referencedImagePaths)
     {
         return referencedImagePaths
@@ -1802,6 +1921,17 @@ public sealed class QuickCaptureService
 
     private QuickCaptureImageCacheCleanupResult CleanupUnusedImageCacheCore(HashSet<string> referencedImagePaths)
     {
+        // FQC-13 sibling guard: on an unreadable document every cached image
+        // looks unreferenced, and deleting on that guess destroys the managed
+        // copies of records that still exist on disk — irreversibly.
+        if (!_dataTrusted)
+        {
+            App.Log(
+                "[QuickCaptureService] Skipped image cache cleanup: the store " +
+                "document could not be read, so referenced paths are unknown.");
+            return new QuickCaptureImageCacheCleanupResult(0, 0);
+        }
+
         if (!Directory.Exists(_store.ImageDirectory) &&
             !Directory.Exists(_store.ThumbnailDirectory) &&
             !Directory.Exists(_store.AttachmentDirectory))
@@ -2039,7 +2169,26 @@ public sealed class QuickCaptureService
         string imagePath = Path.Combine(_store.ImageDirectory, $"{contentHash}.png");
         if (!File.Exists(imagePath))
         {
-            await File.WriteAllBytesAsync(imagePath, imagePngBytes);
+            // Atomic publish: stage into a temp sibling and move into place
+            // so a crash mid-write can never leave a truncated png that the
+            // content-addressed cache would then treat as a valid hit.
+            string temporaryPath = $"{imagePath}.{Guid.NewGuid():N}.tmp";
+            try
+            {
+                await File.WriteAllBytesAsync(temporaryPath, imagePngBytes);
+                File.Move(temporaryPath, imagePath, overwrite: true);
+            }
+            finally
+            {
+                try
+                {
+                    File.Delete(temporaryPath);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    // Best effort cleanup of the staging file only.
+                }
+            }
         }
 
         await CreateImageThumbnailAsync(imagePath);
@@ -2090,7 +2239,26 @@ public sealed class QuickCaptureService
         string imagePath = Path.Combine(_store.ImageDirectory, $"{contentHash}{extension}");
         if (!File.Exists(imagePath))
         {
-            await File.WriteAllBytesAsync(imagePath, bytes);
+            // Atomic publish: stage into a temp sibling and move into place
+            // so a crash mid-write can never leave a truncated image that
+            // the content-addressed cache would then treat as a valid hit.
+            string temporaryPath = $"{imagePath}.{Guid.NewGuid():N}.tmp";
+            try
+            {
+                await File.WriteAllBytesAsync(temporaryPath, bytes);
+                File.Move(temporaryPath, imagePath, overwrite: true);
+            }
+            finally
+            {
+                try
+                {
+                    File.Delete(temporaryPath);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    // Best effort cleanup of the staging file only.
+                }
+            }
         }
 
         await CreateImageThumbnailAsync(imagePath);

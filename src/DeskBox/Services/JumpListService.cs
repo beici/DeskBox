@@ -25,8 +25,15 @@ public static class JumpListService
     {
         try
         {
-            JumpListNativeMethods.SetCurrentProcessExplicitAppUserModelID(AppUserModelId);
-            App.LogVerbose($"[JumpList] AUMID registered: {AppUserModelId}");
+            int hr = JumpListNativeMethods.SetCurrentProcessExplicitAppUserModelID(AppUserModelId);
+            if (hr < 0)
+            {
+                App.Log($"[JumpList] Failed to register AUMID: HRESULT 0x{hr:X8}");
+            }
+            else
+            {
+                App.LogVerbose($"[JumpList] AUMID registered: {AppUserModelId}");
+            }
         }
         catch (Exception ex)
         {

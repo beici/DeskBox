@@ -42,7 +42,10 @@ public sealed partial class TodoItemViewModel : ObservableObject
         _colorMarker = TodoItem.NormalizeColorMarker(item.ColorMarker);
         item.ColorMarker = _colorMarker;
         _dueDate = item.DueDate;
-        _recurrence = TodoRecurrence.Normalize(item.Recurrence, item.DueDate);
+        // Clone like the Recurrence setter does: the VM must own its own
+        // instance so mutating the model elsewhere (undo snapshots, recurrence
+        // generation) cannot alias this item's schedule state.
+        _recurrence = TodoRecurrence.Normalize(item.Recurrence, item.DueDate)?.Clone();
         item.Recurrence = _recurrence;
         _completedAt = item.CompletedAt;
         _reminderOffsetMinutes = TodoReminderOptions.NormalizeOffsetMinutes(item.ReminderOffsetMinutes);

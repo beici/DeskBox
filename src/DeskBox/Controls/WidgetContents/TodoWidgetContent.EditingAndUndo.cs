@@ -214,6 +214,13 @@ public sealed partial class TodoWidgetContent
 
         if (e.Key == VirtualKey.Enter)
         {
+            // Enter confirms an IME candidate before it reaches us; submitting here would
+            // save the raw composition buffer as the task title.
+            if (TextCompositionTracker.IsComposing(TodoEditTextBox))
+            {
+                return;
+            }
+
             e.Handled = true;
             if (ShouldSubmitTodoEditor(e))
             {

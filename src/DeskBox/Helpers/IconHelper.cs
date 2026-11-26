@@ -88,7 +88,19 @@ public static class IconHelper
             ReleasedIconByteEntries > 0;
     }
 
-    private static readonly SemaphoreSlim s_thumbLoadSemaphore = new(2, 2);
+    // Matches ShellThumbnailProxy.MaximumBatchRequests: the proxy coalesces
+    // whatever is in flight into one batch process, so a lower cap silently
+    // shrinks every batch (a 2-cap turned an 8-item batch into 2 items and
+    // multiplied process spawns). Only the shell path holds this permit; its
+    // payloads are 256 px frames.
+    private static readonly SemaphoreSlim s_thumbLoadSemaphore = new(8, 8);
+
+    // The media path reads the whole source file into memory while holding a
+    // permit (File.ReadAllBytesAsync below), and ItemHydration fans out eight
+    // of these at once (IconHydrationBatchSize), so an eight-wide permit there
+    // would multiply the peak by eight (a 24 MP photo is ~192 MB). Keep that
+    // path at the old width; it is not part of the proxy batch.
+    private static readonly SemaphoreSlim s_mediaThumbLoadSemaphore = new(2, 2);
     private static readonly SemaphoreSlim s_shellIconLoadSemaphore = new(8, 8);
     private static readonly BoundedBackgroundWorkScheduler s_iconSourceScheduler =
         BoundedBackgroundWorkScheduler.SharedShell;
@@ -305,8 +317,10 @@ public static class IconHelper
             return await cachedTask;
         }
 
-        // Remove stale entry for the same path but different version
-        RemoveStaleThumbnailEntries(pathPrefix, cacheKey);
+        // Remove stale entry for the same path and decode width but a different
+        // version (R18-S10-01: the width must be part of the match, otherwise
+        // loading one path at 96px evicts its 192px entry and vice versa).
+        RemoveStaleThumbnailEntries(pathPrefix, cacheKey, decodePixelWidth);
 
         Task<BitmapImage?> task;
         bool createdTask = false;
@@ -346,14 +360,19 @@ public static class IconHelper
     }
 
     /// <summary>
-    /// Removes old cache entries for the same file path but different
-    /// modification-time version, preventing stale thumbnails from
-    /// accumulating when files are edited.
+    /// Removes old cache entries for the same file path and decode width but a
+    /// different modification-time version, preventing stale thumbnails from
+    /// accumulating when files are edited. The decode width is part of the
+    /// match on purpose: the same file is legitimately cached at several
+    /// widths, and evicting across widths would turn the cache into a
+    /// thrashing one-entry-per-path store.
     /// </summary>
     private static void RemoveStaleThumbnailEntries(
         string pathPrefix,
-        string currentKey)
+        string currentKey,
+        int decodePixelWidth)
     {
+        string decodeSuffix = $":decode={decodePixelWidth}";
         lock (s_thumbLock)
         {
             if (s_thumbCache.Count == 0)
@@ -365,7 +384,8 @@ public static class IconHelper
             foreach (var key in s_thumbCache.Keys)
             {
                 if (!key.Equals(currentKey, StringComparison.OrdinalIgnoreCase) &&
-                    key.StartsWith(pathPrefix, StringComparison.OrdinalIgnoreCase))
+                    key.StartsWith(pathPrefix, StringComparison.OrdinalIgnoreCase) &&
+                    key.EndsWith(decodeSuffix, StringComparison.OrdinalIgnoreCase))
                 {
                     staleKeys.Add(key);
                 }
@@ -407,7 +427,7 @@ public static class IconHelper
         string path,
         int decodePixelWidth)
     {
-        await s_thumbLoadSemaphore.WaitAsync();
+        await s_mediaThumbLoadSemaphore.WaitAsync();
         try
         {
             bool isVideo = IsVideoFile(path);
@@ -470,7 +490,7 @@ public static class IconHelper
         }
         finally
         {
-            s_thumbLoadSemaphore.Release();
+            s_mediaThumbLoadSemaphore.Release();
         }
     }
 
@@ -1901,7 +1921,9 @@ public static class IconHelper
 
         if (dispatcher.HasThreadAccess)
         {
-            return CreateBitmapImageOnUiThreadAsync(bytes, decodePixelWidth);
+            // Same contract as the enqueued path below: a decode failure
+            // resolves to null instead of faulting the caller's await.
+            return CreateBitmapImageOnUiThreadSafeAsync(bytes, decodePixelWidth);
         }
 
         var tcs = new TaskCompletionSource<BitmapImage?>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1922,6 +1944,19 @@ public static class IconHelper
         }
 
         return tcs.Task;
+    }
+
+    private static async Task<BitmapImage?> CreateBitmapImageOnUiThreadSafeAsync(byte[] bytes, int decodePixelWidth)
+    {
+        try
+        {
+            return await CreateBitmapImageOnUiThreadAsync(bytes, decodePixelWidth);
+        }
+        catch (Exception ex)
+        {
+            App.Log($"[IconHelper] UI thread set source failed: {ex.Message}");
+            return null;
+        }
     }
 
     private static async Task<BitmapImage?> CreateBitmapImageOnUiThreadAsync(byte[] bytes, int decodePixelWidth = 0)

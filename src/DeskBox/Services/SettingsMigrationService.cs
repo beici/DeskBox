@@ -134,6 +134,18 @@ public sealed class SettingsMigrationPipeline
             App.Log($"[SettingsMigration] Applied migration from version {migration.FromVersion} to {version}");
         }
 
+        // A registered chain with a hole stops the loop without running a step
+        // (every migration's FromVersion misses the current version). Nothing
+        // about the data is wrong, but the stall is otherwise silent: the app
+        // keeps running on the old schema and retries the same no-op forever.
+        if (!anyApplied && version < CurrentSchemaVersion)
+        {
+            App.Log(
+                $"[SettingsMigration] No migration starts at schema version {version}; " +
+                $"the registered chain has a gap (target {CurrentSchemaVersion}). " +
+                "Settings stay at this version until the chain is fixed.");
+        }
+
         // Record the checkpoint the chain actually reached. A partial run
         // keeps the last successful version so the failed step retries next
         // launch; only a full pass reaches CurrentSchemaVersion.
@@ -391,10 +403,14 @@ internal sealed class Migration_11_To_12 : ISettingsMigration
     {
         settings.WidgetGroups ??= [];
         settings.WidgetTopologyLayouts ??= [];
+        // R21-S7-01: a v11 file with an explicit "widgets": null used to throw
+        // here (the other two collections were guarded, this one was not) and
+        // pinned the whole migration chain at v11 forever.
+        List<WidgetConfig> widgets = settings.Widgets ??= [];
 
         // 1. Infer homes: standalone widgets and group surfaces first, then
         // mirror into group members.
-        foreach (WidgetConfig widget in settings.Widgets)
+        foreach (WidgetConfig widget in widgets)
         {
             if (widget.ScreenBindingMode == WidgetScreenBindingMode.FollowPrimary)
             {
@@ -431,22 +447,47 @@ internal sealed class Migration_11_To_12 : ISettingsMigration
 
             // Group profile entries are keyed by the group surface id, not
             // member ids — try both, surface id first.
+            // R21-V7-01: the model's `= []` initializer does not survive an
+            // explicit JSON null, and the load-time normalize that repairs it
+            // runs after this pipeline.
+            group.MemberIds ??= [];
+            string? representativeId = group.MemberIds.FirstOrDefault();
             string? inferred = InferHomeFromProfiles(settings, group.SurfaceId) ??
-                (group.MemberIds.FirstOrDefault() is { } representativeId
-                    ? InferHomeFromProfiles(settings, representativeId)
-                    : null);
+                (representativeId is null ? null : InferHomeFromProfiles(settings, representativeId)) ??
+                NonDegenerateId(group.PositionMonitorStableId);
+
+            // R16-M1-01: a standalone widget also falls back to its own
+            // PositionMonitorStableId, but the group path stopped at profile
+            // lookups. A group created after the last topology snapshot has no
+            // profile entry, so it stayed Unbound and the mirror loop below then
+            // wiped the home its members had just inferred for themselves. Adopt
+            // the representative member's resolved home as the last resort.
+            if (inferred is null && representativeId is not null &&
+                widgets.FirstOrDefault(widget =>
+                    string.Equals(widget.Id, representativeId, StringComparison.Ordinal)) is { } representative &&
+                representative.ScreenBindingMode == WidgetScreenBindingMode.Pinned)
+            {
+                inferred = NonDegenerateId(representative.BoundScreenId);
+            }
+
             if (inferred is not null)
             {
                 group.ScreenBindingMode = WidgetScreenBindingMode.Pinned;
                 group.BoundScreenId = inferred;
             }
+            else
+            {
+                group.ScreenBindingMode = WidgetScreenBindingMode.Unbound;
+                group.BoundScreenId = null;
+            }
         }
 
         foreach (WidgetGroupConfig group in settings.WidgetGroups)
         {
+            group.MemberIds ??= [];
             foreach (string memberId in group.MemberIds)
             {
-                if (settings.Widgets.FirstOrDefault(widget =>
+                if (widgets.FirstOrDefault(widget =>
                         string.Equals(widget.Id, memberId, StringComparison.Ordinal)) is { } member)
                 {
                     member.ScreenBindingMode = group.ScreenBindingMode;
@@ -467,6 +508,8 @@ internal sealed class Migration_11_To_12 : ISettingsMigration
         // 2. Profile entry authority + 3. capsule field sync.
         foreach (WidgetTopologyLayoutProfile profile in settings.WidgetTopologyLayouts.Values)
         {
+            // R21-V7-01: same explicit-null gap as MemberIds above.
+            profile.Surfaces ??= [];
             foreach ((string surfaceId, WidgetSurfaceLayoutProfile entry) in profile.Surfaces)
             {
                 string? home = HomeOfSurface(settings, surfaceId);
@@ -597,6 +640,11 @@ internal sealed class Migration_12_To_13 : ISettingsMigration
 
     public void Migrate(AppSettings settings)
     {
+        // R16-M1-04: WidgetTopologyLayouts has a setter, so an explicit JSON null
+        // survives deserialization; a file that starts at v12 never passes through
+        // the 11->12 guard above, and the bare Count below used to throw and pin
+        // the whole chain at v12 forever.
+        settings.WidgetTopologyLayouts ??= [];
         if (settings.WidgetTopologyLayouts.Count == 0)
         {
             return;
@@ -825,7 +873,15 @@ internal sealed class Migration_9_To_10 : ISettingsMigration
         store.Update(target => ApplyLegacyFields(target, settings));
         // The chain runs on pool threads, so blocking here cannot deadlock on
         // the caller's synchronization context.
-        store.WaitForPendingPersist();
+        // R21-S7-02: a failed write must NOT advance the checkpoint - the
+        // pipeline catches a migration exception, leaves the graph untouched
+        // and retries on the next start, which is exactly the durable-checkpoint
+        // contract this step claims.
+        if (!store.WaitForPendingPersist())
+        {
+            throw new IOException(
+                "Music settings could not be written; the 9->10 migration checkpoint stays at v9 so it can retry.");
+        }
     }
 
     private static void ApplyLegacyFields(MusicWidgetSettings target, AppSettings settings)

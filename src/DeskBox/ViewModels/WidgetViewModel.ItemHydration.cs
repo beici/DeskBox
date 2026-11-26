@@ -161,7 +161,7 @@ public partial class WidgetViewModel
         }
 
         long afterEnumerateMs = loadStopwatch.ElapsedMilliseconds;
-        ApplyPersistedAddedTimes(items);
+        ApplyPersistedAddedTimes(items, folderPath);
         cancellationToken.ThrowIfCancellationRequested();
         beforeItemsReplaced?.Invoke();
         long afterAddedMs = loadStopwatch.ElapsedMilliseconds;
@@ -287,10 +287,13 @@ public partial class WidgetViewModel
             return;
         }
 
+        // One membership snapshot per pass: Contains on the live collection is a
+        // linear scan, and this predicate runs once per candidate.
+        var liveItems = new HashSet<WidgetItem>(Items);
         List<WidgetItem> targets = items
             .Where(item => item is not null &&
                 !string.IsNullOrWhiteSpace(item.Path) &&
-                Items.Contains(item))
+                liveItems.Contains(item))
             .Distinct()
             .ToList();
         if (targets.Count == 0)
@@ -526,10 +529,14 @@ public partial class WidgetViewModel
                 return;
             }
 
+            // Rebuilt per batch: the collection can change across the awaits
+            // below, and a snapshot keeps the membership check off the linear
+            // Contains path that made this pass quadratic in item count.
+            var liveItems = new HashSet<WidgetItem>(Items);
             var batch = items
                 .Skip(start)
                 .Take(IconHydrationBatchSize)
-                .Where(item => Items.Contains(item) && !string.IsNullOrWhiteSpace(item.Path))
+                .Where(item => liveItems.Contains(item) && !string.IsNullOrWhiteSpace(item.Path))
                 .Select(item => HydrateIconAsync(
                     item,
                     generation,
@@ -539,6 +546,9 @@ public partial class WidgetViewModel
             var results = await Task.WhenAll(batch);
             await WaitForCompactTransitionHydrationPauseAsync(generation, cancellationToken);
 
+            // The results arrived after two awaits; refresh the snapshot so the
+            // apply guard still reflects the items that are live right now.
+            liveItems = new HashSet<WidgetItem>(Items);
             foreach (var (item, icon) in results)
             {
                 if (item is null)
@@ -547,7 +557,7 @@ public partial class WidgetViewModel
                 }
 
                 if (generation != Volatile.Read(ref _itemHydrationGeneration) ||
-                    !Items.Contains(item))
+                    !liveItems.Contains(item))
                 {
                     return;
                 }
@@ -646,17 +656,33 @@ public partial class WidgetViewModel
             .ToList();
         int processed = 0;
 
+        // One membership snapshot for the whole folder pass, refreshed only when
+        // the item count changes: a linear Contains per folder made this loop
+        // quadratic on a directory that holds many folders.
+        int liveCount = Items.Count;
+        var liveItems = new HashSet<WidgetItem>(Items);
         foreach (var item in folders)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            if (Items.Count != liveCount)
+            {
+                liveItems = new HashSet<WidgetItem>(Items);
+                liveCount = Items.Count;
+            }
+
             if (generation != Volatile.Read(ref _itemHydrationGeneration) ||
-                !Items.Contains(item) ||
-                !Directory.Exists(item.Path))
+                !liveItems.Contains(item))
             {
                 return;
             }
 
             string path = item.Path;
+            // Existence is validated off the UI thread: CountVisibleChildrenAsync
+            // resolves the path on the thread pool and throws
+            // DirectoryNotFoundException, which the handler below turns into a
+            // retryable "unavailable" state. Probing Directory.Exists here ran one
+            // synchronous round trip per folder on the dispatcher (and aborted the
+            // whole pass on the first missing folder, starving the rest).
             try
             {
                 int count = await _fileService
@@ -714,10 +740,11 @@ public partial class WidgetViewModel
                 return;
             }
 
+            var liveItems = new HashSet<WidgetItem>(Items);
             var batch = shortcuts
                 .Skip(start)
                 .Take(ShortcutTargetHydrationBatchSize)
-                .Where(item => Items.Contains(item) && !string.IsNullOrWhiteSpace(item.Path))
+                .Where(item => liveItems.Contains(item) && !string.IsNullOrWhiteSpace(item.Path))
                 .Select(async item =>
                 {
                     string expectedPath = item.Path;
@@ -760,10 +787,11 @@ public partial class WidgetViewModel
                 return;
             }
 
+            var liveItems = new HashSet<WidgetItem>(Items);
             var batch = items
                 .Skip(start)
                 .Take(ShellKindHydrationBatchSize)
-                .Where(item => Items.Contains(item) && !string.IsNullOrWhiteSpace(item.Path))
+                .Where(item => liveItems.Contains(item) && !string.IsNullOrWhiteSpace(item.Path))
                 .Select(async item =>
                 {
                     string expectedPath = item.Path;

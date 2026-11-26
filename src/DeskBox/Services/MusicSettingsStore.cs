@@ -41,6 +41,7 @@ public sealed class MusicSettingsStore
         internal readonly object SyncRoot = new();
         internal MusicWidgetSettings? Cached;
         internal Task WriteChain = Task.CompletedTask;
+        internal volatile bool PersistFailed;
     }
 
     private static readonly object s_statesLock = new();
@@ -49,6 +50,14 @@ public sealed class MusicSettingsStore
 
     private readonly SharedState _state;
     private readonly string _storePath;
+
+    // Aggregate of every live instance's chain tail (the settings page, each
+    // music widget view model, and migration temporaries each own an
+    // instance). Shutdown's settings-flush step drains this so no music
+    // write is lost regardless of which instance issued it. WhenAll never
+    // faults because individual links never do.
+    private static readonly object s_globalChainLock = new();
+    private static Task s_globalWriteChain = Task.CompletedTask;
 
     public MusicSettingsStore()
         : this(Path.Combine(
@@ -122,7 +131,7 @@ public sealed class MusicSettingsStore
             MusicWidgetSettings snapshot = Clone(_state.Cached);
 
             Task predecessor = _state.WriteChain;
-            _state.WriteChain = Task.Run(async () =>
+            Task link = Task.Run(async () =>
             {
                 try
                 {
@@ -137,6 +146,8 @@ public sealed class MusicSettingsStore
                     App.Log($"[MusicSettingsStore] Persist chain failed: {ex.Message}");
                 }
             });
+            _state.WriteChain = link;
+            TrackGlobalLink(link);
         }
     }
 
@@ -145,9 +156,11 @@ public sealed class MusicSettingsStore
     /// on pool threads (Task.Run), so a caller on any thread — including the
     /// UI thread during the synchronous migration step — waits without
     /// deadlock. The chain never faults (failures are logged by the links),
-    /// so this rethrows nothing.
+    /// so this rethrows nothing; it returns <see langword="false"/> when any
+    /// queued write failed, so a caller that gates a durable checkpoint on the
+    /// write can refuse to advance (R21-S7-02).
     /// </summary>
-    internal void WaitForPendingPersist()
+    internal bool WaitForPendingPersist()
     {
         Task chain;
         lock (_state.SyncRoot)
@@ -156,6 +169,33 @@ public sealed class MusicSettingsStore
         }
 
         chain.GetAwaiter().GetResult();
+        return !_state.PersistFailed;
+    }
+
+    /// <summary>
+    /// Blocks until every write enqueued by every live store instance has
+    /// finished. Called from the shutdown settings-flush step (R2 ⑨-2), which
+    /// previously drained Pomodoro/Screenshot/SearchHistory but missed the
+    /// music store's instance chains. Pool-thread links, so any caller waits
+    /// without deadlock.
+    /// </summary>
+    internal static void WaitForAllPendingPersists()
+    {
+        Task chain;
+        lock (s_globalChainLock)
+        {
+            chain = s_globalWriteChain;
+        }
+
+        chain.GetAwaiter().GetResult();
+    }
+
+    private static void TrackGlobalLink(Task link)
+    {
+        lock (s_globalChainLock)
+        {
+            s_globalWriteChain = Task.WhenAll(s_globalWriteChain, link);
+        }
     }
 
     public async Task SaveAsync(MusicWidgetSettings settings)
@@ -185,6 +225,7 @@ public sealed class MusicSettingsStore
                     App.Log($"[MusicSettingsStore] Persist chain failed: {ex.Message}");
                 }
             });
+            TrackGlobalLink(link);
         }
 
         await link;
@@ -197,10 +238,16 @@ public sealed class MusicSettingsStore
             await ResilientJsonStore.SaveAsync(
                 _storePath,
                 JsonSerializer.Serialize(snapshot, MusicSettingsJsonContext.Default.Settings));
+            _state.PersistFailed = false;
         }
         catch (Exception ex)
         {
+            // Logged then rethrown so the failure reaches the chain link's
+            // own guard; anything the link runs after this write must only
+            // happen for a snapshot that actually reached the disk.
+            _state.PersistFailed = true;
             App.Log($"[MusicSettingsStore] Failed to persist '{_storePath}': {ex.Message}");
+            throw;
         }
     }
 

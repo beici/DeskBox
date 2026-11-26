@@ -199,7 +199,12 @@ public sealed class QuickCaptureStore
     private static QuickCaptureStoreData Normalize(QuickCaptureStoreData? data)
     {
         data ??= new QuickCaptureStoreData();
-        data.Version = CurrentVersion;
+        // R21-S8-02: never write the store version back down. A cloud restore
+        // from a newer build (or a downgrade) used to rewrite Version to the
+        // running build's value, which silently dropped the newer fields and
+        // made a later upgrade unable to re-migrate. Same rule as
+        // TodoWidgetStore.Normalize (Math.Max with the current version).
+        data.Version = Math.Max(CurrentVersion, data.Version);
         data.Items ??= [];
         data.RecentItems ??= [];
 

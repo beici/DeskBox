@@ -285,6 +285,18 @@ internal sealed class QuiescenceWorkingSetTrimTracker
     }
 
     /// <summary>
+    /// Releases an episode trim decision that was armed by <see cref="Observe"/>
+    /// but never committed — the caller's pre-trim recheck vetoed it or the
+    /// trim itself failed. The episode's free pass stays available; without
+    /// this the stale in-flight flag lets an unrelated later CommitTrim
+    /// consume the next episode's pass.
+    /// </summary>
+    internal void AbandonPendingEpisodeTrim()
+    {
+        _episodeTrimInFlight = false;
+    }
+
+    /// <summary>
     /// Whether any trim path committed within <paramref name="interval"/>.
     /// Other trim callers use this to skip redundant back-to-back trims.
     /// </summary>

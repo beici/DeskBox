@@ -1,4 +1,4 @@
-﻿﻿// Copyright (c) DeskBox. All rights reserved.
+// Copyright (c) DeskBox. All rights reserved.
 
 using DeskBox.Models;
 using DeskBox.Helpers;
@@ -175,7 +175,19 @@ public sealed partial class WidgetManager
                 QueueTrayRaiseTopMostConfirmation(shownWindows);
             }
             SaveBatchVisibilityState();
-            await _trayBatchAnimationDriver.WaitForIdleAsync();
+            try
+            {
+                await _trayBatchAnimationDriver.WaitForIdleAsync();
+            }
+            catch (Exception ex)
+            {
+                // A failed final-frame commit completes the idle task with
+                // an exception; the band recheck below still runs — the
+                // raise itself has already been fully staged, and the
+                // recheck's own guards drop it when the band is unhealthy.
+                App.Log($"[TrayBatch] Raise idle wait failed: {ex}");
+            }
+
             if (!WidgetLayerService.UsesQuickRevealMode() &&
                 shownWindows.Count > 0)
             {
@@ -198,6 +210,7 @@ public sealed partial class WidgetManager
         finally
         {
             _isTogglingWidgetsDesktopLayer = false;
+            ResumePendingIdleWidgetZOrderNormalization();
         }
     }
 
@@ -421,13 +434,23 @@ public sealed partial class WidgetManager
     private async Task RestoreInteractionBackdropsWhenIdleAsync(
         IReadOnlyList<IDesktopWidgetWindow> windows)
     {
+        Task idleTask = _trayBatchAnimationDriver.WaitForIdleAsync();
         try
         {
-            await _trayBatchAnimationDriver.WaitForIdleAsync();
+            await idleTask;
         }
         catch (Exception ex)
         {
             App.Log($"[TrayBatch] Backdrop restore idle wait failed: {ex}");
+        }
+
+        // R8 B14 (round-2 P3-03): if a newer batch (quick hide→raise toggle)
+        // already replaced ours, this waiter would restore windows the new
+        // batch has just simplified for its own slide — the new batch's own
+        // waiter performs the restore instead.
+        if (!ReferenceEquals(idleTask, _trayBatchAnimationDriver.CurrentIdleTask))
+        {
+            return;
         }
 
         foreach (var window in windows)

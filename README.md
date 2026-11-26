@@ -6,18 +6,32 @@ English | [简体中文](README.zh-CN.md)
 
 > External pull requests are not being merged at this time — bug reports, ideas, and discussions are very welcome via Issues / Discussions. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
-[![CI](https://github.com/Tianyu199509/DeskBox/actions/workflows/ci.yml/badge.svg)](https://github.com/Tianyu199509/DeskBox/actions/workflows/ci.yml)
-[![Release 1.5.9](https://img.shields.io/badge/release-1.5.9-2563EB.svg)](https://github.com/Tianyu199509/DeskBox/releases/tag/v1.5.9)
+[![CI](https://github.com/beici/DeskBox/actions/workflows/ci.yml/badge.svg)](https://github.com/beici/DeskBox/actions/workflows/ci.yml)
+[![Release 1.5.9](https://img.shields.io/badge/release-1.5.9-2563EB.svg)](https://github.com/beici/DeskBox/releases/tag/v1.5.9)
 [![Windows 10/11](https://img.shields.io/badge/Windows-10%2F11-0078D4.svg)](#system-requirements)
 [![x64 and ARM64](https://img.shields.io/badge/architecture-x64%20%7C%20ARM64-5C2D91.svg)](#download)
 [![License: GPL v3](https://img.shields.io/badge/license-GPLv3-blue.svg)](LICENSE)
-[![GitHub stars](https://img.shields.io/github/stars/Tianyu199509/DeskBox?style=flat&color=yellow)](https://github.com/Tianyu199509/DeskBox/stargazers)
-[![Downloads](https://img.shields.io/github/downloads/Tianyu199509/DeskBox/total?style=flat&color=brightgreen)](https://github.com/Tianyu199509/DeskBox/releases)
-<a href="https://hellogithub.com/repository/Tianyu199509/DeskBox" target="_blank"><img src="https://api.hellogithub.com/v1/widgets/recommend.svg?rid=f0cae3cb81f3496b9b6ead91194dc6f8&claim_uid=x4er8iQsXYT3aMN&theme=small" alt="Featured｜HelloGitHub" /></a>
+[![GitHub stars](https://img.shields.io/github/stars/beici/DeskBox?style=flat&color=yellow)](https://github.com/beici/DeskBox/stargazers)
+[![Downloads](https://img.shields.io/github/downloads/beici/DeskBox/total?style=flat&color=brightgreen)](https://github.com/beici/DeskBox/releases)
 
 ![DeskBox Windows desktop organizer with file, todo, search, weather, and music widgets](docs/images/brand/readme-hero-1-3-7-dark-en.png)
 
 DeskBox organizes desktop files, maps existing folders, and keeps everyday tools close without replacing Explorer or changing how your files work. Its real-folder-backed widgets make it a modern open-source alternative to tools such as Stardock Fences, while Glance, todos, quick notes, search, weather, and music controls remain useful extras rather than the product's core promise.
+
+## Enhancements in this fork
+
+This repository extends [Tianyu199509/DeskBox](https://github.com/Tianyu199509/DeskBox) and keeps the upstream version number, **1.5.9**. The comparison below is against the **upstream v1.5.9 tag**. Existing upstream file organization, Quick Capture, todos, weather, and music features remain available.
+
+| Type | Changes |
+| --- | --- |
+| Added | **Pomodoro widget** with focus, short and long breaks, start/pause/reset/skip, configurable rounds and reminders, theme-aware and high-contrast presentation. Hidden widgets suspend frequent visual updates and resynchronize with elapsed time when shown. |
+| Added | **Screenshot capture and annotation** through `Ctrl+Alt+S`: region, window, work area and full screen selection; rectangles, ellipses, lines, arrows, pencil, marker, text, mosaic, blur and eraser; clipboard copy, PNG export, color picking, undo/redo and pinned images. Failed window-surface capture falls back to cropping the frozen screen. |
+| Improved | **Capsule rendering and window order**: repair adjacent-window shadows dimming titles/icons after native activation or collapse, accidental topmost promotion, and brief backdrop flashes while preserving other applications' order and active interactions. |
+| Improved | **Animation and large folders**: display-aware frame pacing, fewer redundant layout/backdrop updates, incremental list reconciliation, and viewport-based render-window growth. |
+| Improved | **Images and widget interactions**: thumbnail disk caching, refreshed background/title-image caches, Fluent weather icons, screenshot selection and shortcuts, Pomodoro appearance, and fewer redundant updates in hidden widgets. |
+| Fixed | **Persistence and system integration**: backup cancellation, restore-path handling and settings consistency; drag/drop, shortcut and archive handling; tray-menu compatibility; upgrade and uninstall path validation. |
+
+New interface resources cover all 13 existing languages. See the [fork release notes](docs/releases/v1.5.9.md) for scope and validation limits and the [capsule troubleshooting guide](docs/quality/capsule-title-shadow-20261109.md) for reproduction steps, root causes and regression checks.
 
 ## Mica and Acrylic on the desktop
 
@@ -41,16 +55,16 @@ All thirteen selectable languages share the same resource-key and formatting-pla
 
 ## Download
 
-DeskBox 1.5.9 is prepared for release. The [GitHub Releases](https://github.com/Tianyu199509/DeskBox/releases/tag/v1.5.9) download links below will become available after publication.
+The built-in updater intentionally continues to follow upstream releases; use this repository’s Releases page for this fork’s packages.
 
-- [DeskBox 1.5.9 for x64](https://github.com/Tianyu199509/DeskBox/releases/download/v1.5.9/DeskBox_Setup_1.5.9_x64.exe), recommended for most Intel and AMD PCs.
-- [DeskBox 1.5.9 for ARM64](https://github.com/Tianyu199509/DeskBox/releases/download/v1.5.9/DeskBox_Setup_1.5.9_arm64.exe), recommended for Snapdragon, Surface Pro X, and other Windows on ARM PCs.
+Download this fork's **1.5.9 x64** build from [beici/DeskBox Releases](https://github.com/beici/DeskBox/releases/tag/v1.5.9).
 
-Both packages are Full Native AOT builds with the matching private Windows App Runtime 2.5.1, so they can install offline without downloading a separate .NET 10 or Windows App Runtime package.
+- [x64 installer for Intel / AMD PCs](https://github.com/beici/DeskBox/releases/download/v1.5.9/DeskBox_Setup_1.5.9_x64.exe)
+- [SHA-256 checksum](https://github.com/beici/DeskBox/releases/download/v1.5.9/DeskBox_Setup_1.5.9_x64.exe.sha256)
 
-Every release publishes a matching `.sha256` sidecar for each installer. Code signing is integrated via SignPath: starting with the first release published after the production certificate is issued, installers are signed by the SignPath Foundation; until then, verify the hash before running an installer. See the [code signing policy](docs/code-signing.md) for details.
+The installer contains the Native AOT app and its private Windows App Runtime, allowing offline installation. Source supports ARM64, but this fork release provides only an x64 installer. This package is unsigned; upstream signing arrangements do not apply to this fork. Verify the matching SHA-256 checksum after downloading.
 
-> DeskBox itself installs for the current user by default.
+New installations recommend Program Files and also support a current-user installation. Upgrades retain their existing scope and location.
 
 ## Features
 
@@ -296,7 +310,7 @@ docs\releases               release copy and test checklists
 
 ## Feedback and localization
 
-DeskBox is currently developed and maintained by a solo developer. External pull requests are not being accepted at this stage so the project can keep a consistent architecture and clear copyright boundaries, but bug reports, feature requests, translations, and UI/UX feedback are welcome through [GitHub Issues](https://github.com/Tianyu199509/DeskBox/issues).
+DeskBox is currently developed and maintained by a solo developer. External pull requests are not being accepted at this stage so the project can keep a consistent architecture and clear copyright boundaries, but bug reports, feature requests, translations, and UI/UX feedback are welcome through [GitHub Issues](https://github.com/beici/DeskBox/issues).
 
 Special thanks to [@magisph](https://github.com/magisph) for the Brazilian Portuguese localization.
 
@@ -305,7 +319,7 @@ You can also visit [deskbox.fun](https://deskbox.fun) or use the contact informa
 ## Author and license
 
 - Developer: Tianyu Zhu
-- Repository: <https://github.com/Tianyu199509/DeskBox>
+- Repository: <https://github.com/beici/DeskBox>
 - License: [GPL-3.0-only](LICENSE)
 
 Earlier DeskBox versions already published under the MIT License remain available under that license. The change is not retroactive.

@@ -14,8 +14,16 @@ public sealed partial class App
     private int _screenshotWindowOpen;
     private ScreenshotSettingsStore? _screenshotSettingsStore;
     private ScreenshotHotkeyService? _screenshotHotkeyService;
+    private readonly List<ScreenshotPinWindow> _screenshotPins = [];
 
     internal ScreenshotHotkeyService? ScreenshotHotkeyService => _screenshotHotkeyService;
+
+    /// <summary>
+    /// Pinned screenshots outlive the capture overlay, so the app has to hold
+    /// the reference: a WinUI <see cref="Microsoft.UI.Xaml.Window"/> nothing
+    /// references can be collected while its native window is still on screen.
+    /// </summary>
+    internal List<ScreenshotPinWindow> ScreenshotPins => _screenshotPins;
 
     internal async Task ShowScreenshotCaptureAsync()
     {
@@ -38,8 +46,14 @@ public sealed partial class App
         }
         catch (Exception ex)
         {
-            // The window is discarded, so any Closed subscription on it is
-            // moot; the important part is releasing the singleton gate.
+            try
+            {
+                window?.Close();
+            }
+            catch (Exception closeError)
+            {
+                Log($"[Screenshot] Failed capture window cleanup: {closeError}");
+            }
             Volatile.Write(ref _screenshotWindowOpen, 0);
             Log($"[Screenshot] Capture window failed to open: {ex}");
         }
@@ -98,5 +112,18 @@ public sealed partial class App
         ScreenshotSettingsStore.Changed -= RefreshScreenshotHotkeyRegistration;
         _screenshotHotkeyService?.Dispose();
         _screenshotHotkeyService = null;
+        foreach (ScreenshotPinWindow pin in _screenshotPins.ToArray())
+        {
+            try
+            {
+                pin.Close();
+            }
+            catch (Exception ex)
+            {
+                Log($"[Screenshot] Pin close during shutdown failed: {ex}");
+            }
+        }
+
+        _screenshotPins.Clear();
     }
 }

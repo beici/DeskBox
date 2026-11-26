@@ -90,7 +90,10 @@ public sealed class ArchitectureContractTests
             // 1.5.8 adds Services/SearchSettingsCoordinator.cs (constructed by
             // App.xaml.cs) and Services/SettingsSearchChannelPolicy.cs (read by
             // SettingsWindow.Navigation.cs).
-            ["Search"] = 23,
+            // R06-A1-02 adds Controls/SearchResultRowControl.Automation.cs: the UI
+            // Automation peer lives in its own partial so the row code-behind stays
+            // focused on pointer/keyboard visuals.
+            ["Search"] = 24,
             // The 1.5.0 merge added the record-colors trio: the settings store
             // (Services), the shared editor (re-homed into WidgetContents) and
             // the host settings code-behind. Net +3 over the frozen 22.

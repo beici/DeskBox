@@ -94,7 +94,12 @@ public sealed class StackPopoverMenuBandContractTests
             source,
             StringComparison.Ordinal);
         Assert.Contains(
-            "flyout.ShowAt(placementTarget, getPosition(placementTarget));",
+            "Windows.Foundation.Point menuPosition = getPosition(placementTarget);",
+            source,
+            StringComparison.Ordinal);
+
+        Assert.Contains(
+            "flyout.ShowAt(placementTarget, menuPosition);",
             source,
             StringComparison.Ordinal);
 

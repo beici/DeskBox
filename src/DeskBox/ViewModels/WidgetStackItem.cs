@@ -39,10 +39,14 @@ public sealed partial class WidgetStackItem : WidgetItem
 
     public string CollapseText => _collapseText;
 
+    // Preview slots may be evaluated while the group is tearing down and
+    // Members is empty; the bindings tolerate a null intermediate, so the
+    // getters guard instead of indexing into an empty list.
     public WidgetItem? PreviewOne => Members.Count > 0 ? Members[0] : null;
 
     public WidgetItem? PreviewTwo => Members.Count > 0
-        ? Members[Math.Min(1, Members.Count - 1)] : null;
+        ? Members[Math.Min(1, Members.Count - 1)]
+        : null;
 
     public WidgetItem? PreviewThree => Members.Count > 2 ? Members[2] : null;
 

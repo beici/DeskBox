@@ -168,11 +168,21 @@ internal sealed class WebDavBackupTransport : ICloudBackupTransport
     /// </summary>
     private Uri ResolveUri(string remotePath)
     {
-        string escaped = string.Join(
-            '/',
-            remotePath
-                .Split('/', StringSplitOptions.RemoveEmptyEntries)
-                .Select(Uri.EscapeDataString));
+        string[] segments = remotePath.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        foreach (string segment in segments)
+        {
+            // R20-S1-04: a dot segment resolves against the base URI and escapes
+            // the configured directory, so a retention delete (or an upload)
+            // could target a path outside the folder the user configured.
+            if (segment is "." or "..")
+            {
+                throw new ArgumentException(
+                    $"The remote path '{remotePath}' contains a relative segment.",
+                    nameof(remotePath));
+            }
+        }
+
+        string escaped = string.Join('/', segments.Select(Uri.EscapeDataString));
         Uri baseUri = _options.ServerUri;
         if (!baseUri.AbsolutePath.EndsWith('/'))
         {

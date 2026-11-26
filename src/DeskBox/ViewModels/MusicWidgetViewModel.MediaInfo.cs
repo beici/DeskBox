@@ -91,6 +91,10 @@ public sealed partial class MusicWidgetViewModel
         SourceDisplayName = info.SourceDisplayName;
         PlaybackState = info.PlaybackState;
         Position = info.Position;
+        // Must precede the Duration assignment: its setter re-evaluates
+        // CanSeek from _sessionCanSeek, which would otherwise still hold
+        // the previous session's capability.
+        _sessionCanSeek = info.CanSeek;
         Duration = info.Duration;
         _lastSyncedPosition = info.Position;
         _lastPositionSyncAt = DateTimeOffset.UtcNow;

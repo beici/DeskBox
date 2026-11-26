@@ -580,7 +580,10 @@ public sealed partial class WidgetManager
         return await ShowWidgetAsync(widgetId, reveal: true, autoRestoreOnReveal: false);
     }
 
-    public Task RemoveGlanceWidgetAsync(string widgetId) => RemoveWidgetAsync(widgetId);
+    // R20-V5-01: the persist result is intentionally dropped here - the Glance
+    // surface only needs the removal to run; user-visible feedback lives on the
+    // widget-window close path.
+    public async Task RemoveGlanceWidgetAsync(string widgetId) => await RemoveWidgetAsync(widgetId);
 
     private string GetUniqueGlanceWidgetName()
     {

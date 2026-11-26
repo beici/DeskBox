@@ -20,6 +20,44 @@ public static class WidgetLayerService
     private static IntPtr s_cachedDesktopIconView;
     private static bool s_startupDesktopLayerAttachmentDeferred;
 
+    // Coalescing window for the backdrop-sample invalidation that follows a real
+    // move. A group restore moves twelve windows in a few milliseconds; one
+    // invalidation pass after the burst is enough, and the pass itself is one
+    // SetWindowPos per window.
+    private const long BackdropInvalidationCoalesceMilliseconds = 250;
+    private static long s_lastBackdropInvalidationTicks;
+
+    /// <summary>
+    /// Registered by <see cref="WidgetManager"/> so this layer can ask for a
+    /// backdrop refresh without reaching for the application singleton: the
+    /// layer owns the Win32 funnels that really move windows, but only the
+    /// manager knows which windows those are.
+    /// </summary>
+    internal static Action? BackdropSampleInvalidationRequested { get; set; }
+
+    /// <summary>
+    /// Invalidates the acrylic backdrop sample of every widget window after a
+    /// Z-order or owner transaction really moved them.
+    ///
+    /// DWM freezes the backdrop sample of a window that sits inside a move
+    /// transaction and keeps the frozen sample until something forces a frame,
+    /// which is why capsules come back from Show Desktop with a darker backdrop
+    /// until the first hover. Every funnel that really moves windows reports
+    /// here; a burst is coalesced into a single invalidation pass.
+    /// </summary>
+    private static void InvalidateBackdropSampleAfterMove()
+    {
+        long now = Environment.TickCount64;
+        long last = Interlocked.Read(ref s_lastBackdropInvalidationTicks);
+        if (now - last < BackdropInvalidationCoalesceMilliseconds ||
+            Interlocked.CompareExchange(ref s_lastBackdropInvalidationTicks, now, last) != last)
+        {
+            return;
+        }
+
+        BackdropSampleInvalidationRequested?.Invoke();
+    }
+
     internal static void BeginStartupDesktopLayerAttachmentDeferral()
     {
         Volatile.Write(ref s_startupDesktopLayerAttachmentDeferred, true);
@@ -605,7 +643,7 @@ public static class WidgetLayerService
                     DesktopLayerBeddingWindowKind.ForeignAppWindow &&
                 !WidgetManager.IsTaskbarWindow(current))
             {
-                return current;
+                return Win32Helper.ResolvePeerZOrderAnchor(windowHandle, current);
             }
 
             current = Win32Helper.GetWindow(current, Win32Helper.GW_HWNDPREV);
@@ -883,21 +921,24 @@ public static class WidgetLayerService
             return;
         }
 
+        // (Literal call kept: pinned by WidgetZOrderRestoreContractTests
+        // GroupRaise_TrailingActivationSkipsWhenBandOwnsForeground, which also
+        // requires this to stay behind the foreground-ownership skip above.)
         Win32Helper.SetForegroundWindow(activeHandle);
     }
 
     /// <summary>
-    /// Raises the widget group when a title bar is clicked: only the clicked
-    /// widget performs the transient topmost round-trip, and every peer is
-    /// inserted behind it with one DeferWindowPos batch.
+    /// Raises the widget group when a title bar is clicked: the clicked
+    /// widget is brought to the front and every peer is inserted behind it
+    /// with one DeferWindowPos batch (a single same-band relative ordering —
+    /// no widget crosses z-order bands on this path).
     ///
-    /// <see cref="BringGroupTemporarilyToFront"/> instead flips every widget
-    /// through HWND_TOPMOST and back, which migrates each peer across DWM
-    /// z-order bands twice per title click. Those band migrations force DWM
-    /// to recomposite untouched widgets, and users see them flicker. Peers
-    /// never need the band migration: inserting them into the normal band
-    /// directly behind the just-raised active widget produces the same group
-    /// ordering with a single same-band move.
+    /// History: before #375 this path flipped every widget through
+    /// HWND_TOPMOST and back, which migrated each peer across DWM z-order
+    /// bands twice per title click and recomposited untouched widgets
+    /// (visible flicker). #375 replaced the pulse with the same-band
+    /// insertion below, and the z-order contract (§2) now forbids moving
+    /// peers through the topmost band — do not reintroduce it.
     /// </summary>
     public static void BringTitleActivatedGroupToFront(
         IReadOnlyList<IntPtr> windowHandles,
@@ -928,7 +969,20 @@ public static class WidgetLayerService
         Win32Helper.SetWindowTopMost(activeHandle);
         Win32Helper.ClearWindowTopMost(activeHandle);
         Win32Helper.BringWindowToFront(activeHandle);
-        Win32Helper.SetForegroundWindow(activeHandle);
+        // #553 (R22-S7-01): the title click already moved the foreground onto
+        // the clicked widget, so this trailing activation is redundant in the
+        // common path — and it is the same synchronous kernel call that
+        // deadlocked the UI thread while the input queue drained after a long
+        // shell operation. Skip it only when the clicked window itself owns the
+        // foreground; a peer or a foreign window still gets the activation.
+        IntPtr foregroundBeforeActivation = Win32Helper.GetForegroundWindow();
+        bool activeOwnsForeground = foregroundBeforeActivation != IntPtr.Zero &&
+            (foregroundBeforeActivation == activeHandle ||
+                GetForegroundRoot(foregroundBeforeActivation) == activeHandle);
+        if (!activeOwnsForeground)
+        {
+            Win32Helper.TrySetForegroundWindow(activeHandle, "title-activated-group");
+        }
 
         List<IntPtr> peers = handles
             .Where(handle => handle != activeHandle)
@@ -1045,8 +1099,54 @@ public static class WidgetLayerService
             : Win32Helper.GetWindow(currentHighest, Win32Helper.GW_HWNDPREV);
         return ApplyWindowOrderHighestToLowest(
             handles,
-            boundary == IntPtr.Zero ? Win32Helper.HWND_TOP : boundary,
+            Win32Helper.ResolvePeerZOrderAnchor(currentHighest, boundary),
             "idle-peer-order");
+    }
+
+    internal static bool ApplyPeerOrderWithinCurrentBands(IReadOnlyList<IntPtr> windowHandles)
+    {
+        List<IntPtr> handles = windowHandles
+            .Where(handle => handle != IntPtr.Zero && Win32Helper.IsWindow(handle))
+            .Distinct().ToList();
+        if (handles.Count < 2)
+        {
+            return true;
+        }
+
+        var peers = handles.ToHashSet();
+        var seen = new HashSet<IntPtr>();
+        var observed = new List<WidgetPeerOrderWindow>();
+        IntPtr cursor = FindHighestPeer(handles);
+        while (cursor != IntPtr.Zero && observed.Count < MaxBeddingWalkWindows)
+        {
+            bool visible = Win32Helper.IsWindowVisible(cursor) &&
+                !Win32Helper.IsWindowCloaked(cursor) &&
+                !Win32Helper.IsIconic(cursor);
+            observed.Add(new WidgetPeerOrderWindow(
+                cursor, visible, Win32Helper.IsWindowTopMost(cursor)));
+            if (peers.Contains(cursor) && seen.Add(cursor) && seen.Count == peers.Count)
+            {
+                break;
+            }
+
+            cursor = Win32Helper.GetWindow(cursor, Win32Helper.GW_HWNDNEXT);
+        }
+
+        IReadOnlyList<IReadOnlyList<IntPtr>>? bands =
+            WidgetPeerOrderBandPolicy.Plan(handles, observed);
+        if (bands is null)
+        {
+            App.LogVerbose("[ZOrder] Capsule peer repair deferred; native band snapshot incomplete");
+            return false;
+        }
+
+        bool applied = true;
+        foreach (IReadOnlyList<IntPtr> band in bands)
+        {
+            applied &= ApplyPeerOrderHighestToLowest(band);
+        }
+
+        return applied;
     }
 
     private static bool IsWindowChainAlreadyHighestToLowest(
@@ -1155,6 +1255,9 @@ public static class WidgetLayerService
                 $"total={handles.Count} moved={movers.Count} " +
                 $"kept={handles.Count - movers.Count} " +
                 $"boundary=0x{boundary.ToInt64():X} highest=0x{handles[0].ToInt64():X}");
+            // SetWindowPos retains native invalidation. Recalculating every
+            // widget's nonclient frame here would restart unrelated material
+            // composition after a single peer changed order.
             return true;
         }
 
@@ -1562,6 +1665,22 @@ public static class WidgetLayerService
                 s_desktopLayerAttachments[windowHandle] = new DesktopLayerAttachment(
                     Win32Helper.GetWindowLongPtr(windowHandle, Win32Helper.GWLP_HWNDPARENT));
             }
+            else
+            {
+                // R8 B15 (round-2 P3-08): the recorded original owner goes
+                // stale when the owner was re-bound externally between
+                // attaches (for example a failed raise). Re-capture the live
+                // owner — unless it is already the desktop layer, in which
+                // case the first capture still holds the true original.
+                IntPtr reboundOwner = Win32Helper.GetWindowLongPtr(
+                    windowHandle,
+                    Win32Helper.GWLP_HWNDPARENT);
+                if (reboundOwner != desktopIconView)
+                {
+                    s_desktopLayerAttachments[windowHandle] =
+                        new DesktopLayerAttachment(reboundOwner);
+                }
+            }
 
             int attachError = 0;
             if (Win32Helper.GetWindowLongPtr(windowHandle, Win32Helper.GWLP_HWNDPARENT) != desktopIconView)
@@ -1596,11 +1715,13 @@ public static class WidgetLayerService
             // covering application (#241/#249/#449). HWND_NOTOPMOST on an
             // already non-topmost window is documented as a no-op, so both
             // transactions are skipped for an already-bedded window.
-            if (placeAtBottom &&
-                ownerWasAlreadyAttached &&
+            if (ownerWasAlreadyAttached &&
                 !Win32Helper.IsWindowTopMost(windowHandle) &&
-                IsWindowBeddedAtDesktopLayer(windowHandle))
+                (!placeAtBottom || IsWindowBeddedAtDesktopLayer(windowHandle)))
             {
+                // Peer-only expansion asks for the existing owner without a
+                // placement change. It must also skip the backdrop refresh
+                // below: no native transaction happened to invalidate it.
                 return true;
             }
 
@@ -1637,6 +1758,10 @@ public static class WidgetLayerService
             App.LogVerbose(
                 $"[WidgetLayer] Desktop owner attached hwnd=0x{windowHandle.ToInt64():X} " +
                 $"defView=0x{desktopIconView.ToInt64():X} bottom={placeAtBottom}");
+            // Re-owning a window re-stacks it and, when it sinks, moves the
+            // shared Explorer owner with it - both are move transactions that
+            // freeze the acrylic backdrop sample of every widget in the band.
+            InvalidateBackdropSampleAfterMove();
             return true;
         }
     }
@@ -1966,29 +2091,55 @@ public static class WidgetLayerService
             return;
         }
 
-        Win32Helper.SetLastError(0);
-        _ = Win32Helper.SetWindowLongPtr(
+        // R8 B15 (round-2 P3-08): validate before writing GWLP_HWNDPARENT.
+        // A dead or reused recorded owner would rebind the window to a
+        // random handle, and a current owner that is neither the recorded
+        // original nor the desktop layer means someone else re-owned the
+        // window since — restoring then would clobber that binding.
+        IntPtr currentOwner = Win32Helper.GetWindowLongPtr(
             windowHandle,
-            Win32Helper.GWLP_HWNDPARENT,
-            attachment.OriginalOwner);
-        Win32Helper.SetWindowPos(
-            windowHandle,
-            Win32Helper.HWND_NOTOPMOST,
-            0,
-            0,
-            0,
-            0,
-            Win32Helper.SWP_NOMOVE |
-                Win32Helper.SWP_NOSIZE |
-                Win32Helper.SWP_NOACTIVATE |
-                Win32Helper.SWP_NOOWNERZORDER);
+            Win32Helper.GWLP_HWNDPARENT);
+        bool originalIsLive = attachment.OriginalOwner == IntPtr.Zero ||
+            Win32Helper.IsWindow(attachment.OriginalOwner);
+        bool ownerStillControlled = currentOwner == attachment.OriginalOwner ||
+            Win32Helper.IsShellDefViewWindow(currentOwner);
+        if (originalIsLive && ownerStillControlled)
+        {
+            Win32Helper.SetLastError(0);
+            _ = Win32Helper.SetWindowLongPtr(
+                windowHandle,
+                Win32Helper.GWLP_HWNDPARENT,
+                attachment.OriginalOwner);
+            Win32Helper.SetWindowPos(
+                windowHandle,
+                Win32Helper.HWND_NOTOPMOST,
+                0,
+                0,
+                0,
+                0,
+                Win32Helper.SWP_NOMOVE |
+                    Win32Helper.SWP_NOSIZE |
+                    Win32Helper.SWP_NOACTIVATE |
+                    Win32Helper.SWP_NOOWNERZORDER);
+            App.LogVerbose($"[WidgetLayer] DesktopPinned owner detached hwnd=0x{windowHandle.ToInt64():X}");
+        }
+        else
+        {
+            App.Log(
+                $"[WidgetLayer] DesktopPinned owner restore skipped hwnd=0x{windowHandle.ToInt64():X} " +
+                $"originalLive={originalIsLive} currentOwner=0x{currentOwner.ToInt64():X}");
+        }
+
         s_desktopLayerAttachments.Remove(windowHandle);
-        App.LogVerbose($"[WidgetLayer] DesktopPinned owner detached hwnd=0x{windowHandle.ToInt64():X}");
     }
 
     private static IntPtr FindDesktopIconView()
     {
-        if (s_cachedDesktopIconView != IntPtr.Zero && Win32Helper.IsWindow(s_cachedDesktopIconView))
+        // R8 B15 (round-2 P3-07): the cached handle is only trusted after a
+        // class-name check — IsWindow passes for a reused HWND that now
+        // belongs to an unrelated window.
+        if (s_cachedDesktopIconView != IntPtr.Zero &&
+            Win32Helper.IsShellDefViewWindow(s_cachedDesktopIconView))
         {
             return s_cachedDesktopIconView;
         }

@@ -316,7 +316,7 @@ public sealed class WidgetContentFactoryTests
     {
         string tempRoot = Path.Combine(Path.GetTempPath(), "DeskBox.Tests", Guid.NewGuid().ToString("N"));
         var factory = TestServices.CreateWidgetContentFactory();
-        var settingsService = new SettingsService();
+        var settingsService = TestServices.CreateSettingsService();
         settingsService.Settings.TextSize = 17;
         var config = new WidgetConfig
         {

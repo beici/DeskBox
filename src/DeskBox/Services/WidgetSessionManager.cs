@@ -80,8 +80,18 @@ public sealed class WidgetSessionManager
 
     public void MarkDesktopResting(string reason)
     {
+        // R20-S2-01: clearing the depth without raising InteractionActiveChanged
+        // left the interaction-leak watchdog armed with nothing to watch (its
+        // Tick returns immediately once IsInteractionActive is false), so the
+        // timer kept firing until the next begin/end cycle.
+        bool hadInteraction = _interactionDepth > 0;
         _interactionDepth = 0;
         ClearPostResetSwallowTracking();
+        if (hadInteraction)
+        {
+            OnInteractionDepthChanged();
+        }
+
         SetState(WidgetSessionState.DesktopResting, reason);
     }
 
@@ -98,8 +108,16 @@ public sealed class WidgetSessionManager
 
     public void MarkHidden(string reason)
     {
+        // R20-S2-01: same as MarkDesktopResting - notify so the leak watchdog
+        // stops instead of spinning on a depth that is already zero.
+        bool hadInteraction = _interactionDepth > 0;
         _interactionDepth = 0;
         ClearPostResetSwallowTracking();
+        if (hadInteraction)
+        {
+            OnInteractionDepthChanged();
+        }
+
         SetState(WidgetSessionState.Hidden, reason);
     }
 

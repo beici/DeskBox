@@ -517,6 +517,7 @@ public sealed class JsonSerializationBaselineContractTests : IDisposable
             Title = "Saved folder",
             DetailPath = @"C:\Saved"
         });
+        SearchHistoryService.WaitForAllPendingPersists();
 
         using (JsonDocument saved = JsonDocument.Parse(File.ReadAllText(storePath)))
         {

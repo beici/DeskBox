@@ -194,6 +194,13 @@ public sealed class WidgetTrayBatchAnimationDriver
     }
 
     /// <summary>
+    /// The idle task of the batch that is current right now. A waiter that
+    /// captured <see cref="WaitForIdleAsync"/> earlier can compare the two to
+    /// detect that a newer batch has already replaced its own.
+    /// </summary>
+    public Task CurrentIdleTask => _idleTask;
+
+    /// <summary>
     /// Starts a shared batch run. Any previously running batch is cancelled
     /// first (its entries complete nothing; window-side generation checks
     /// keep state consistent). With <paramref name="staggerIntervalMs"/> &gt; 0

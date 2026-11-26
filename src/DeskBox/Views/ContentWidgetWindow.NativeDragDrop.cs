@@ -10,6 +10,7 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Windows.ApplicationModel.DataTransfer;
+using Windows.Foundation;
 
 namespace DeskBox.Views;
 
@@ -20,7 +21,14 @@ public sealed partial class ContentWidgetWindow
         "Microsoft.UI.Content.DesktopChildSiteBridge";
 
     private Win32Helper.SubclassProc? _nativeFileDropSubclassProc;
-    private readonly Dictionary<IntPtr, NativeDropTarget>
+    // Immutable snapshots swapped atomically. The native OLE callbacks run on
+    // the drag-source thread (NativeDropTargetComInterop registers raw COM
+    // pointers with no proxy), so a lock shared with these UI-thread
+    // registration/clear paths would deadlock the moment RevokeDragDrop
+    // blocks on an in-flight callback that is waiting for that same lock.
+    // Published dictionaries are never mutated: writers build a copy, then
+    // swap the volatile reference; readers take one read into a local.
+    private volatile Dictionary<IntPtr, NativeDropTarget>
         _nativeFileDropTargets = [];
     private bool _isNativeFileDropSubclassInstalled;
     private DragEventHandler? _groupFileDropDragEnterHandler;
@@ -34,14 +42,19 @@ public sealed partial class ContentWidgetWindow
     private Task? _groupFileDropCacheTask;
     private DroppedFileBatch? _groupFileDropBatch;
     private CancellationTokenSource? _pendingNativeFileDropCts;
-    private DateTimeOffset _lastXamlFileDropUtc = DateTimeOffset.MinValue;
+    // The routed WinUI drop writes this mask stamp on the UI thread while the
+    // native OLE launch callback writes it on the callback thread, and the
+    // pool-side fallback reads it after a delay. A DateTimeOffset is 16 bytes
+    // and could tear across those threads, so every access goes through
+    // _xamlDropGate.
+    private DateTimeOffset _lastXamlFileDropUtc;
+    private readonly object _xamlDropGate = new();
     // The routed WinUI Drop claims a release before its async payload read
     // has finished. Pending means "claimed but not yet reported"; the native
     // fallback defers to the reported outcome instead of the old arrival
     // timestamp, which masked empty WinRT payloads (Hidden|System .lnk,
     // 0x8007016C) into silent no-ops.
     private volatile bool _isXamlDropPending;
-    private readonly object _xamlDropGate = new();
     private bool _isCachingGroupFileDrop;
     private bool _isGroupFileDropTracking;
     private bool _isGroupFileManualImporting;
@@ -89,9 +102,12 @@ public sealed partial class ContentWidgetWindow
             return;
         }
 
+        var updatedTargets = new Dictionary<IntPtr, NativeDropTarget>(
+            _nativeFileDropTargets);
+        bool targetsAdded = false;
         foreach (IntPtr targetWindow in GetNativeFileDropWindowHandles())
         {
-            if (_nativeFileDropTargets.TryGetValue(
+            if (updatedTargets.TryGetValue(
                     targetWindow,
                     out NativeDropTarget? existingTarget))
             {
@@ -121,7 +137,8 @@ public sealed partial class ContentWidgetWindow
                 target.DropIntentEvent += NativeFileDropTarget_DropIntentEvent;
                 target.DropEvent += NativeFileDropTarget_DropEvent;
                 target.Register();
-                _nativeFileDropTargets[targetWindow] = target;
+                updatedTargets[targetWindow] = target;
+                targetsAdded = true;
             }
             catch (Exception ex)
             {
@@ -129,6 +146,11 @@ public sealed partial class ContentWidgetWindow
                     $"[DropTarget] Failed to register grouped IDropTarget " +
                     $"hwnd=0x{targetWindow.ToInt64():X}: {ex.Message}");
             }
+        }
+
+        if (targetsAdded)
+        {
+            _nativeFileDropTargets = updatedTargets;
         }
     }
 
@@ -171,6 +193,7 @@ public sealed partial class ContentWidgetWindow
 
         return false;
     }
+
 
     private void QueueNativeFileDropTargetRegistration()
     {
@@ -706,6 +729,13 @@ public sealed partial class ContentWidgetWindow
                     containsTemporaryFiles);
             }
         }
+        catch (Exception ex)
+        {
+            // async void: an escaped import failure would take down the
+            // process instead of just failing this one fallback import.
+            App.Log(
+                $"[DropDiagnostic] Group fallback import failed: {ex.Message}");
+        }
         finally
         {
             batch.Dispose();
@@ -781,7 +811,7 @@ public sealed partial class ContentWidgetWindow
             target.Dispose();
         }
 
-        _nativeFileDropTargets.Clear();
+        _nativeFileDropTargets = [];
     }
 
     private IntPtr NativeFileDropSubclassProc(
@@ -883,7 +913,10 @@ public sealed partial class ContentWidgetWindow
 
     private void NativeFileDropTarget_DragOverEvent(int screenX, int screenY)
     {
-        bool hasFileData = _nativeFileDropTargets.Values.Any(
+        // One volatile read into a local: this runs on the drag-source
+        // thread while the UI thread may be swapping the snapshot.
+        var targets = _nativeFileDropTargets;
+        bool hasFileData = targets.Values.Any(
             target => target.HasFileData);
         long pointerGeneration =
             System.Threading.Interlocked.Increment(
@@ -979,7 +1012,9 @@ public sealed partial class ContentWidgetWindow
 
     private IReadOnlyList<string> GetNativeFileDropPathHints()
     {
-        return _nativeFileDropTargets.Values
+        // Same drag-source-thread discipline as DragOverEvent above.
+        var targets = _nativeFileDropTargets;
+        return targets.Values
             .Where(target => target.HasFileData)
             .SelectMany(target => target.DragPathHints)
             .Where(path => !string.IsNullOrWhiteSpace(path))
@@ -1179,7 +1214,13 @@ public sealed partial class ContentWidgetWindow
         bool containsTemporaryFiles = request.ContainsTemporaryFiles;
         _nativeFileDropItemTarget = null;
         _nativeFileDropLaunchTarget = null;
-        _lastXamlFileDropUtc = DateTimeOffset.UtcNow;
+        // This write happens on the OLE callback thread while the UI thread
+        // may be reporting a routed drop result: it must take the same gate
+        // or a torn 16-byte stamp could open a 500ms double-import window.
+        lock (_xamlDropGate)
+        {
+            _lastXamlFileDropUtc = DateTimeOffset.UtcNow;
+        }
         MarkLaunchConsumedForCurrentContent();
         RunOnNativeFileDropUiThread(file =>
         {
@@ -1454,6 +1495,11 @@ public sealed partial class ContentWidgetWindow
         WidgetItem? capturedLaunchTarget = _nativeFileDropLaunchTarget;
         if (!DispatcherQueue.TryEnqueue(async () =>
         {
+            // R21-V9-02: a throw inside this queued body used to escape to the
+            // unhandled-exception sink, which skipped both the pending-insertion
+            // reset and the temporary-file cleanup below.
+            try
+            {
                 WidgetItem? launchTarget = capturedLaunchTarget;
                 NativeRightDropChoice choice =
                     await ShowNativeRightButtonDropChoiceAsync(args, launchTarget);
@@ -1486,7 +1532,18 @@ public sealed partial class ContentWidgetWindow
                         ? FileDropIntent.Shortcut
                         : null,
                     args.AllowedEffects);
-            }))
+            }
+            catch (Exception ex)
+            {
+                App.Log($"[NativeDrop] Right-button drop choice failed: {ex}");
+                RunOnNativeFileDropUiThread(file =>
+                    file.ClearPendingNativeDropInsertion());
+                if (args.ContainsTemporaryFiles)
+                {
+                    CleanupNativeTemporaryDropFiles(args.Paths);
+                }
+            }
+        }))
         {
             if (args.ContainsTemporaryFiles)
             {
@@ -1605,6 +1662,26 @@ public sealed partial class ContentWidgetWindow
             completion);
         menu.Closed += (_, _) =>
             completion.TrySetResult(NativeRightDropChoice.Cancel);
+        // A torn-down window tree does not guarantee Flyout.Closed, and this
+        // method's cleanup (temporary drop files) only runs after the await
+        // resolves. Treat the owning window's closure as an explicit cancel
+        // and cap the wait so the continuation can never leak.
+        TypedEventHandler<object, WindowEventArgs>? windowClosedHandler = null;
+        windowClosedHandler = (_, _) =>
+        {
+            completion.TrySetResult(NativeRightDropChoice.Cancel);
+            try
+            {
+                menu.Hide();
+            }
+            catch
+            {
+                // The window tree is already tearing down, so hiding the menu
+                // can fail on a detached visual tree; the cancel result above
+                // is what the awaiting path actually needs.
+            }
+        };
+        Closed += windowClosedHandler;
 
         try
         {
@@ -1618,7 +1695,19 @@ public sealed partial class ContentWidgetWindow
             return NativeRightDropChoice.Copy;
         }
 
-        return await completion.Task;
+        try
+        {
+            return await completion.Task.WaitAsync(TimeSpan.FromSeconds(60));
+        }
+        catch (TimeoutException)
+        {
+            App.Log("[DropTarget] Right-button choice menu timed out; treating as cancel.");
+            return NativeRightDropChoice.Cancel;
+        }
+        finally
+        {
+            Closed -= windowClosedHandler;
+        }
     }
 
     private static void AddNativeRightChoice(
@@ -1887,6 +1976,13 @@ public sealed partial class ContentWidgetWindow
                         "accept files.");
                     break;
             }
+        }
+        catch (Exception ex)
+        {
+            // The queued import runs as a discarded task; without this the
+            // failure would surface only as an unobserved task exception.
+            App.Log(
+                $"[DropTarget] Native file drop import failed: {ex.Message}");
         }
         finally
         {

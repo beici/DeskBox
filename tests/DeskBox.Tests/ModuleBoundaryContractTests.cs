@@ -458,9 +458,8 @@ public sealed class ModuleBoundaryContractTests
     // removes its violations — the manifest is the ratchet's memory.
     //
     // Batch 31 (2026-09-26) completed the proactive Platform P/Invoke
-    // migration: every DllImport/LibraryImport outside DeskBox.Platform was
-    // moved or extracted, so this manifest is now empty and the test below is
-    // a hard-zero law — new P/Invoke must land in Platform from today.
+    // migration; the entries below are the legacy quota still paying down,
+    // and the count may only shrink (new P/Invoke must land in Platform).
     private static readonly IReadOnlyDictionary<string, int> PlatformInteropExpectedViolations =
         new Dictionary<string, int>(StringComparer.Ordinal)
     {
@@ -505,11 +504,22 @@ public sealed class ModuleBoundaryContractTests
         ["src/DeskBox/App.AotTodoNotificationLifecycleSmoke.cs"] = 1,
         ["src/DeskBox/App.AotTodoRecurrenceReminderSmoke.cs"] = 1,
         ["src/DeskBox/App.xaml.cs"] = 3,
-        ["src/DeskBox/Helpers/NativeDropTarget.cs"] = 5,
+        // +1 (R13 C3): a virtual-file drop now stages through a ".deskbox-partial"
+        // sibling and promotes it with an overwriting move, so a failed or killed
+        // copy can no longer truncate the real target (R13-C3-01). The scratch
+        // file lives in the same directory as the user's drop target.
+        ["src/DeskBox/Helpers/NativeDropTarget.cs"] = 6,
         ["src/DeskBox/Services/AotShellMoveFixture.cs"] = 1,
         // +1: retiring a downloaded installer reclaims its version-scoped
         // directory under the updates root (TryDeleteRetiredInstallerDirectory).
-        ["src/DeskBox/Services/AppUpdateService.cs"] = 6,
+        // +1 (R8 B1): startup sweep removes stale update version directories
+        // left behind by earlier installs (SweepStaleInstallerDirectories).
+        ["src/DeskBox/Services/AppUpdateService.cs"] = 7,
+        // 2: the archive writer stages through a tmp sibling and promotes it
+        // with an overwriting move (plus temp cleanup on failure) so a crash
+        // mid-write can never leave a half-written archive (R19-S1-05). The
+        // archive path itself is user-chosen output, not user-file mutation.
+        ["src/DeskBox/Services/ArchiveZipService.cs"] = 2,
         ["src/DeskBox/Services/AttachmentStorageService.cs"] = 1,
         // Cloud backup orchestrator cleans up its own %TEMP% upload staging
         // directory — it never touches the data root (that stays inside
@@ -519,7 +529,10 @@ public sealed class ModuleBoundaryContractTests
         // data directory it already owns (ApplyScopedRestoreCoreAsync).
         // +1: Directory.Move inside the scoped-restore staging dir remaps an
         // orphaned todo store onto a live widget id — confined to staging.
-        ["src/DeskBox/Services/DeskBoxDataBackupService.cs"] = 12,
+        // +1 (R20-S1-02): File.Move of "<dest>.restore-tmp" onto the live file
+        // makes each scoped-restore replacement atomic, so an interrupted apply
+        // can no longer leave a live file deleted and not yet copied.
+        ["src/DeskBox/Services/DeskBoxDataBackupService.cs"] = 13,
         ["src/DeskBox/Services/DeskBoxDiagnosticsBundleService.cs"] = 2,
         ["src/DeskBox/Services/DeskBoxDragData.cs"] = 3,
         ["src/DeskBox/Services/DesktopOrganizationCoordinator.cs"] = 1,
@@ -530,7 +543,10 @@ public sealed class ModuleBoundaryContractTests
         // cooldown persist; both are app-state tmp+move atomic writes, not
         // user-file mutations.
         ["src/DeskBox/Services/FeedbackService.cs"] = 2,
-        ["src/DeskBox/Services/FileService.CaseOnlyRename.cs"] = 2,
+        // R8 B11 crash-recovery journal: +6 = journal write/remove and the
+        // forward/rollback moves executed by RecoverPendingCaseOnlyRenames —
+        // all operate on the same user files the rename itself touches.
+        ["src/DeskBox/Services/FileService.CaseOnlyRename.cs"] = 8,
         ["src/DeskBox/Services/FileService.TransferProgress.cs"] = 4,
         ["src/DeskBox/Services/FileService.cs"] = 9,
         ["src/DeskBox/Services/GlanceImageService.cs"] = 3,
@@ -538,7 +554,10 @@ public sealed class ModuleBoundaryContractTests
         ["src/DeskBox/Services/LegacySearchIndexCleanupService.cs"] = 1,
         ["src/DeskBox/Services/ManagedStorageDesktopShortcutService.cs"] = 1,
         ["src/DeskBox/Services/NativeNotificationActivationEnvelopeStore.cs"] = 6,
-        ["src/DeskBox/Services/QuickCaptureService.cs"] = 8,
+        // +2 in R8: SaveImageAsync stages the content-addressed png through
+        // a tmp sibling (overwriting move plus temp cleanup) so a crash
+        // mid-write can never poison the cache with a truncated image.
+        ["src/DeskBox/Services/QuickCaptureService.cs"] = 10,
         ["src/DeskBox/Services/ReleaseNotesService.cs"] = 1,
         // +2: RevertLastCommit restores its own .bak (File.Copy) or deletes
         // a primary the same commit created — composite-save rollback inside
@@ -551,8 +570,17 @@ public sealed class ModuleBoundaryContractTests
         // 2: the thumbnail disk cache manages its own app-data surface only
         // (data-sibling cache/thumbnails): the tmp+move atomic write plus the
         // crash-orphan/temp sweep delete. No user-file mutation.
+        // 2 = the legacy settings migration's tmp+move atomic write plus its
+        // temp cleanup on failure — app-state files only, never user files.
+        // +1 = the load-failure path copies the unreadable settings.json aside
+        // as settings.recovered-*.json before falling back to defaults, so the
+        // user's original file survives (R19-S8-01).
+        ["src/DeskBox/Services/SettingsService.cs"] = 3,
         ["src/DeskBox/Services/ThumbnailDiskCache.cs"] = 2,
-        ["src/DeskBox/Services/TodoWidgetStore.cs"] = 5,
+        // 6: 5 = store adoption/cleanup baseline; +1 = the adopt rollback
+        // moves the store directory back when attachment-path rebasing fails
+        // halfway (round-3 audit 03 P3-8: never leave a half-adopted store).
+        ["src/DeskBox/Services/TodoWidgetStore.cs"] = 6,
         ["src/DeskBox/Services/VirtualDropFileNameResolver.cs"] = 1,
         ["src/DeskBox/Services/WidgetManager.FeatureWidgets.cs"] = 1,
         // +1: orphan managed-storage restore deletes the emptied source
@@ -617,10 +645,10 @@ public sealed class ModuleBoundaryContractTests
     [Fact]
     public void PlatformInterop_StaysInsideThePlatformDomain()
     {
-        // DllImport/LibraryImport may only appear under DeskBox.Platform.*.
-        // That namespace does not exist yet, so every current call site counts
-        // against the budget and the count may only shrink as P/Invoke migrates
-        // in (new P/Invoke must land in Platform from today).
+        // DllImport/LibraryImport belongs under DeskBox.Platform.*; the
+        // entries that predate the migration count against the quota
+        // manifest above and may only shrink — new P/Invoke must land in
+        // Platform from today.
         var offenders = CountMatchesOutsideNamespaces(
             PlatformInteropAttribute,
             namespacePrefix => namespacePrefix.StartsWith("DeskBox.Platform", StringComparison.Ordinal))

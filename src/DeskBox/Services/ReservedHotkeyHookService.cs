@@ -278,7 +278,24 @@ internal sealed class ReservedHotkeyHookService : IDisposable
         }
 
         thread.Start();
-        if (!await ready.Task.WaitAsync(TimeSpan.FromMilliseconds(StartupTimeoutMilliseconds)).ConfigureAwait(false))
+        bool started;
+        try
+        {
+            started = await ready.Task
+                .WaitAsync(TimeSpan.FromMilliseconds(StartupTimeoutMilliseconds))
+                .ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            // WaitAsync reports a timeout by throwing, so without this catch
+            // the timeout escaped the method and skipped Stop(): the hook
+            // thread went on to install SetWindowsHookEx and enter its pump
+            // while the caller reported "unavailable", swallowing the reserved
+            // gesture with the UI claiming the hook was off.
+            started = false;
+        }
+
+        if (!started)
         {
             errorCode = ErrorTimeout;
             Volatile.Write(ref _lastErrorCode, errorCode);

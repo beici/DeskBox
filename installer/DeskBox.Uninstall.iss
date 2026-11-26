@@ -631,7 +631,7 @@ end;
 
 procedure StopDeskBoxProcess;
 begin
-  Log('正在停止 DeskBox 进程。');
+  Log('Stopping DeskBox processes.');
   if not StopDeskBoxProcessesAtPath(ExpandConstant('{app}')) then
     Log('DeskBox uninstall could not stop only the current installation processes.');
 end;

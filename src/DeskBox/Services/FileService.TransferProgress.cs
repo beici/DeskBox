@@ -189,7 +189,7 @@ public sealed partial class FileService
                     operation.DestinationPath))
                 .ToList();
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException canceledException)
         {
             // Explorer semantics: completed items stay, the in-flight item's
             // partial destination was already removed through its own open
@@ -209,14 +209,22 @@ public sealed partial class FileService
                 $"elapsedMs={reporter.ElapsedMilliseconds}");
             // The completed results ride the exception so callers (history,
             // journals, undo) learn what physically moved even though the
-            // batch stopped early.
-            throw new FileTransferCanceledException(
-                completedOperations
-                    .Select(operation => new FileTransferResult(
-                        operation.SourcePath,
-                        operation.DestinationPath))
-                    .ToList(),
-                cancellationToken);
+            // batch stopped early. An item-level cancellation that already
+            // carries its own receipts (e.g. a move cancelled after its copy
+            // completed) keeps them in the wrapper, mirroring the generic
+            // catch below; today's inner cancellation sources are bare OCEs,
+            // so this is defensive symmetry, not a known loss path.
+            var canceledSnapshot = completedOperations
+                .Select(operation => new FileTransferResult(
+                    operation.SourcePath,
+                    operation.DestinationPath))
+                .ToList();
+            if (canceledException is IFileTransferWithCompletedResults itemLevelResults)
+            {
+                canceledSnapshot.AddRange(itemLevelResults.CompletedResults);
+            }
+
+            throw new FileTransferCanceledException(canceledSnapshot, cancellationToken);
         }
         catch (Exception exception)
         {
@@ -1227,6 +1235,13 @@ public sealed partial class FileService
         {
             _completedItems = Math.Min(totalItems, _completedItems + 1);
             _currentItemName = itemName;
+            // Deliberately forced: CompletedItems is the only per-item
+            // completion signal the progress callback carries, and the
+            // transfer-plan cancellation contract is driven by it (the
+            // ExecuteTransferPlanAsync cancel tests cancel as soon as the
+            // first item completes). Throttling this report would hide
+            // completed items for up to the throttle window and break
+            // cancel-after-first-item semantics.
             Report(FileTransferPhase.Transferring, force: true);
         }
 

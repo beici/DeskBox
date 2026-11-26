@@ -17,7 +17,7 @@ public sealed class WidgetZOrderRestoreContractTests
         // relative-restore funnel the session restore uses — anchored behind
         // the current foreign foreground — and only on non-cohesion passes.
         Assert.Contains("RestoreGroupPreservingForeground", method, StringComparison.Ordinal);
-        Assert.Contains("if (!cohesionExit &&", method, StringComparison.Ordinal);
+        Assert.Contains("if (!requirePeerOrderRestore &&", method, StringComparison.Ordinal);
         Assert.DoesNotContain("MoveToDesktopBottom", method, StringComparison.Ordinal);
         Assert.DoesNotContain("SetWindowToBottom", method, StringComparison.Ordinal);
     }
@@ -35,7 +35,7 @@ public sealed class WidgetZOrderRestoreContractTests
         // The pinned band keeps its own bedding watchdog; the sweep must not
         // double-repair there (full-line pin: polarity and both conditions).
         Assert.Contains(
-            "if (!cohesionExit && !WidgetLayerService.UsesDesktopPinnedMode())",
+            "if (!requirePeerOrderRestore && !WidgetLayerService.UsesDesktopPinnedMode())",
             method,
             StringComparison.Ordinal);
         // A title-bar drag in flight must not be healed under the pointer.
@@ -63,10 +63,11 @@ public sealed class WidgetZOrderRestoreContractTests
         Assert.True(deferral >= 0 && repair > deferral,
             "the DeskBox-foreground deferral must precede the repair exit");
         Assert.Contains("IsDeskBoxForegroundWindow(sweepForeground)", method, StringComparison.Ordinal);
-        // Cohesion-exit passes preserve the collapsed capsule's relative
-        // residue; they only queue a follow-up plain pass for the sweep.
-        Assert.Contains("cohesionExit && applied", method, StringComparison.Ordinal);
-        Assert.Contains("band-sweep", method, StringComparison.Ordinal);
+        // Required peer repairs complete before queueing an ordinary global
+        // band sweep, so that follow-up cannot inherit the required flag.
+        Assert.Contains("ApplyPeerOrderWithinCurrentBands", method, StringComparison.Ordinal);
+        Assert.Contains("_idlePeerOrderRequest.Complete(generation) && requirePeerOrderRestore", source);
+        Assert.Contains("band-sweep", source, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -570,11 +571,12 @@ public sealed class WidgetZOrderRestoreContractTests
         Assert.DoesNotContain("Win32Helper.HWND_TOP", peerRaise, StringComparison.Ordinal);
 
         // The anchor walk skips DeskBox/shell/invisible windows and treats
-        // the taskbar as neutral; HWND_TOP survives only as the no-foreign-
-        // window fallback where nothing can be jumped over.
+        // the taskbar as neutral. A topmost foreign ceiling resolves to the
+        // normal band's top without promoting the widget into that band.
         Assert.Contains("Win32Helper.GW_HWNDPREV", anchor, StringComparison.Ordinal);
         Assert.Contains("ClassifyWindowForBedding", anchor, StringComparison.Ordinal);
         Assert.Contains("WidgetManager.IsTaskbarWindow", anchor, StringComparison.Ordinal);
+        Assert.Contains("ResolvePeerZOrderAnchor(windowHandle, current)", anchor, StringComparison.Ordinal);
         Assert.Contains("return Win32Helper.HWND_TOP", anchor, StringComparison.Ordinal);
     }
 
@@ -779,6 +781,31 @@ public sealed class WidgetZOrderRestoreContractTests
         Assert.True(skip >= 0 && activate > skip,
             "foreground-ownership skip must guard the trailing activation");
         Assert.Contains("return;", lift, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void TitleActivation_SkipsTrailingActivationWhenTheClickedWindowOwnsForeground()
+    {
+        string layerService = File.ReadAllText(TestPaths.FromRepository(
+            "src/DeskBox/Services/WidgetLayerService.cs"));
+        string titleLift = SliceMethod(
+            layerService,
+            "public static void BringTitleActivatedGroupToFront(",
+            "/// <summary>");
+
+        // R22-S7-01: the title click already moved the foreground onto the
+        // clicked widget, so the trailing activation is redundant there and is
+        // the same synchronous kernel call that deadlocked the UI thread in
+        // #553. The ownership probe must run first and gate the call.
+        int probe = titleLift.IndexOf(
+            "Win32Helper.GetForegroundWindow()",
+            StringComparison.Ordinal);
+        int guard = titleLift.IndexOf("if (!activeOwnsForeground)", StringComparison.Ordinal);
+        int activate = titleLift.IndexOf(
+            "TrySetForegroundWindow(activeHandle, \"title-activated-group\")",
+            StringComparison.Ordinal);
+        Assert.True(probe >= 0 && guard > probe && activate > guard,
+            "the foreground-ownership probe must guard the title activation");
     }
 
     [Fact]

@@ -936,7 +936,7 @@ Rust ABI 2 / mask 511 / 10 导出。同一修复也覆盖 `scripts/publish-aot-r
 |---|---|---|
 | 启动与启动管线 | 通过 | `[Startup] Pipeline: 38 steps (5 critical), 0 degraded, 0 failed`、`OnLaunched completed successfully` |
 | 隔离数据根落盘 | 通过 | `settings.json` 8,086 B / 220 个顶层键、`widget-layout.json` 4,144 B、`startup-ledger.json` 82 B，全部写在 `E:\DeskBox-smoke\data-root`；真实 `%LOCALAPPDATA%\DeskBox` 未被写入 |
-| 引导流程（本地五步） | 通过 | 窗口 `DeskBox 新手引导` 1300x925，`01 / 04` 步「把文件放进格子」、右侧插画、`跳过 / 上一步 / 下一步`、文件保存路径 `C:\Users\scrip\DeskBox` 与「固定到资源管理器快速访问」「桌面上的收纳文件入口」两个开关 |
+| 引导流程（本地五步） | 通过 | 窗口 `DeskBox 新手引导` 1300x925，`01 / 04` 步「把文件放进格子」、右侧插画、`跳过 / 上一步 / 下一步`、文件保存路径 `C:\Users\developer\DeskBox` 与「固定到资源管理器快速访问」「桌面上的收纳文件入口」两个开关 |
 | 设置页 8 个导航节 | 通过 | 用 UIA `SelectionItemPattern.Select()` 逐节切换，全部正常渲染：常规 / 外观 / 胶囊模式 / 外观详情 / 功能格子 / 交互 / 维护 / 关于 |
 | 动画帧率上限卡片 | 通过 | 30 / 60 / 90 / 120 四档；切到 120 后 `settings.json` 的 `widgetAnimationFrameRate` 落盘为 `120` |
 | 音乐节（封面背景 / 悬停动效） | 通过 | 开关切换后重启仍保持，落盘到 `settings.json` |

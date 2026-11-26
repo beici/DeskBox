@@ -720,7 +720,7 @@ public sealed partial class DisplaySettingsSection : UserControl
             service.Settings.WidgetDefaultBoundScreenId = tag;
         }
 
-        _ = service.SaveAsync();
+        _ = SaveObservedAsync(service, "new-placement");
         // The preview's "新格子" badge mirrors this setting — schedule a
         // refresh instead of calling Refresh() inline: this handler runs
         // inside the combo's own SelectionChanged, and a synchronous rebuild
@@ -729,7 +729,7 @@ public sealed partial class DisplaySettingsSection : UserControl
         ScheduleRefresh();
     }
 
-    private void DisconnectBehaviorCombo_SelectionChanged(
+    private async void DisconnectBehaviorCombo_SelectionChanged(
         object sender,
         SelectionChangedEventArgs e)
     {
@@ -742,7 +742,21 @@ public sealed partial class DisplaySettingsSection : UserControl
         var service = global::DeskBox.App.Current.SettingsService;
         service.Settings.WidgetDisplayDisconnectBehavior =
             SettingsService.NormalizeWidgetDisplayDisconnectBehavior(tag);
-        _ = service.SaveAsync();
+        _ = SaveObservedAsync(service, "disconnect-behavior");
+    }
+
+    // The combo handlers above fire-and-forget their save; an unobserved
+    // fault would silently drop the setting change.
+    private static async Task SaveObservedAsync(SettingsService service, string operationName)
+    {
+        try
+        {
+            await service.SaveAsync();
+        }
+        catch (Exception ex)
+        {
+            global::DeskBox.App.Log($"[Displays] Save '{operationName}' failed: {ex.Message}");
+        }
     }
 
     // ── Widget rows with inline "show on" combos ───────────────

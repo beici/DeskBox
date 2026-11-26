@@ -29,11 +29,13 @@ public sealed class SearchHotkeyService : IDisposable, IHookHealthProbeTarget, I
     private readonly Win32Helper.SubclassProc _subclassProc;
     private readonly ReservedHotkeyHookService _reservedHotkeyHook = new();
     private IntPtr _windowHandle;
-    private bool _isSubclassInstalled;
-    private bool _isRegistered;
-    private bool _usesReservedHook;
-    private bool _isInvoking;
-    private bool _suspendedForRecording;
+    // Volatile: written on the RegisterHotkey/subclass callback threads,
+    // read on the UI thread — a stale read drops or double-fires the hotkey.
+    private volatile bool _isSubclassInstalled;
+    private volatile bool _isRegistered;
+    private volatile bool _usesReservedHook;
+    private volatile bool _isInvoking;
+    private volatile bool _suspendedForRecording;
     private long _receivedSequence;
     private long _invocationSequence;
     private long _dispatchFailureSequence;
@@ -306,14 +308,40 @@ public sealed class SearchHotkeyService : IDisposable, IHookHealthProbeTarget, I
 
     public void SetEnabled(bool enabled)
     {
-        if (_settingsService.Settings.SearchHotkeyEnabled == enabled)
+        if (!ApplyEnabledSetting(enabled))
         {
             return;
         }
 
+        RefreshRegistration();
+    }
+
+    /// <summary>
+    /// Async twin of <see cref="SetEnabled"/> for UI event handlers: awaits
+    /// <see cref="RefreshRegistrationAsync"/> so the reserved-hook handshake
+    /// (up to ~1.5 s) cannot freeze the UI thread. Callers that need the
+    /// registration outcome synchronously keep the blocking twin.
+    /// </summary>
+    public async Task SetEnabledAsync(bool enabled)
+    {
+        if (!ApplyEnabledSetting(enabled))
+        {
+            return;
+        }
+
+        await RefreshRegistrationAsync().ConfigureAwait(true);
+    }
+
+    private bool ApplyEnabledSetting(bool enabled)
+    {
+        if (_settingsService.Settings.SearchHotkeyEnabled == enabled)
+        {
+            return false;
+        }
+
         _settingsService.Settings.SearchHotkeyEnabled = enabled;
         _settingsService.SaveDebounced();
-        RefreshRegistration();
+        return true;
     }
 
     /// <summary>
@@ -334,6 +362,17 @@ public sealed class SearchHotkeyService : IDisposable, IHookHealthProbeTarget, I
         RefreshRegistration();
     }
 
+    /// <summary>
+    /// Async twin of <see cref="ResumeAfterRecording"/>: awaits
+    /// <see cref="RefreshRegistrationAsync"/> so closing the recorder dialog
+    /// cannot freeze the UI thread on the reserved-hook handshake.
+    /// </summary>
+    public async Task ResumeAfterRecordingAsync()
+    {
+        _suspendedForRecording = false;
+        await RefreshRegistrationAsync().ConfigureAwait(true);
+    }
+
     string IHookHealthProbeTarget.ProbeName => "search-hotkey";
 
     bool IHookHealthProbeTarget.HookProbeWanted => _usesReservedHook && _isRegistered;
@@ -346,6 +385,11 @@ public sealed class SearchHotkeyService : IDisposable, IHookHealthProbeTarget, I
         _reservedHotkeyHook.ProbeAliveAsync(echoWaitMilliseconds);
 
     void IHookHealthProbeTarget.RecoverHook() => RefreshRegistration();
+
+    // Async twin for the watchdog's UI-dispatcher recovery path; see the
+    // matching implementation on GlobalHotkeyService.
+    async Task IHookHealthProbeTarget.RecoverHookAsync()
+        => await RefreshRegistrationAsync().ConfigureAwait(true);
 
     string IHookRegistrationMaintenanceTarget.MaintenanceName => "search-hotkey-registration";
 

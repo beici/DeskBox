@@ -490,32 +490,79 @@ internal static class UiDispatch
     {
         var completion = new TaskCompletionSource<T>(
             TaskCreationOptions.RunContinuationsAsynchronously);
+
+        // R2 ⑨-1: the defer decision was taken under Gate moments before this
+        // call re-acquired it; MarkReady or MarkShutdown may have changed the
+        // world in that gap — a deferral enqueued after MarkReady's drain or
+        // MarkShutdown's cancel sweep would never run and its awaiter would
+        // hang. Re-decide under the same lock: a re-readied app goes to the
+        // enqueue path, a shut-down app cancels the awaiter. (RunInline
+        // cannot re-emerge for a caller that originally got Defer: that
+        // decision proves this thread is neither the UI thread nor the
+        // origin thread.)
+        DispatcherQueue? readyQueue = null;
+        bool cancelledByShutdown = false;
         lock (Gate)
         {
             if (Pending.Count >= MaxDeferredActions)
             {
                 Interlocked.Increment(ref _deferredDroppedCount);
+                // Callers legitimately discard the returned task (deferred
+                // actions are fire-and-forget), so the overflow exception is
+                // observed here — logging it and touching Task.Exception via
+                // the continuation keeps a dropped faulted task from
+                // resurfacing as UnobservedTaskException on the finalizer.
+                _ = completion.Task.ContinueWith(
+                    static t => App.Log(
+                        "[UiDispatch] Deferred action dropped while headless: " +
+                        (t.Exception?.InnerException?.Message ?? t.Exception?.Message)),
+                    TaskContinuationOptions.OnlyOnFaulted |
+                    TaskContinuationOptions.ExecuteSynchronously);
                 completion.SetException(new InvalidOperationException(
                     $"UI dispatch deferred queue overflowed the {MaxDeferredActions}-action cap while headless."));
                 return completion.Task;
             }
 
-            Interlocked.Increment(ref _deferredCount);
-            Pending.Enqueue(new PendingItem
+            Decision recheck = DecideNoLock();
+            if (recheck == Decision.Enqueue)
             {
-                Invoker = async () =>
+                readyQueue = _queue;
+            }
+            else if (recheck == Decision.Shutdown)
+            {
+                cancelledByShutdown = true;
+                completion.TrySetCanceled(new CancellationToken(canceled: true));
+            }
+            else
+            {
+                Interlocked.Increment(ref _deferredCount);
+                Pending.Enqueue(new PendingItem
                 {
-                    try
+                    Invoker = async () =>
                     {
-                        completion.SetResult(await action());
-                    }
-                    catch (Exception ex)
-                    {
-                        completion.SetException(ex);
-                    }
-                },
-                Cancel = () => completion.TrySetCanceled(new CancellationToken(canceled: true)),
-            });
+                        try
+                        {
+                            completion.SetResult(await action());
+                        }
+                        catch (Exception ex)
+                        {
+                            completion.SetException(ex);
+                        }
+                    },
+                    Cancel = () => completion.TrySetCanceled(new CancellationToken(canceled: true)),
+                });
+            }
+        }
+
+        if (readyQueue is not null)
+        {
+            // Outside Gate: EnqueueCore takes the lock itself.
+            return EnqueueCore(readyQueue, action);
+        }
+
+        if (cancelledByShutdown)
+        {
+            Interlocked.Increment(ref _postAfterCallbackDroppedCount);
         }
 
         return completion.Task;

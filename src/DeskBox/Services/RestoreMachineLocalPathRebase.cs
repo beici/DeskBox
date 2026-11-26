@@ -157,22 +157,54 @@ internal static class RestoreMachineLocalPathRebase
         }
 
         string trimmed = path.Trim();
-        if (!IsStrictlyUnderRoot(trimmed, sourceProfile))
-        {
-            return false;
-        }
-
-        string suffix = trimmed[sourceProfile.TrimEnd('\\', '/').Length..].TrimStart('\\', '/');
+        string normalizedSource;
+        string normalizedTarget;
+        string candidate;
         try
         {
-            rebasedPath = Path.GetFullPath(Path.Combine(targetProfile, suffix));
+            // Normalize before the prefix test. A raw
+            // "C:\Users\A\..\..\Windows" starts with the profile text but
+            // resolves outside it, and the suffix would then carry the ".."
+            // segments into the rebased path.
+            normalizedSource = Path.GetFullPath(sourceProfile).TrimEnd('\\', '/');
+            normalizedTarget = Path.GetFullPath(targetProfile).TrimEnd('\\', '/');
+            candidate = Path.GetFullPath(trimmed);
         }
         catch
         {
             return false;
         }
 
-        return true;
+        if (!IsStrictlyUnderRoot(candidate, normalizedSource))
+        {
+            return false;
+        }
+
+        string suffix = candidate[normalizedSource.Length..].TrimStart('\\', '/');
+        try
+        {
+            string rebased = Path.GetFullPath(Path.Combine(normalizedTarget, suffix));
+
+            // Fail closed: the suffix is still archive-provided text, so verify
+            // the normalized result really lands inside the current profile.
+            if (!IsUnderRootOrEqual(rebased, normalizedTarget))
+            {
+                return false;
+            }
+
+            rebasedPath = rebased;
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool IsUnderRootOrEqual(string path, string root)
+    {
+        return string.Equals(path, root, StringComparison.OrdinalIgnoreCase)
+            || IsStrictlyUnderRoot(path, root);
     }
 
     private static bool IsStrictlyUnderRoot(string path, string root)

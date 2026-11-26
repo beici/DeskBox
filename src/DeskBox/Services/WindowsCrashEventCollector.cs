@@ -301,7 +301,7 @@ internal sealed class WindowsCrashEventCollector
         return await RunProcessAsync(startInfo, cancellationToken);
     }
 
-    private static async Task<string> RunProcessAsync(
+    internal static async Task<string> RunProcessAsync(
         ProcessStartInfo startInfo,
         CancellationToken cancellationToken)
     {
@@ -311,9 +311,17 @@ internal sealed class WindowsCrashEventCollector
             throw new InvalidOperationException("wevtutil failed to start.");
         }
 
-        string output = await process.StandardOutput.ReadToEndAsync(cancellationToken);
-        _ = await process.StandardError.ReadToEndAsync(cancellationToken);
-        await process.WaitForExitAsync(cancellationToken);
+        // Both drains must be in flight before either is awaited: a failed
+        // query can emit more than one pipe buffer of diagnostics on stderr,
+        // and a sequential drain leaves the child blocked writing that stream
+        // while this method waits for stdout to close - a deadlock, not a
+        // slow path. Every other process helper in the app already drains
+        // both streams concurrently.
+        Task<string> outputTask = process.StandardOutput.ReadToEndAsync(cancellationToken);
+        Task<string> errorTask = process.StandardError.ReadToEndAsync(cancellationToken);
+        string output = await outputTask.ConfigureAwait(false);
+        _ = await errorTask.ConfigureAwait(false);
+        await process.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
         if (string.IsNullOrWhiteSpace(output))
         {
             throw new InvalidOperationException(

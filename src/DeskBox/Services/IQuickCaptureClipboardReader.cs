@@ -208,6 +208,11 @@ public sealed class WindowsQuickCaptureClipboardReader : IQuickCaptureClipboardR
     private static async Task<byte[]?> TryDecodeStreamAsPngAsync(IRandomAccessStream stream)
     {
         var decoder = await BitmapDecoder.CreateAsync(stream);
+        if (!IsWithinDecodeBudget(decoder))
+        {
+            return null;
+        }
+
         using var outputStream = new InMemoryRandomAccessStream();
         var encoder = await BitmapEncoder.CreateAsync(BitmapEncoder.PngEncoderId, outputStream);
         encoder.SetSoftwareBitmap(await decoder.GetSoftwareBitmapAsync());
@@ -221,12 +226,37 @@ public sealed class WindowsQuickCaptureClipboardReader : IQuickCaptureClipboardR
         return bytes;
     }
 
+    // The 12 MB payload guard upstream measures the encoded PNG, so a flat
+    // 12000x12000 screenshot slips through at a few hundred kilobytes and then
+    // decodes to roughly 576 MB of BGRA. Check the pixel dimensions before the
+    // decoder materializes a frame and refuse anything that cannot fit.
+    private const long MaxDecodedPixels = 40_000_000;
+
+    private static bool IsWithinDecodeBudget(BitmapDecoder decoder)
+    {
+        long pixels = (long)decoder.PixelWidth * decoder.PixelHeight;
+        if (pixels <= MaxDecodedPixels)
+        {
+            return true;
+        }
+
+        App.Log(
+            $"[QuickCaptureClipboardReader] Skipped {decoder.PixelWidth}x{decoder.PixelHeight} " +
+            $"clipboard image: {pixels} pixels exceeds the {MaxDecodedPixels} decode budget.");
+        return false;
+    }
+
     private static async Task<byte[]?> TryReadStorageFileAsPngAsync(StorageFile file)
     {
         try
         {
             using var stream = await file.OpenReadAsync();
             var decoder = await BitmapDecoder.CreateAsync(stream);
+            if (!IsWithinDecodeBudget(decoder))
+            {
+                return null;
+            }
+
             using var outputStream = new InMemoryRandomAccessStream();
             var encoder = await BitmapEncoder.CreateAsync(BitmapEncoder.PngEncoderId, outputStream);
             encoder.SetSoftwareBitmap(await decoder.GetSoftwareBitmapAsync());

@@ -415,6 +415,12 @@ public sealed partial class SearchPopupViewModel : ObservableObject, IDisposable
         if (!IsQueryActive)
         {
             RebuildTabs();
+            // The home tab is created while the recommendation pool is still
+            // empty, and RebuildTabs only refreshes counts once the structure
+            // matches, so it never reassigns SelectedTab and never raises the
+            // selection callback that rebuilds the visible rows. Rebuild them
+            // here so recommendations that arrive later actually reach the tab.
+            RebuildCurrentResults(preserveSelection: true);
         }
     }
 

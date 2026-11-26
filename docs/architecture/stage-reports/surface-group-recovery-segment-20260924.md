@@ -71,7 +71,7 @@ check the no-host quarantine and later rebuild. Then perform normal physical
 merge, member switch, detach and dissolve gestures before declaring D accepted.
 
 An unlaunched profile for that run is prepared at
-`C:/Users/simon/AppData/Local/DeskBox-Dev/architecture-d-visible-fault-20260924`.
+`C:/Users/developer/AppData/Local/DeskBox-Dev/architecture-d-visible-fault-20260924`.
 It contains two visible File widgets, `故障注入-源` and `故障注入-目标`, with separate
 sample folders under the same profile; its managed storage root is also inside
 that profile. Close the current DeskBox instance before launching the canonical
@@ -135,7 +135,7 @@ The combined candidate added Debug-only, isolated-data-root fault points
 `merge-recovery-target-unavailable` and `merge-recovery-rebuild` so the branch
 with no adoptable target and no replacement host could be exercised without
 changing Release behavior. The test profile at
-`C:/Users/simon/AppData/Local/DeskBox-Dev/architecture-d-no-host-20260924`
+`C:/Users/developer/AppData/Local/DeskBox-Dev/architecture-d-no-host-20260924`
 started with two visible File widgets and intact sample files. At 18:45:00,
 the user combined the widgets while five fault stages were active:
 `merge-post-save-commit`, `merge-rollback-save`,
@@ -154,7 +154,7 @@ group appeared and member switching worked. This verifies durable recovery
 from the no-host quarantine case on the current Windows device.
 
 A separate profile at
-`C:/Users/simon/AppData/Local/DeskBox-Dev/architecture-d-reused-detach-20260924`
+`C:/Users/developer/AppData/Local/DeskBox-Dev/architecture-d-reused-detach-20260924`
 tested the actual drag-detach path. A title-bar menu removal first produced
 `reusedSurface=False`, so that gesture did not exercise the rollback branch.
 After re-merging, the user's first drag of the active member tab outside the
@@ -179,7 +179,7 @@ detach branch also requires a visible host. The existing
 again (1/1).
 
 To test the persisted edge rather than assume it, an isolated copy at
-`C:/Users/simon/AppData/Local/DeskBox-Dev/architecture-d-hidden-normalize-20260924`
+`C:/Users/developer/AppData/Local/DeskBox-Dev/architecture-d-hidden-normalize-20260924`
 was seeded with one visible group, two members, and one member deliberately
 marked `IsVisible=false`. On Debug startup, the layout was rewritten with
 both members visible while the group remained intact. Startup reported 35

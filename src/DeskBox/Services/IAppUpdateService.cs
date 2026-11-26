@@ -40,7 +40,7 @@ public interface IAppUpdateService
         IProgress<AppUpdateDownloadProgress>? progress = null,
         CancellationToken cancellationToken = default);
     void ClearLastDownloadedInstaller();
-    AppUpdateInstallResult StartInstallerHelper(
+    Task<AppUpdateInstallResult> StartInstallerHelperAsync(
         string installerPath,
         bool silent = true,
         string? appCultureName = null);

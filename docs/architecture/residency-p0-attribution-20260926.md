@@ -35,4 +35,4 @@
 ## 工艺记录（如实）
 
 - framework Release 构建不认 `DESKBOX_DEV_DATA_ROOT`（`DeskBoxDataPathService.ResolveConfiguredRoot` 为 `#if DEBUG` 门控）。测量用临时解除门控的本地构建完成，**临时改动已全部还原，工作树与 PR #430 一致**；期间一次误判导致短暂怀疑真实 profile 被写——经快照比对确认为虚惊（真实 profile 0 格子、内容一致、仅 mtime 变化），零数据影响。
-- 采样原始日志保留在 `C:/Users/simon/AppData/Local/DeskBox-Dev/residency-p0-20260926-groups/DeskBox.log`。
+- 采样原始日志保留在 `C:/Users/developer/AppData/Local/DeskBox-Dev/residency-p0-20260926-groups/DeskBox.log`。

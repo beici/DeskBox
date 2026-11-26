@@ -38,7 +38,7 @@
 - AOT 条件编译：x64 / win-x64、`DeskBoxAotAudit=true`、`DeskBoxAotSmokeHarness=true`、`DeskBoxRustNative=true` 的 Release build 通过，0 错误。构建报告 890 个警告，包含 WMC1510 等绑定提示；这是条件编译验证，没有执行 Native AOT publish/link 或发布包 smoke。
 - AOT 构建使用临时 artifacts 和独立 NuGet lock 路径。普通仓库锁文件不包含 AOT 隐式编译器依赖，初次 locked restore 失败后改用隔离的 AOT restore；仓库锁文件未改动。
 - 最终 canonical Debug 进程：`src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe`；2026-09-22 20:01 核验 PID 22844，仓库下只运行这一个 DeskBox 实例，Medium 完整性。
-- 使用独立开发数据目录 `C:/Users/simon/AppData/Local/DeskBox-Dev/todo-architecture-20260922-a82b40bd` 启动，预置空数据和启用的 Todo 提醒。日志确认提醒实例按需创建一次、设置窗口完成构造和加载、启动 35 步中 0 degraded / 0 failed。原安装版进程继续运行。
+- 使用独立开发数据目录 `C:/Users/developer/AppData/Local/DeskBox-Dev/todo-architecture-20260922-a82b40bd` 启动，预置空数据和启用的 Todo 提醒。日志确认提醒实例按需创建一次、设置窗口完成构造和加载、启动 35 步中 0 degraded / 0 failed。原安装版进程继续运行。
 - `git diff --check`：通过。
 
 可复查的本地证据：`tests/DeskBox.Tests/TestResults/todo-architecture-full-final.trx`，以及 `%TEMP%/deskbox-todo-architecture-full-final.log`、`%TEMP%/deskbox-todo-architecture-aot-build.log`、`%TEMP%/deskbox-todo-architecture-debug-final.log`。日志和构建产物不加入版本控制。
@@ -82,7 +82,7 @@
 - 最终全量 x64 测试：4,085/4,085 通过。首次全量唯一失败为旧 AOT 源码测试把 `_searchSettingsViewModel.Dispose()` 子串误认成 `ViewModel.Dispose()`；精确匹配主属性后仍保留“先解除绑定、后释放主 ViewModel”的顺序要求。
 - 最终 AOT 条件编译通过，0 错误、888 警告，含 WMC1510 等绑定提示。采用 x64/win-x64、AOT audit 与 smoke 条件编译、隔离 artifacts/lock 路径；未执行 Native AOT publish/link 或发布包运行验证。
 - 最终 canonical Debug 构建：22 警告、0 错误。2026-09-22 20:46 核验进程 PID 23652，路径为 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe`，仓库下唯一 DeskBox 实例，Medium 完整性。
-- 开发数据目录为 `C:/Users/simon/AppData/Local/DeskBox-Dev/search-architecture-20260922-42d41e6f`。预置 Search 功能启用、Everything 查询授权关闭、搜索快捷键关闭；启动日志确认搜索历史/快捷键服务/Everything provider 各初始化一次，设置窗口完成加载，启动 36 步中 0 degraded / 0 failed。未用此启动检查冒充 Search 页或 Everything IPC 实机验收。
+- 开发数据目录为 `C:/Users/developer/AppData/Local/DeskBox-Dev/search-architecture-20260922-42d41e6f`。预置 Search 功能启用、Everything 查询授权关闭、搜索快捷键关闭；启动日志确认搜索历史/快捷键服务/Everything provider 各初始化一次，设置窗口完成加载，启动 36 步中 0 degraded / 0 failed。未用此启动检查冒充 Search 页或 Everything IPC 实机验收。
 - `git diff --check` 通过；SearchSettingsSection 的 App.Current 和具体设置/搜索运行时类型引用均为 0。
 
 第二批证据使用 `tests/DeskBox.Tests/TestResults/search-architecture-full-final.trx` 及 `%TEMP%/deskbox-search-architecture-*.log`。实际页面点击、快捷键设备行为和 Everything 实例联调仍需人工验收。
@@ -135,7 +135,7 @@ Generic Host、程序集拆分、WidgetManager 的 Z-order/托盘动画拆分继
 - 最终全量 x64 测试 4,102/4,102 通过，包含手动/定时重叠、排队取消、提交排空、重试、配置重入、刷盘失败、退出步骤故障、上传确认前/后取消、保留清理取消及观察者异常。
 - AOT 条件编译通过：x64/win-x64、audit + smoke 编译配置，888 警告、0 错误。没有做 Native AOT publish/link 或发布包运行验证。
 - 最终 canonical Debug 构建：22 警告、0 错误。2026-09-22 21:50 核验 PID 33600，仓库下唯一 DeskBox 实例，路径为 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe`，Medium 完整性。
-- 独立开发数据为 `C:/Users/simon/AppData/Local/DeskBox-Dev/backup-architecture-20260922-8b0415bf`，仅放入样例配置，启用本地自动备份（5 分钟、保留 2 份），未配置云端。启动生成 21:50 的快照，5 分钟调度又生成 21:55 的快照；读取最新 ZIP，核对 `manifest.json` 所列两个数据文件的长度和 SHA-256 全部一致。启动 35 步中 0 degraded / 0 failed。
+- 独立开发数据为 `C:/Users/developer/AppData/Local/DeskBox-Dev/backup-architecture-20260922-8b0415bf`，仅放入样例配置，启用本地自动备份（5 分钟、保留 2 份），未配置云端。启动生成 21:50 的快照，5 分钟调度又生成 21:55 的快照；读取最新 ZIP，核对 `manifest.json` 所列两个数据文件的长度和 SHA-256 全部一致。启动 35 步中 0 degraded / 0 failed。
 - `git diff --check` 通过。
 - 使用模拟 WebDAV 传输验证取消边界；真实服务器联调和用户点击退出时的实机表现尚未验收。
 
@@ -168,7 +168,7 @@ Generic Host、程序集拆分、WidgetManager 的 Z-order/托盘动画拆分继
 - 全量回归后补充的上传完成端点断言，云备份传输定向测试 60/60 通过。
 - AOT 条件编译：x64/win-x64，audit + smoke 编译配置，888 警告、0 错误；未做 Native AOT publish/link 或发布包运行验证。
 - canonical Debug 构建：22 警告、0 错误。2026-09-23 09:45 最终核验 PID 6632，仓库下只有一个 DeskBox 实例，路径为 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe`；启动器为 Medium 完整性。
-- 独立开发数据目录：`C:/Users/simon/AppData/Local/DeskBox-Dev/backup-settings-architecture-20260923-c6834218`，关闭自动备份、云端配置和实验开关。启动日志显示设置窗口构造完成、35 个启动步骤中 0 degraded / 0 failed，未见备份设置错误或致命异常。此项只证明启动和默认设置页装配；真实 WebDAV、密码输入、云备份页面与恢复对话框的设备交互仍需人工验收。
+- 独立开发数据目录：`C:/Users/developer/AppData/Local/DeskBox-Dev/backup-settings-architecture-20260923-c6834218`，关闭自动备份、云端配置和实验开关。启动日志显示设置窗口构造完成、35 个启动步骤中 0 degraded / 0 failed，未见备份设置错误或致命异常。此项只证明启动和默认设置页装配；真实 WebDAV、密码输入、云备份页面与恢复对话框的设备交互仍需人工验收。
 - `git diff --check` 通过；未提交、推送或合并并行实验改动。
 
 测试记录：`tests/DeskBox.Tests/TestResults/backup-settings-full-final3-20260923.trx`；构建与测试日志位于 `%TEMP%/deskbox-backup-settings-*.log`。测试数据使用独立开发目录，不使用正式用户配置或系统凭据。
@@ -196,7 +196,7 @@ Generic Host、程序集拆分、WidgetManager 的 Z-order/托盘动画拆分继
 - 最终全量 x64 测试 4,120/4,120 通过，记录在 `tests/DeskBox.Tests/TestResults/quickcapture-architecture-full-final3-20260923.trx`。覆盖新协调器、单监听运行时、迟到读取取消及拒写、停用及重置等待、默认/外部设置归一化和原有功能回归。
 - AOT 条件编译通过：x64/win-x64、audit + smoke 配置，888 警告、0 错误。未执行 Native AOT publish/link 或发布包运行验证。
 - canonical Debug 构建：22 警告、0 错误。2026-09-23 10:40 最终核验 PID 36108，仓库下只有一个 DeskBox 实例，路径为 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe`；启动器为 Medium 完整性。
-- 独立开发数据目录 `C:/Users/simon/AppData/Local/DeskBox-Dev/quickcapture-architecture-20260923-32e4264d` 关闭了录制和实验开关。日志确认设置窗口构造完成、35 个启动步骤中 0 degraded / 0 failed、没有创建剪贴板监听或出现 QuickCapture 错误。此项验证装配与关闭状态，实际系统剪贴板和 QuickCapture 页面交互仍需人工验收。
+- 独立开发数据目录 `C:/Users/developer/AppData/Local/DeskBox-Dev/quickcapture-architecture-20260923-32e4264d` 关闭了录制和实验开关。日志确认设置窗口构造完成、35 个启动步骤中 0 degraded / 0 failed、没有创建剪贴板监听或出现 QuickCapture 错误。此项验证装配与关闭状态，实际系统剪贴板和 QuickCapture 页面交互仍需人工验收。
 - `git diff --check` 通过；未提交、推送或混入并行内存实验改动。自动测试不能替代系统剪贴板与真实 UI 的设备交互验收。
 
 ## 第六批：Search 总开关与全局运行时入口
@@ -221,7 +221,7 @@ Generic Host、程序集拆分、WidgetManager 的 Z-order/托盘动画拆分继
 - 全量 x64 测试 4,125/4,125 通过，记录在 `tests/DeskBox.Tests/TestResults/search-master-architecture-full-20260923.trx`。
 - AOT 条件编译通过：x64/win-x64、audit + smoke 配置，888 警告、0 错误。未做 Native AOT publish/link 或发布包运行验证。
 - canonical Debug 构建：11 警告、0 错误。2026-09-23 10:59 核验 PID 17928，仓库下只有一个 DeskBox 实例，路径为 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe`；启动器为 Medium 完整性。
-- 独立开发数据目录 `C:/Users/simon/AppData/Local/DeskBox-Dev/search-master-architecture-20260923-187bf5e4` 关闭 Search 功能与热键。日志确认设置窗口构造完成、35 个启动步骤中 0 degraded / 0 failed，没有建立 Everything provider 或记录 Search 错误。此项只验证装配及禁用状态；测试中的假宿主和启动日志无法替代 Everything IPC、系统热键及真实 Search 页交互验收。
+- 独立开发数据目录 `C:/Users/developer/AppData/Local/DeskBox-Dev/search-master-architecture-20260923-187bf5e4` 关闭 Search 功能与热键。日志确认设置窗口构造完成、35 个启动步骤中 0 degraded / 0 failed，没有建立 Everything provider 或记录 Search 错误。此项只验证装配及禁用状态；测试中的假宿主和启动日志无法替代 Everything IPC、系统热键及真实 Search 页交互验收。
 - `git diff --check` 通过；未提交、推送或混入并行内存实验改动。
 
 ## 第七批：WidgetManager 内容窗口注册与清理
@@ -240,7 +240,7 @@ Generic Host、程序集拆分、WidgetManager 的 Z-order/托盘动画拆分继
 - 全量 x64 测试 4,130/4,130 通过，记录在 `tests/DeskBox.Tests/TestResults/window-registration-full-20260923.trx`；包含内容注册身份边界及原有分组、Surface、文件窗口回归。
 - AOT 条件编译通过：x64/win-x64、audit + smoke 配置，888 警告、0 错误。未执行 Native AOT publish/link 或发布包运行验证。
 - canonical Debug 构建：11 警告、0 错误。2026-09-23 11:31 核验 PID 41836，仓库下只有一个 DeskBox 实例，路径为 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe`；启动器为 Medium 完整性。
-- 独立开发数据目录 `C:/Users/simon/AppData/Local/DeskBox-Dev/window-registration-20260923-2716c2d1` 不创建可见格子，也关闭剪贴板录制和热键。日志确认 WidgetManager 与设置窗口构造完成，35 个启动步骤中 0 degraded / 0 failed，没有窗口注册错误或致命异常。此项只验证装配与空窗口启动；真实分组切换、文件拖拽及动画仍需设备验收。
+- 独立开发数据目录 `C:/Users/developer/AppData/Local/DeskBox-Dev/window-registration-20260923-2716c2d1` 不创建可见格子，也关闭剪贴板录制和热键。日志确认 WidgetManager 与设置窗口构造完成，35 个启动步骤中 0 degraded / 0 failed，没有窗口注册错误或致命异常。此项只验证装配与空窗口启动；真实分组切换、文件拖拽及动画仍需设备验收。
 - `git diff --check` 通过；未提交、推送或混入并行内存实验改动。
 
 ## 第八批：文件格子会话的身份与清理
@@ -259,7 +259,7 @@ Generic Host、程序集拆分、WidgetManager 的 Z-order/托盘动画拆分继
 - 全量 x64 测试 4,134/4,134 通过，记录在 `tests/DeskBox.Tests/TestResults/file-session-architecture-full-20260923.trx`，包含文件会话身份边界与原有 Surface、分组、存储清理回归。
 - AOT 条件编译通过：x64/win-x64、audit + smoke 配置，888 警告、0 错误。未执行 Native AOT publish/link 或发布包运行验证。
 - canonical Debug 构建：11 警告、0 错误。2026-09-23 11:58 核验 PID 24452，仓库下只有一个 DeskBox 实例，路径为 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe`；启动器为 Medium 完整性。
-- 独立开发数据目录 `C:/Users/simon/AppData/Local/DeskBox-Dev/file-session-architecture-20260923-5364728d` 未创建可见格子，也关闭剪贴板录制与热键。日志确认 WidgetManager 与设置窗口构造完成，35 个启动步骤中 0 degraded / 0 failed，没有文件会话错误或致命异常。此项只验证装配与空窗口启动；实际文件拖拽和组切换仍需设备验收。
+- 独立开发数据目录 `C:/Users/developer/AppData/Local/DeskBox-Dev/file-session-architecture-20260923-5364728d` 未创建可见格子，也关闭剪贴板录制与热键。日志确认 WidgetManager 与设置窗口构造完成，35 个启动步骤中 0 degraded / 0 failed，没有文件会话错误或致命异常。此项只验证装配与空窗口启动；实际文件拖拽和组切换仍需设备验收。
 - `git diff --check` 通过；未提交、推送或混入并行内存实验改动。
 
 ## 第九批：Surface 宿主声明的提交与回滚
@@ -276,7 +276,7 @@ Generic Host、程序集拆分、WidgetManager 的 Z-order/托盘动画拆分继
 - 最终全量 x64 测试 4,139/4,139 通过，记录在 `tests/DeskBox.Tests/TestResults/surface-registry-full-final2-20260923.trx`。
 - AOT 条件编译通过：x64/win-x64、audit + smoke 配置，888 警告、0 错误；没有执行 Native AOT publish/link 或发布包运行验证。
 - canonical Debug 构建：22 警告、0 错误。2026-09-23 12:25 最终核验 PID 7860，仓库下只有一个 DeskBox 实例，路径为 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe`，进程为 Medium 完整性。
-- 独立开发数据目录 `C:/Users/simon/AppData/Local/DeskBox-Dev/surface-registry-20260923-d299a602` 使用空格子布局并关闭功能热键、剪贴板录制和自动备份。日志确认 WidgetManager 和设置窗口构造完成，35 个启动步骤中 0 degraded / 0 failed。此项只验证空布局启动装配；真实分组提升、拆离和首帧动画仍需设备验收。
+- 独立开发数据目录 `C:/Users/developer/AppData/Local/DeskBox-Dev/surface-registry-20260923-d299a602` 使用空格子布局并关闭功能热键、剪贴板录制和自动备份。日志确认 WidgetManager 和设置窗口构造完成，35 个启动步骤中 0 degraded / 0 failed。此项只验证空布局启动装配；真实分组提升、拆离和首帧动画仍需设备验收。
 - `git diff --check` 通过；未提交、推送或合并并行实验改动。
 
 ## 第十批：Surface 成员声明转移与拓扑对账
@@ -295,7 +295,7 @@ Generic Host、程序集拆分、WidgetManager 的 Z-order/托盘动画拆分继
 - 最终全量 x64 测试 4,154/4,154 通过，记录在 `tests/DeskBox.Tests/TestResults/surface-claim-transfer-full-final-20260923.trx`。
 - AOT 条件编译通过：x64/win-x64、audit + smoke 配置，888 警告、0 错误；没有执行 Native AOT publish/link 或发布包运行验证。
 - canonical Debug 构建：22 警告、0 错误。2026-09-23 13:05 最终核验 PID 12192，仓库下只有一个 DeskBox 实例，路径为 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe`，进程为 Medium 完整性。
-- 独立开发数据目录 `C:/Users/simon/AppData/Local/DeskBox-Dev/surface-claim-transfer-20260923-27ff52b1` 使用空格子布局并关闭功能热键、剪贴板录制和自动备份。日志确认 WidgetManager 和设置窗口构造完成，35 个启动步骤中 0 degraded / 0 failed。未得到真实分组合并、拆离或解散的设备日志；自动化假宿主测试与空布局启动不能代替实际窗口、拖动及动画验收。
+- 独立开发数据目录 `C:/Users/developer/AppData/Local/DeskBox-Dev/surface-claim-transfer-20260923-27ff52b1` 使用空格子布局并关闭功能热键、剪贴板录制和自动备份。日志确认 WidgetManager 和设置窗口构造完成，35 个启动步骤中 0 degraded / 0 failed。未得到真实分组合并、拆离或解散的设备日志；自动化假宿主测试与空布局启动不能代替实际窗口、拖动及动画验收。
 - `git diff --check` 通过；未提交、推送或合并并行实验改动。
 
 ## 第十一批：分组持久化后窗口失败的补偿
@@ -312,7 +312,7 @@ Generic Host、程序集拆分、WidgetManager 的 Z-order/托盘动画拆分继
 - 首次全量测试 4,157/4,158：唯一失败是设置切片访问门禁发现新增 2 处平铺访问。新代码已改为通过 `WidgetLayout` 切片写入，门禁单测通过；最终全量 x64 测试 4,158/4,158 通过，记录在 `tests/DeskBox.Tests/TestResults/group-replacement-recovery-full-final2-20260923.trx`。未扩张旧访问清单。
 - AOT 条件编译通过：x64/win-x64、audit + smoke 配置，888 警告、0 错误；没有执行 Native AOT publish/link 或发布包运行验证。
 - canonical Debug 构建：22 警告、0 错误。2026-09-23 14:06 最终核验 PID 9484，仓库下只有一个 DeskBox 实例，路径为 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe`，进程为 Medium 完整性。
-- 独立开发数据目录 `C:/Users/simon/AppData/Local/DeskBox-Dev/group-recovery-20260923-78703819` 使用空格子布局并关闭功能热键、剪贴板录制和自动备份。日志确认设置窗口完成构造、35 个启动步骤中 0 degraded / 0 failed。此项只验证装配；真实分组窗口的创建、首帧、拖动和动画仍需设备验收。
+- 独立开发数据目录 `C:/Users/developer/AppData/Local/DeskBox-Dev/group-recovery-20260923-78703819` 使用空格子布局并关闭功能热键、剪贴板录制和自动备份。日志确认设置窗口完成构造、35 个启动步骤中 0 degraded / 0 failed。此项只验证装配；真实分组窗口的创建、首帧、拖动和动画仍需设备验收。
 - `git diff --check` 通过；未提交、推送或合并并行实验改动。
 
 ## 第十二批：复用拆离的持久化回滚与设备检查
@@ -326,7 +326,7 @@ Generic Host、程序集拆分、WidgetManager 的 Z-order/托盘动画拆分继
 - Surface、分组、呈现、设置访问门禁及故障探针定向测试 235/235 通过；最终移除临时启动动作入口后，全量 x64 测试 4,166/4,166 通过，记录在 `tests/DeskBox.Tests/TestResults/reused-detach-rollback-final-clean-20260923.trx`。用例覆盖回滚写盘成功与失败时的内存/Registry 归属，以及写盘确认前不恢复旧组声明。
 - AOT 条件编译通过：x64/win-x64、audit + smoke 配置，888 警告、0 错误；未执行 Native AOT publish/link 或发布包运行验证。canonical Debug 构建 22 警告、0 错误。
 - 独立配置中的真实 HWND 检查：正常复用拆离从 1 个组宿主变为 2 个可见独立宿主，原 HWND `0x9B0E5C` 保留；替换创建失败时旧组与原 HWND `0xE610DA` 保留；替换首帧失败时回滚写盘成功，旧组与原 HWND `0x420210` 保留，替换窗口不再可见；首帧失败且注入回滚写盘拒绝时磁盘组数为 0、Registry 有 2 个 Surface，两个实际 HWND 均可见。合并检查中源 HWND 关闭、目标 HWND 保留，2 个窗口归为 1 个组 Surface；解散检查中旧组 HWND 关闭，出现 2 个可见独立窗口。上述操作由隔离 Debug 诊断入口自动触发，完成后入口已移除；它验证了 Win32 HWND/注册关系，不等同于用户拖拽手势、视觉动画或窗口层级的人工验收。
-- 最终空布局 Debug 使用 `C:/Users/simon/AppData/Local/DeskBox-Dev/reused-detach-final-20260923-80ffe2f9`，2026-09-23 15:07 核验 PID 39020，仓库下唯一实例，路径为 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe`，Medium 完整性；设置窗口构造完成，启动 35 步中 0 degraded / 0 failed。`git diff --check` 通过，未提交或推送。
+- 最终空布局 Debug 使用 `C:/Users/developer/AppData/Local/DeskBox-Dev/reused-detach-final-20260923-80ffe2f9`，2026-09-23 15:07 核验 PID 39020，仓库下唯一实例，路径为 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe`，Medium 完整性；设置窗口构造完成，启动 35 步中 0 degraded / 0 failed。`git diff --check` 通过，未提交或推送。
 
 ## 第十三批：Todo 布局设置的单一写入入口
 
@@ -339,7 +339,7 @@ Generic Host、程序集拆分、WidgetManager 的 Z-order/托盘动画拆分继
 - Todo 协调器、设置切片/模块边界和 AOT 定向测试在最终小幅时序调整后 529/529 通过。新增用例覆盖布局模式与旧兼容字段同时写入、宽布局自动选中、外部变化刷新、默认值重置、持久化往返和协调器停止后的失败回退。
 - 最终全量 x64 测试 4,169/4,169 通过，记录在 `tests/DeskBox.Tests/TestResults/todo-layout-writer-full-final-20260923.trx`。既有 JSON 默认值、序列化、设置绑定与 Surface 回归均通过。
 - AOT 条件编译通过：x64/win-x64、audit + smoke 配置，888 警告、0 错误；未执行 Native AOT publish/link 或发布包运行验证。canonical Debug 构建 22 警告、0 错误。
-- 独立开发数据目录 `C:/Users/simon/AppData/Local/DeskBox-Dev/todo-layout-final-20260923-ad163b26` 预置 `SinglePane`、兼容宽布局关闭、自动选中关闭及空格子布局。2026-09-23 15:28 核验 PID 3964，仓库下唯一实例，路径为 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe`，Medium 完整性。设置窗口构造完成，启动 35 步中 0 degraded / 0 failed，三个磁盘字段保持一致。此项验证装配与既有状态加载；Todo 设置页实际点击、运行中宽窄布局切换仍需设备交互验收。
+- 独立开发数据目录 `C:/Users/developer/AppData/Local/DeskBox-Dev/todo-layout-final-20260923-ad163b26` 预置 `SinglePane`、兼容宽布局关闭、自动选中关闭及空格子布局。2026-09-23 15:28 核验 PID 3964，仓库下唯一实例，路径为 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe`，Medium 完整性。设置窗口构造完成，启动 35 步中 0 degraded / 0 failed，三个磁盘字段保持一致。此项验证装配与既有状态加载；Todo 设置页实际点击、运行中宽窄布局切换仍需设备交互验收。
 - `git diff --check` 通过；未提交、推送或合并并行实验改动。
 
 ## 第十四批：Todo 默认筛选与标签可见性的联动写入
@@ -355,7 +355,7 @@ Generic Host、程序集拆分、WidgetManager 的 Z-order/托盘动画拆分继
 - 最终无效外部配置边界修复后的定向 x64 测试 657/657 通过，覆盖选择隐藏筛选时自动显示标签、隐藏当前默认标签后的顺序回退、最后一个标签不能消失、标签栏开关、外部刷新、默认重置与持久化往返。
 - 最终全量 x64 测试 4,173/4,173 通过，记录在 `tests/DeskBox.Tests/TestResults/todo-tab-writer-full-final-20260923.trx`；原设置、绑定、AOT 契约及 Surface 回归通过。
 - AOT 条件编译通过：x64/win-x64、audit + smoke 配置，888 警告、0 错误；未执行 Native AOT publish/link 或发布包运行验证。canonical Debug 构建 22 警告、0 错误。
-- 独立开发数据目录 `C:/Users/simon/AppData/Local/DeskBox-Dev/todo-tab-writer-20260923-8e4dec31` 预置 `ThisWeek` 为默认筛选及唯一可见标签，其他功能与热键关闭、格子布局为空。2026-09-23 15:54 核验 PID 36904，仓库下唯一实例，路径为 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe`，Medium 完整性；设置窗口构造完成，启动 35 步中 0 degraded / 0 failed，磁盘筛选/标签组合保持一致。此项只验证装配与已保存状态加载；Todo 设置页实际点击和运行中格子切换仍需设备验收。
+- 独立开发数据目录 `C:/Users/developer/AppData/Local/DeskBox-Dev/todo-tab-writer-20260923-8e4dec31` 预置 `ThisWeek` 为默认筛选及唯一可见标签，其他功能与热键关闭、格子布局为空。2026-09-23 15:54 核验 PID 36904，仓库下唯一实例，路径为 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe`，Medium 完整性；设置窗口构造完成，启动 35 步中 0 degraded / 0 failed，磁盘筛选/标签组合保持一致。此项只验证装配与已保存状态加载；Todo 设置页实际点击和运行中格子切换仍需设备验收。
 - `git diff --check` 通过；未提交、推送或合并并行实验改动。
 
 ## 第十五批：Todo 内容密度与文字大小设置
@@ -370,7 +370,7 @@ Generic Host、程序集拆分、WidgetManager 的 Z-order/托盘动画拆分继
 
 - Todo、SettingsService、设置切片/模块边界、AOT 与设置同步定向 x64 测试 677/677 通过，新增用例覆盖字号 `0` 继承全局值、显式字号覆盖后的独立保持、半点归一化、预览行数上下界、默认恢复、持久化往返与停止后拒写。
 - 全量 x64 测试 4,176/4,176 通过，记录在 `tests/DeskBox.Tests/TestResults/todo-density-writer-full-20260923.trx`。AOT 条件编译通过：x64/win-x64、audit + smoke 配置，888 警告、0 错误；未执行 Native AOT publish/link 或发布包运行验证。
-- canonical Debug 最终构建 22 警告、0 错误。独立开发数据目录 `C:/Users/simon/AppData/Local/DeskBox-Dev/todo-density-20260923-93839b4b` 预置全局字号 12.5、Todo 预览 4 行、列表字号覆盖值 0、正文覆盖值 13.5 及空格子布局。2026-09-23 17:47 核验 PID 38288，仓库下唯一实例，路径为 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe`，Medium 完整性。设置窗口构造完成，启动 35 步中 0 degraded / 0 failed，磁盘字段保持原值。此项验证装配与加载，未代替 Todo 设置页滑块拖动和运行中格子字号变化的设备验收。
+- canonical Debug 最终构建 22 警告、0 错误。独立开发数据目录 `C:/Users/developer/AppData/Local/DeskBox-Dev/todo-density-20260923-93839b4b` 预置全局字号 12.5、Todo 预览 4 行、列表字号覆盖值 0、正文覆盖值 13.5 及空格子布局。2026-09-23 17:47 核验 PID 38288，仓库下唯一实例，路径为 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe`，Medium 完整性。设置窗口构造完成，启动 35 步中 0 degraded / 0 failed，磁盘字段保持原值。此项验证装配与加载，未代替 Todo 设置页滑块拖动和运行中格子字号变化的设备验收。
 - `git diff --check` 通过；未提交、推送或合并并行实验改动。
 
 ## 第十六批：Todo 输入行为设置的写入归属
@@ -383,7 +383,7 @@ Generic Host、程序集拆分、WidgetManager 的 Z-order/托盘动画拆分继
 
 - Todo 协调器、Todo 运行时、SettingsService、设置切片/模块边界和 AOT 定向 x64 测试 734/734 通过。新增用例覆盖 Bottom/EnterSaves 写入与持久化、Enter 和 Ctrl+Enter 原按键规则、非法值回退、外部刷新、默认重置与停止后的拒写。
 - 全量 x64 测试 4,179/4,179 通过，记录在 `tests/DeskBox.Tests/TestResults/todo-input-writer-full-20260923.trx`。AOT 条件编译通过：x64/win-x64、audit + smoke 配置，888 警告、0 错误；未执行 Native AOT publish/link 或发布包运行验证。
-- canonical Debug 构建 22 警告、0 错误。独立开发数据目录 `C:/Users/simon/AppData/Local/DeskBox-Dev/todo-input-20260923-a49138a2` 预置 Bottom、EnterSaves 与空格子布局。2026-09-23 17:59 核验 PID 32308，仓库下唯一实例，路径为 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe`，Medium 完整性；设置窗口构造完成，启动 35 步中 0 degraded / 0 failed，磁盘字段保持原值。此项验证装配与加载；真实 Todo 编辑器按键输入、新任务插入位置仍需设备交互验收。
+- canonical Debug 构建 22 警告、0 错误。独立开发数据目录 `C:/Users/developer/AppData/Local/DeskBox-Dev/todo-input-20260923-a49138a2` 预置 Bottom、EnterSaves 与空格子布局。2026-09-23 17:59 核验 PID 32308，仓库下唯一实例，路径为 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe`，Medium 完整性；设置窗口构造完成，启动 35 步中 0 degraded / 0 failed，磁盘字段保持原值。此项验证装配与加载；真实 Todo 编辑器按键输入、新任务插入位置仍需设备交互验收。
 - `git diff --check` 通过；未提交、推送或合并并行实验改动。
 
 ## 第十七批：Todo 显示开关与标签样式的写入归属
@@ -396,7 +396,7 @@ Generic Host、程序集拆分、WidgetManager 的 Z-order/托盘动画拆分继
 
 - Todo 协调器、SettingsService、设置切片/模块边界、设置同步与 AOT 定向 x64 测试 682/682 通过。新增用例覆盖四项设置的持久化往返、外部刷新、无效标签样式只读归一化及重置写回、协调器停止后的拒写与状态回退。
 - 全量 x64 测试 4,181/4,181 通过。AOT 条件编译通过：x64/win-x64、audit + smoke 配置，888 警告、0 错误；未执行 Native AOT publish/link 或发布包运行验证。canonical Debug 构建 22 警告、0 错误。
-- 独立开发数据目录 `C:/Users/simon/AppData/Local/DeskBox-Dev/todo-display-20260923-1d244a8d` 预置“隐藏已完成、显示页脚统计、隐藏清除按钮、Pivot 标签”和空格子布局。2026-09-23 18:13 核验 PID 32900，仓库下唯一实例，路径为 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe`，Medium 完整性；设置窗口构造完成，启动 35 步中 0 degraded / 0 failed，四个磁盘字段保持原值。这验证装配与已存配置加载，不代替 Todo 设置页实际点击、运行中列表过滤和页脚呈现的设备验收。
+- 独立开发数据目录 `C:/Users/developer/AppData/Local/DeskBox-Dev/todo-display-20260923-1d244a8d` 预置“隐藏已完成、显示页脚统计、隐藏清除按钮、Pivot 标签”和空格子布局。2026-09-23 18:13 核验 PID 32900，仓库下唯一实例，路径为 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe`，Medium 完整性；设置窗口构造完成，启动 35 步中 0 degraded / 0 failed，四个磁盘字段保持原值。这验证装配与已存配置加载，不代替 Todo 设置页实际点击、运行中列表过滤和页脚呈现的设备验收。
 - `git diff --check` 通过；未提交、推送或合并并行实验改动。
 
 ## 第十八批：Todo 功能默认恢复中的提醒写入收尾
@@ -409,7 +409,7 @@ Generic Host、程序集拆分、WidgetManager 的 Z-order/托盘动画拆分继
 
 - Todo 协调器、提醒运行时、SettingsService、设置边界和 AOT 定向 x64 测试 691/691 通过；补充真实 `TodoReminderRuntime` 假会话联测后，相关最终定向测试 44/44 通过。用例覆盖默认值快照、外层保存前零刷新、保存后仅一次协调、会话创建与关闭、显式恢复的 `checkNow`、重复重置不重复通知、停止后的拒写、外部保存恢复及持久化往返。
 - 最终全量 x64 测试 4,186/4,186 通过。AOT 条件编译通过：x64/win-x64、audit + smoke 配置，888 警告、0 错误；未执行 Native AOT publish/link 或发布包运行验证。canonical Debug 构建 22 警告、0 错误。
-- 独立开发数据目录 `C:/Users/simon/AppData/Local/DeskBox-Dev/todo-reminder-reset-20260923-30f36340` 预置提醒关闭、提前 30 分钟、Todo 关闭及空格子布局。2026-09-23 20:05 最终核验 PID 44552，仓库下唯一实例，路径为 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe`，Medium 完整性；设置窗口构造完成，启动 35 步中 0 degraded / 0 failed，磁盘提醒值保持原样。该检查证明装配和已有设置加载，未在真实 UI 中执行清空 Todo 数据的功能重置，也不等同于系统通知投递验收。
+- 独立开发数据目录 `C:/Users/developer/AppData/Local/DeskBox-Dev/todo-reminder-reset-20260923-30f36340` 预置提醒关闭、提前 30 分钟、Todo 关闭及空格子布局。2026-09-23 20:05 最终核验 PID 44552，仓库下唯一实例，路径为 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe`，Medium 完整性；设置窗口构造完成，启动 35 步中 0 degraded / 0 failed，磁盘提醒值保持原样。该检查证明装配和已有设置加载，未在真实 UI 中执行清空 Todo 数据的功能重置，也不等同于系统通知投递验收。
 - `git diff --check` 通过；未提交、推送或合并并行实验改动。
 
 ## 第十九批：QuickCapture 默认视图与标签可见性的联动写入
@@ -424,7 +424,7 @@ Generic Host、程序集拆分、WidgetManager 的 Z-order/托盘动画拆分继
 
 - QuickCapture 协调器、SettingsService、设置同步/复制、模块边界和 AOT 定向 x64 测试 667/667 通过；补充导航与剪贴板监听隔离用例后，相关最终定向测试 28/28 通过。新增用例覆盖选择隐藏默认视图的一次提交、隐藏当前默认标签后的顺序回退、最后一个标签的保底、无效外部组合的只读展示、默认恢复与持久化、协调器停止后的拒写，以及标签变动不刷新剪贴板会话。
 - 最终全量 x64 测试 4,192/4,192 通过。AOT 条件编译通过：x64/win-x64、audit + smoke 配置，888 警告、0 错误；未执行 Native AOT publish/link 或发布包运行验证。canonical Debug 构建 22 警告、0 错误。
-- 独立开发数据目录 `C:/Users/simon/AppData/Local/DeskBox-Dev/quickcapture-tabs-20260923-8137ed76` 预置默认 Recent、只显示 Recent 标签、隐藏标签栏及空格子布局。2026-09-23 20:40 核验 PID 40120，仓库下唯一实例，路径为 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe`，Medium 完整性；设置窗口构造完成，启动 35 步中 0 degraded / 0 failed，五个磁盘字段保持预置值。这验证装配与已保存状态加载，实际点击标签、运行中 QuickCapture 格子切换及视觉呈现仍需设备交互验收。
+- 独立开发数据目录 `C:/Users/developer/AppData/Local/DeskBox-Dev/quickcapture-tabs-20260923-8137ed76` 预置默认 Recent、只显示 Recent 标签、隐藏标签栏及空格子布局。2026-09-23 20:40 核验 PID 40120，仓库下唯一实例，路径为 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe`，Medium 完整性；设置窗口构造完成，启动 35 步中 0 degraded / 0 failed，五个磁盘字段保持预置值。这验证装配与已保存状态加载，实际点击标签、运行中 QuickCapture 格子切换及视觉呈现仍需设备交互验收。
 - `git diff --check` 通过；未提交、推送或合并并行实验改动。
 
 ## 第二十批：QuickCapture 标签样式与内容预览偏好
@@ -437,7 +437,7 @@ Generic Host、程序集拆分、WidgetManager 的 Z-order/托盘动画拆分继
 
 - QuickCapture 协调器、SettingsService、设置同步/复制、模块边界和 AOT 定向 x64 测试 672/672 通过。新增用例覆盖非法样式与越界行数的只读展示、用户写入归一化和持久化往返、默认值重置时不提前保存、外部呈现变化通知且不刷新剪贴板会话，以及停止后的拒写。
 - 全量 x64 测试 4,196/4,196 通过。AOT 条件编译通过：x64/win-x64、audit + smoke 配置，888 警告、0 错误；未执行 Native AOT publish/link 或发布包运行验证。canonical Debug 构建 22 警告、0 错误。
-- 独立开发数据目录 `C:/Users/simon/AppData/Local/DeskBox-Dev/quickcapture-presentation-20260923-76c3d5ba` 预置 Pivot、隐藏创建时间、预览 7 行及空格子布局。2026-09-23 21:02 核验 PID 16628，仓库下唯一实例，路径为 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe`，Medium 完整性；设置窗口构造完成，启动 35 步中 0 degraded / 0 failed，三个磁盘字段保持预置值。这验证装配和已保存状态加载；实际设置页点击、QuickCapture 内容卡片样式及运行中切换仍需设备交互验收。
+- 独立开发数据目录 `C:/Users/developer/AppData/Local/DeskBox-Dev/quickcapture-presentation-20260923-76c3d5ba` 预置 Pivot、隐藏创建时间、预览 7 行及空格子布局。2026-09-23 21:02 核验 PID 16628，仓库下唯一实例，路径为 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe`，Medium 完整性；设置窗口构造完成，启动 35 步中 0 degraded / 0 failed，三个磁盘字段保持预置值。这验证装配和已保存状态加载；实际设置页点击、QuickCapture 内容卡片样式及运行中切换仍需设备交互验收。
 - `git diff --check` 通过；未提交、推送或合并并行实验改动。
 
 ## 第二十一批：QuickCapture 最近记录容量与裁剪归属
@@ -452,7 +452,7 @@ Generic Host、程序集拆分、WidgetManager 的 Z-order/托盘动画拆分继
 
 - QuickCapture 协调器、剪贴板运行时/服务、SettingsService、设置同步、模块边界和 AOT 定向 x64 测试 678/678 通过；调整通知顺序后相关最终定向测试 39/39 通过。新增用例覆盖快速设置仅执行最后的待裁剪值、默认恢复取消待执行请求、停止等待活动裁剪并拒绝新写入、失败报告后下一次仍可运行、外部配置改变不刷新剪贴板监听。真实隔离 `QuickCaptureStore` 中的 25 条最近记录按新容量裁为 10 条，重新加载仍为 10 条。
 - 最终全量 x64 测试 4,203/4,203 通过。AOT 条件编译通过：x64/win-x64、audit + smoke 配置，890 警告、0 错误；未执行 Native AOT publish/link 或发布包运行验证。canonical Debug 构建 22 警告、0 错误。
-- 独立开发数据目录 `C:/Users/simon/AppData/Local/DeskBox-Dev/quickcapture-limit-20260923-5731a4ff` 预置容量 80、功能关闭及空格子布局。2026-09-23 22:54 核验 PID 39980，仓库下唯一实例，路径为 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe`，Medium 完整性；设置窗口构造完成，启动 35 步中 0 degraded / 0 failed，磁盘容量保持 80。该启动检查验证装配与加载；真实设置页数字输入交互、运行中剪贴板采集仍需设备验收。
+- 独立开发数据目录 `C:/Users/developer/AppData/Local/DeskBox-Dev/quickcapture-limit-20260923-5731a4ff` 预置容量 80、功能关闭及空格子布局。2026-09-23 22:54 核验 PID 39980，仓库下唯一实例，路径为 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe`，Medium 完整性；设置窗口构造完成，启动 35 步中 0 degraded / 0 failed，磁盘容量保持 80。该启动检查验证装配与加载；真实设置页数字输入交互、运行中剪贴板采集仍需设备验收。
 - `git diff --check` 通过；未提交、推送或合并并行实验改动。
 
 ## 历史下一批（第 22 批现已完成）：QuickCapture 列表与正文字号的写入归属
@@ -473,7 +473,7 @@ Generic Host、程序集拆分、WidgetManager 的 Z-order/托盘动画拆分继
 
 ## 2026-09-24：A+B/C/D 与第 22 批统一候选收口
 
-当前隔离候选在 `C:/Users/simon/.codex/worktrees/deskbox-surface-group/wingezi`，包含第 1–22 批架构改动及评审核实后的 A+B/C/D 修复；原共享目录 `D:/project/wingezi` 和 `MemoryDestroyProbe` 未并入。候选 HEAD 仍是本地检查点 `f3f357f1`，本轮增量均未提交、推送或创建 PR。
+当前隔离候选在 `C:/Users/developer/.codex/worktrees/deskbox-surface-group/wingezi`，包含第 1–22 批架构改动及评审核实后的 A+B/C/D 修复；原共享目录 `D:/project/wingezi` 和 `MemoryDestroyProbe` 未并入。候选 HEAD 仍是本地检查点 `f3f357f1`，本轮增量均未提交、推送或创建 PR。
 
 - QuickCapture 最近记录裁剪贯通退出取消令牌，15 秒退出步骤上限兜底；不可取消的原子持久化仍可能在超时后运行，退出会记录该情况。随记格子内启用剪贴板捕获改为先保存设置、后刷新监听，避免额外显示格子；协调器测试钉住该行为。
 - Todo 列表/正文非有限字号输入在协调器和编辑门面均拒写。第 22 批 QuickCapture 两个字号覆盖值已单独提取到候选：原始 `0` 继续继承全局字号，设置页由协调器写入；增加实际设置门面的继承、保存、再显式覆盖往返测试。
@@ -481,7 +481,7 @@ Generic Host、程序集拆分、WidgetManager 的 Z-order/托盘动画拆分继
 - 最终统一候选全量 x64 测试 **4,226/4,226 通过**，本地 TRX 为 `tests/DeskBox.Tests/TestResults/architecture-final-x64-20260924.trx`（按仓库规则被忽略）；Release AOT audit+smoke 条件构建 888 警告、0 错误，canonical Debug 构建 22 警告、0 错误。
 - x64 Native AOT publish/link 与完整 `publish-aot-audit.ps1` 审计通过，产物 44 个文件、约 95.7 MiB，`AlwaysThrowCount=0`，源码快照审计前后一致。真实 AOT 程序在独立数据根启动，36 步 0 degraded / 0 failed。审计中发现两处旧源码形态匹配误报（主 ViewModel `Dispose` 子串匹配、Todo 提醒异步入口改为包装+核心方法），已收紧对应审计条件；两次失败的原始产物和摘要均保留在 `.artifacts/aot-audit/` 下。
 - x64 Native AOT 测试 MSIX `1.5.5.0` 构建完成，原始包 73 文件、签名副本 75 文件的静态包审计均通过。未签名包被 `0x80073CFF` 拒绝；当前用户 TrustedPeople/Root 信任仍被 `0x800B0109` 拒绝，符合微软文档对 `LocalMachine\TrustedPeople` 的要求。经用户另行授权后，短期测试证书仅临时加入整机 TrustedPeople：MSIX 成功安装，状态 `Ok`。从包入口启动的 PID 13096 位于 `WindowsApps`，`GetPackageFullName` 与安装包身份完全一致，exe SHA-256 与审计解包文件一致，完整性级别为 Medium；“DeskBox 设置”窗口可响应，导航按钮实际切换并恢复。随后结束该进程、卸载包并移除整机证书信任；当前用户/整机均无该证书，包与进程均为 0。包内启动证据保存在 `.artifacts/architecture-final-sideload-test-x64-20260924/packaged-run-evidence.json`。正式双架构安装包、商店合并上传包与发布不属于这次架构候选。
-- 隔离 Debug 数据根 `C:/Users/simon/AppData/Local/DeskBox-Dev/architecture-final-quickcapture-ui-20260924` 预置全局字号 12.5、随记列表原始覆盖值 `0`、正文覆盖值 13.5。用户在真实设置页看到列表 12.5pt/正文 13.5pt，调列表滑块到 13pt 正常；磁盘只将列表原始值改为 13，正文仍为 13.5。用户开启随记格子并在「最近」页点击「开启记录」，界面仍只有 1 个随记窗口、最近页正常；磁盘记录功能与剪贴板记录均启用，布局仅 1 个随记格子，日志有监听启动与一次文本捕获、无相关错误。强制结束测试进程后重启同一目录，1 个随记格子和字号/记录设置保持不变，启动 35 步 0 degraded / 0 failed，监听恢复。测试实例最后已结束，不影响生产数据根。
+- 隔离 Debug 数据根 `C:/Users/developer/AppData/Local/DeskBox-Dev/architecture-final-quickcapture-ui-20260924` 预置全局字号 12.5、随记列表原始覆盖值 `0`、正文覆盖值 13.5。用户在真实设置页看到列表 12.5pt/正文 13.5pt，调列表滑块到 13pt 正常；磁盘只将列表原始值改为 13，正文仍为 13.5。用户开启随记格子并在「最近」页点击「开启记录」，界面仍只有 1 个随记窗口、最近页正常；磁盘记录功能与剪贴板记录均启用，布局仅 1 个随记格子，日志有监听启动与一次文本捕获、无相关错误。强制结束测试进程后重启同一目录，1 个随记格子和字号/记录设置保持不变，启动 35 步 0 degraded / 0 failed，监听恢复。测试实例最后已结束，不影响生产数据根。
 
 ### 下一批
 
@@ -524,7 +524,7 @@ A+B 工作树已补齐最终 QuickCapture 退出/快捷入口和 Todo 非有限�
 
 实施基线：`53c65f9d`。本批只处理退出序列中 `todo-settings`、`search-settings`、`todo-reminders` 三步的等待所有权；设置 schema、用户交互与其余步骤不变。
 
-实现：`ShutdownSequence.RunAsync` 返回完整清理是否执行。`ShutdownStep.Bounded` 期限届满抛出专用 `ShutdownStepDeadlineExceededException`；后端自身的超时或失败仍按普通失败记录并继续，不触发中止。带 `abortFollowingStepsOnTimeout` 的步骤超时后中止其余步骤并返回 false——超时后仍会运行的操作不得与随后关闭窗口、释放服务和容器的步骤竞争。三步均以 15 秒期限启用该语义。`ShutdownApplicationAsync` 的 finally 成为兜底：托盘窗关闭、单实例互斥释放并置空（正常路径由 `single-instance` 步执行并置空，null 传播防止双重释放）。`SearchSettingsCoordinator` 停止时移除内部 5 秒上限，改为排空全部在途请求：期限由 App 层统一持有，协调器报告完成即代表没有请求再使用连接；超时则不释放借用的搜索运行时，交由进程退出接管。
+实现：`ShutdownSequence.RunAsync` 返回完整清理是否执行。`ShutdownStep.Bounded` 期限届满抛出专用 `ShutdownStepDeadlineExceededException`；后端自身的超时或失败仍按普通失败记录并继续，不触发中止。带 `abortFollowingStepsOnTimeout` 的步骤超时后中止其余步骤并返回 false——超时后仍会运行的操作不得与随后关闭窗口、释放服务和容器的步骤竞争。三步均以 15 秒期限启用该语义。`ShutdownApplicationAsync` 的 finally 成为兜底：托盘窗关闭、单实例互斥释放并置空（唯一释放点：`single-instance` 步已移除，改由本 finally 在完整清理返回后释放并置空，避免在日志落盘与窗口拆除前就放开互斥体；null 传播防止双重释放）。`SearchSettingsCoordinator` 停止时移除内部 5 秒上限，改为排空全部在途请求：期限由 App 层统一持有，协调器报告完成即代表没有请求再使用连接；超时则不释放借用的搜索运行时，交由进程退出接管。
 
 测量与故障注入（隔离 Debug，数据根含 `architecture-shutdown-ownership-20260925`，`DESKBOX_DEV_SHUTDOWN_PROBE`）：`clean-exit` 全序列执行、2 秒退出；`hang-todo` 在 15 秒整抛出期限并跳过依赖清理。测量发现：跳过依赖清理时 `Application.Exit()` 返回后 XAML 消息循环继续泵送（dotnet-stack 证实 UI 线程空转于 Main、无前台线程阻塞、`ShutdownApplicationAsync` 已完成），进程无限存活。修复：deadline 路径在 `Exit()` 前布置 3 秒 `Environment.Exit(0)` 看门狗，仅该路径武装。修复后 `hang-todo` 20 秒退出（15 秒期限 + 3 秒看门狗 + 余量），`clean-exit` 仍 2 秒且不触及看门狗；契约测试钉住看门狗与跳过日志。注意本批首次尝试用 `BaseIntermediateOutputPath` 隔离 AOT 构建会破坏 XamlCompiler 状态（WMC9999），隔离应使用 SDK `ArtifactsPath`。
 
@@ -610,7 +610,7 @@ A+B 工作树已补齐最终 QuickCapture 退出/快捷入口和 Todo 非有限�
 - 定向测试 18/18 通过（新增 AppearanceSettingsCoordinatorTests 8 用例：步进归一化反馈、非有限拒写回读、滑块零通知零保存、选项归一化与无变化跳过、密度预设七字段不落保存、动画 scheduleSave、前景/标题图标延迟保存、停止后拒写；SettingsSliceOwnership 7；FeatureSettingsBoundary 3）。首轮全量 4,259/4,260：唯一失败是第 22 批全局字号回归测试用反射构造 SettingsViewModel 未注入新编辑器，已补注入真实 `AppearanceSettingsViewModel(AppearanceSettingsCoordinator)`。
 - 全量 x64 测试：**4,260/4,260 通过**（基线 4,252 + 本批 8 个新用例）。
 - AOT 定义编译检查（x64、`DefineConstants="TRACE;...;DEBUG;DESKBOX_NATIVE_AOT"`）：22 警告、0 错误。
-- 隔离 Debug 启动：数据根 `C:/Users/simon/AppData/Local/DeskBox-Dev/appearance-track-a-20260926-215022` 预置外观非默认值（White 托盘图标、Acrylic 0.92/0.8、Custom 前景 #20A0FF、Small 角/Accent 边/Medium 边框、图标 36/字号 13、Custom 密度 0.84/0.68/0.82/0.5、文件名 1 行、默认 340×460、Compact/Overlay chrome、FilledMono 标题图标、Zoom/Fast/Strong 动画、空格子布局）。canonical 路径 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe` 启动 PID 27704，启动管线 35 步、0 degraded、0 failed；停机后磁盘全部预置字段保持。唯一变化 `widgetAnimationSlideDirection: "Left"→"None"` 为既有加载归一化（非 SlideFade 效果强制方向 None——预置组合本身无效），非本批行为。验证后已按路径停止本 worktree 实例。
+- 隔离 Debug 启动：数据根 `C:/Users/developer/AppData/Local/DeskBox-Dev/appearance-track-a-20260926-215022` 预置外观非默认值（White 托盘图标、Acrylic 0.92/0.8、Custom 前景 #20A0FF、Small 角/Accent 边/Medium 边框、图标 36/字号 13、Custom 密度 0.84/0.68/0.82/0.5、文件名 1 行、默认 340×460、Compact/Overlay chrome、FilledMono 标题图标、Zoom/Fast/Strong 动画、空格子布局）。canonical 路径 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe` 启动 PID 27704，启动管线 35 步、0 degraded、0 failed；停机后磁盘全部预置字段保持。唯一变化 `widgetAnimationSlideDirection: "Left"→"None"` 为既有加载归一化（非 SlideFade 效果强制方向 None——预置组合本身无效），非本批行为。验证后已按路径停止本 worktree 实例。
 - `git diff --check` 通过。
 - 已知残余：OnboardingWindow.Appearance.cs 的 1 处 WidgetMaterialType 直写留给后续 onboarding 批次；设置壳 ApplySettingsSnapshot/构造函数中的外观读仍走门面读（无写入，ratchet 已顺带收缩 141→94）。未做真实滑块拖动的设备级手感验收，自动化证据不替代外观页实际拖动与材质切换的视觉验收。
 
@@ -698,7 +698,7 @@ Simon 拍板放弃"随触碰 ratchet"，对 Platform 域的 DllImport/LibraryImp
 - 全量 x64 测试 **4,277/4,277** 通过（main 基线 4,252 + 本批 25 个新用例：契约 Theory 16 + Fake/Search 专属 4 + 注册表 4 + 列表登记 1）。
 - AOT 定义编译检查（`DESKBOX_NATIVE_AOT` DefineConstants、x64、`ArtifactsPath`/`RestorePackagesPath` 隔离于 `.aotcheck/`，仓库主 obj 与锁文件未受影响）：11 警告、**0 错误**。未执行 Native AOT publish/link 或发布包运行，仍为发版门禁。
 - canonical Debug 构建 0 错误（警告均为既有位置：CS0108/CS0414/CS0169/CS8602 与 WinUI 可空性，无本批新文件告警）。
-- 隔离 Debug 启动：数据根 `C:/Users/simon/AppData/Local/DeskBox-Dev/final-feature-runtime-20260926-d32`，核验进程 PID 45132，路径为 `D:/project/wingezi-final-d/src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe`（本工作树唯一实例）；启动 **36 步、0 degraded、0 failed**，默认态 Search 未初始化服务（符合禁用路径），外部状态恢复完成，正常关闭退出（本工作树实例计数归零）。三个功能的开关循环由 SearchCase/接口级用例与既有功能级测试覆盖（真实 UI 点击仍属人工验收）。
+- 隔离 Debug 启动：数据根 `C:/Users/developer/AppData/Local/DeskBox-Dev/final-feature-runtime-20260926-d32`，核验进程 PID 45132，路径为 `D:/project/wingezi-final-d/src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe`（本工作树唯一实例）；启动 **36 步、0 degraded、0 failed**，默认态 Search 未初始化服务（符合禁用路径），外部状态恢复完成，正常关闭退出（本工作树实例计数归零）。三个功能的开关循环由 SearchCase/接口级用例与既有功能级测试覆盖（真实 UI 点击仍属人工验收）。
 - `git diff --check` 通过；未提交推送（本记录随提交一并入库）。
 
 ## 第三十三批：胶囊/紧凑模式设置节迁移（Track A 第二批）
@@ -724,7 +724,7 @@ Simon 拍板放弃"随触碰 ratchet"，对 Platform 域的 DllImport/LibraryImp
 - 定向测试 30/30 通过（新增 CapsuleSettingsCoordinatorTests 8 用例：选项归一化与无变化跳过、动画预设成对写单次保存、自定义时长翻转 Custom/保留 Custom 或 None、数值钳制（NaN 间距回默认 8、时长/延迟夹 Min/Max）、行为/延迟/排列端口读写、磁盘往返、上移预设映射与持久字段一致、停止后拒写；SettingsSliceOwnership 7；FeatureSettingsBoundary 3；AotStage5B4B1 相关）。
 - 全量 x64 测试：**4,295/4,295 通过**（新基线 4,287 + 本批 8 个新用例）。
 - AOT 定义编译检查（x64、`DefineConstants="TRACE;...;DEBUG;DESKBOX_NATIVE_AOT"`，`ArtifactsPath`/`RestorePackagesPath` 隔离于 `.aotcheck/`）：11 警告、**0 错误**（与批 32 同位警告）。未执行 Native AOT publish/link，仍为发版门禁。
-- 隔离 Debug 启动：数据根 `C:/Users/simon/AppData/Local/DeskBox-Dev/capsule-track-a-33-20260926`（DESKBOX_DEV_DATA_ROOT）预置胶囊 14 字段非默认值（Smart 折叠、Minimal 内容、隐藏敏感内容、Independent 宽度、Up 展开、Bar 排列/Top 位置/Vertical 方向/21px 间距、Custom 动画 330ms、500/900ms 悬停延迟、Round 媒体圆角）。canonical 路径 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe` 启动 PID 11544，启动管线 35 步、0 degraded、0 failed；优雅关停后磁盘全部 14 个预置字段保持。验证后已按路径停止本 worktree 实例。
+- 隔离 Debug 启动：数据根 `C:/Users/developer/AppData/Local/DeskBox-Dev/capsule-track-a-33-20260926`（DESKBOX_DEV_DATA_ROOT）预置胶囊 14 字段非默认值（Smart 折叠、Minimal 内容、隐藏敏感内容、Independent 宽度、Up 展开、Bar 排列/Top 位置/Vertical 方向/21px 间距、Custom 动画 330ms、500/900ms 悬停延迟、Round 媒体圆角）。canonical 路径 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe` 启动 PID 11544，启动管线 35 步、0 degraded、0 failed；优雅关停后磁盘全部 14 个预置字段保持。验证后已按路径停止本 worktree 实例。
 - `git diff --check` 通过；未推送。
 - 已知残余：胶囊覆盖项重置命令（行为/几何/全量重置）仍操作 Widgets/WidgetGroups 集合（非平铺门面写入，清点表口径外，随分组导航或覆盖项后续批评估）；设置壳 ApplySettingsSnapshot/构造的胶囊读仍走门面读（无写入，ratchet 20 计数内）；未做真实胶囊悬停/动画的设备级手感验收，自动化证据不替代胶囊页实际拖动与悬停展开的视觉验收。
 
@@ -751,7 +751,7 @@ Simon 拍板放弃"随触碰 ratchet"，对 Platform 域的 DllImport/LibraryImp
 - 定向测试 46/46 通过（新增 InteractionSettingsCoordinatorTests 7 用例：开关族写入+未变化跳过、AutoStart 回映守卫、SnapSpacing NaN/越界钳制、LayerMode 归一与无变化跳过、HoverActions 只存值不排保存且显式保存可落盘、12 字段磁盘往返、停止后拒写；SettingsSliceOwnership 7；FeatureSettingsBoundary 3；ModuleBoundary 4；ShellContextMenuCompatibility 5 及其余）。首版 LayerMode 用例把"无效值归一到已存默认值→无变化跳过"误计为一次通知，按实际语义修正断言。
 - 全量 x64 测试：**4,302/4,302 通过**（新基线 4,295 + 本批 7 个新用例）。
 - AOT 定义编译检查（x64、`DefineConstants="TRACE;...;DEBUG;DESKBOX_NATIVE_AOT"`，`ArtifactsPath`/`RestorePackagesPath` 隔离于 `.aotcheck/`，检查后已清理）：11 警告（与批 32/33 同位）、**0 错误**。未执行 Native AOT publish/link，仍为发版门禁。
-- 隔离 Debug 启动：数据根 `C:/Users/simon/AppData/Local/DeskBox-Dev/interaction-track-a-34-20260926`（DESKBOX_DEV_DATA_ROOT）预置交互 12 字段非默认值（autoStart/autoCheckForUpdates/doubleClickToOpen/resizeSnap/keepVisible/showHoverButtons/idle+immediateTrim 全 false、fileItemSystemContextMenuEnabled true、widgetSnapSpacing 14、widgetLayerMode QuickReveal、widgetHoverButtonActions "LockPosition,Delete"）。canonical 路径 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe` 启动 PID 33680，启动管线 **35 步、0 degraded、0 failed**（日志中 F7 RegisterHotKey error=1409 为本机并存生产实例占用热键的环境性记录，非启动步失败）；停机后磁盘 12 个预置字段全部保持（settings.json 经首启规范化补全 schema，预置值原样）。验证后已按路径停止本 worktree 实例。
+- 隔离 Debug 启动：数据根 `C:/Users/developer/AppData/Local/DeskBox-Dev/interaction-track-a-34-20260926`（DESKBOX_DEV_DATA_ROOT）预置交互 12 字段非默认值（autoStart/autoCheckForUpdates/doubleClickToOpen/resizeSnap/keepVisible/showHoverButtons/idle+immediateTrim 全 false、fileItemSystemContextMenuEnabled true、widgetSnapSpacing 14、widgetLayerMode QuickReveal、widgetHoverButtonActions "LockPosition,Delete"）。canonical 路径 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe` 启动 PID 33680，启动管线 **35 步、0 degraded、0 failed**（日志中 F7 RegisterHotKey error=1409 为本机并存生产实例占用热键的环境性记录，非启动步失败）；停机后磁盘 12 个预置字段全部保持（settings.json 经首启规范化补全 schema，预置值原样）。验证后已按路径停止本 worktree 实例。
 - `git diff --check` 通过。
 - 已知残余：设置壳 ApplySettingsSnapshot/构造的交互字段读仍走门面读（无写入，ratchet 6 计数内）；OnboardingWindow.Hotkey.cs 的 2 处 AutoStart 直写与 App.xaml.cs ApplyDefaultAutoStartOnce 的 1 处（开发根豁免外的开机默认回映）属宿主/onboarding 侧写入，不在 Track A 设置页清零口径内，已登记到剩余批次表的外部残余写入者行；未做真实设置页点击（自启开关、吸附间距滑杆、悬停按钮组合）的设备级手感验收，自动化证据不替代交互页实际操作验收。
 
@@ -778,7 +778,7 @@ Simon 拍板放弃"随触碰 ratchet"，对 Platform 域的 DllImport/LibraryImp
 - 定向测试 34/34 通过（新增 FileDisplaySettingsCoordinatorTests 4 用例：6 字段写入+未变化跳过、ReadAll 快照磁盘往返、显式保存落盘且未触字段保持默认、停止后拒写；SettingsSliceOwnership 7；FeatureSettingsBoundary 3；ModuleBoundary 20）。
 - 全量 x64 测试：**4,306/4,306 通过**（新基线 4,302 + 本批 4 个新用例）。
 - AOT 定义编译检查（x64、`DefineConstants="TRACE;...;DEBUG;DESKBOX_NATIVE_AOT"`，`ArtifactsPath`/`RestorePackagesPath` 隔离于 `.aotcheck/`，检查后已清理）：11 警告（与批 32/33/34 同位）、**0 错误**。未执行 Native AOT publish/link，仍为发版门禁。
-- 隔离 Debug 启动：数据根 `C:/Users/simon/AppData/Local/DeskBox-Dev/filedisplay-track-a-35-20260926`（DESKBOX_DEV_DATA_ROOT）预置文件显示 6 字段非默认值（showFileExtensions=true、hideShortcutExtensionWhenShowingFileExtensions=false、hideShortcutArrowOverlay=false、showImageFilesAsIcons=true、showListItemDetails=true、showFileItemPathTooltips=false，另预置 hasCompletedOnboarding/hasResolvedInitialFileWidgetSetup=true 保持无格子安静启动）。canonical 路径 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe` 启动 PID 28520，启动管线 35 步（5 critical）、0 degraded、0 failed（日志中 F7 RegisterHotKey error=1409 为本机并存实例占用热键的环境性记录，非启动步失败）；运行中与停止后磁盘 6 个预置字段均保持原值（首启规范化补全 schema，预置值原样；widget-layout.json 由 store 正常领养生成空布局）。停止采用按 PID 强制结束（关闭到托盘语义下 WM_CLOSE 不触发退出序列，无 CLI 退出入口），未走完整退出管线——本批验证的字段在启动加载时已由既有保存链定格，不受影响。验证后已确认本 worktree 实例归零（并存的他 worktree 实例未触碰）。
+- 隔离 Debug 启动：数据根 `C:/Users/developer/AppData/Local/DeskBox-Dev/filedisplay-track-a-35-20260926`（DESKBOX_DEV_DATA_ROOT）预置文件显示 6 字段非默认值（showFileExtensions=true、hideShortcutExtensionWhenShowingFileExtensions=false、hideShortcutArrowOverlay=false、showImageFilesAsIcons=true、showListItemDetails=true、showFileItemPathTooltips=false，另预置 hasCompletedOnboarding/hasResolvedInitialFileWidgetSetup=true 保持无格子安静启动）。canonical 路径 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe` 启动 PID 28520，启动管线 35 步（5 critical）、0 degraded、0 failed（日志中 F7 RegisterHotKey error=1409 为本机并存实例占用热键的环境性记录，非启动步失败）；运行中与停止后磁盘 6 个预置字段均保持原值（首启规范化补全 schema，预置值原样；widget-layout.json 由 store 正常领养生成空布局）。停止采用按 PID 强制结束（关闭到托盘语义下 WM_CLOSE 不触发退出序列，无 CLI 退出入口），未走完整退出管线——本批验证的字段在启动加载时已由既有保存链定格，不受影响。验证后已确认本 worktree 实例归零（并存的他 worktree 实例未触碰）。
 - `git diff --check` 通过。
 - 已知残余：设置壳 ApplySettingsSnapshot/构造的文件显示字段读仍走门面读（无写入，FacadeAccessManifest SettingsSync 133/SettingsViewModel.cs 94 计数内）；未做真实设置页点击（扩展名开关、图片图标投影切换后真实文件夹图标的实际重投影效果）的设备级手感验收，自动化证据不替代文件显示页实际操作与图标刷新的视觉验收。
 
@@ -805,7 +805,7 @@ Simon 拍板放弃"随触碰 ratchet"，对 Platform 域的 DllImport/LibraryImp
 - 定向测试 27/27 通过（新增 FileStackSettingsCoordinatorTests 5 用例：9 标量+规则集合写入与未变化跳过、规则单一入口等价重提交跳过/真实排序与编辑落盘、非默认全量磁盘往返（ReadAll 快照+扩展名归一化断言）、无效选项按页面归一化收口、停止后拒写；SettingsSliceOwnership 7；FeatureSettingsBoundary 3；AotStage5B4B1 12）。
 - 全量 x64 测试：**4,311/4,311 通过**（新基线 4,306 + 本批 5 个新用例）。
 - AOT 定义编译检查（x64、`DefineConstants="TRACE;DEBUG;DESKBOX_NATIVE_AOT"`，`ArtifactsPath`/`RestorePackagesPath` 隔离于 `.aotcheck/`，检查后已清理）：11 警告（与批 32/33/34/35 同位）、**0 错误**。未执行 Native AOT publish/link，仍为发版门禁。
-- 隔离 Debug 启动：数据根 `C:/Users/simon/AppData/Local/DeskBox-Dev/filestack-track-a-36-20260926`（DESKBOX_DEV_DATA_ROOT）预置文件栈 10 字段非默认值（开+Custom 分组+2 条自定义规则（Documents/.pdf/.docx、Images/.png/.jpg）+自动堆叠开+阈值 2+Name 排序+Popover 打开+Grid5 浮窗+FollowMaterial 样式+Other 未匹配行为，另预置 hasCompletedOnboarding/hasResolvedInitialFileWidgetSetup=true 保持无格子安静启动）。canonical 路径 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe` 启动 PID 21896，启动管线 **35 步（5 critical）、0 degraded、0 failed**（日志中 F7 RegisterHotKey error=1409 为本机并存实例占用热键的环境性记录，非启动步失败）；运行中与按 PID 强制结束（关闭到托盘语义下无 CLI 退出入口，与批 35 同款）后磁盘 10 个预置字段（含 2 条规则的 Id/名称/归一化扩展名）全部保持原值。验证后已确认本 worktree 实例归零（并存的他 worktree 实例未触碰）。
+- 隔离 Debug 启动：数据根 `C:/Users/developer/AppData/Local/DeskBox-Dev/filestack-track-a-36-20260926`（DESKBOX_DEV_DATA_ROOT）预置文件栈 10 字段非默认值（开+Custom 分组+2 条自定义规则（Documents/.pdf/.docx、Images/.png/.jpg）+自动堆叠开+阈值 2+Name 排序+Popover 打开+Grid5 浮窗+FollowMaterial 样式+Other 未匹配行为，另预置 hasCompletedOnboarding/hasResolvedInitialFileWidgetSetup=true 保持无格子安静启动）。canonical 路径 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe` 启动 PID 21896，启动管线 **35 步（5 critical）、0 degraded、0 failed**（日志中 F7 RegisterHotKey error=1409 为本机并存实例占用热键的环境性记录，非启动步失败）；运行中与按 PID 强制结束（关闭到托盘语义下无 CLI 退出入口，与批 35 同款）后磁盘 10 个预置字段（含 2 条规则的 Id/名称/归一化扩展名）全部保持原值。验证后已确认本 worktree 实例归零（并存的他 worktree 实例未触碰）。
 - `git diff --check` 通过。
 - 已知残余：设置壳 ApplySettingsSnapshot/构造的文件栈字段读仍走门面读（无写入，FileStackOptions ratchet 22 计数内）；规则预览的文件枚举（BuildFileStackPreviewEntries 读 Widgets）仍在壳门面；未做真实设置页点击（开关切换、规则增删拖拽后真实堆叠投影重建效果）的设备级手感验收，自动化证据不替代文件栈页实际操作与堆叠重建的视觉验收。
 
@@ -832,7 +832,7 @@ Simon 拍板放弃"随触碰 ratchet"，对 Platform 域的 DllImport/LibraryImp
 - 定向测试 26/26 通过（新增 GroupNavigationSettingsCoordinatorTests 4 用例：4 字段经编辑器缝写入/bool 变化报告/未变化跳过（SettingsChanged 计数 4 不涨）、无效值按页面归一化收口（FollowDefault→Tabs no-op、legacy Auto→Stack、Nonsense/null→出厂默认、归一化等值重发 no-op）、非默认全量磁盘往返（写→SaveAsync→fresh LoadAsync→ReadAll 等值，验证 widget-layout.json 设备层承载与再会话 no-op）、停止后拒写（ObjectDisposedException+磁盘保持默认）；SettingsSliceOwnership 7；FeatureSettingsBoundary 3；AotStage5B4B1 12）。
 - 全量 x64 测试：**4,315/4,315 通过**（新基线 4,311 + 本批 4 个新用例）。
 - AOT 定义编译检查（x64、`DefineConstants="TRACE;DEBUG;DESKBOX_NATIVE_AOT"`，`ArtifactsPath`/`RestorePackagesPath` 隔离于 `.aotcheck/`（Updater 引用随 DeskBox 的 ArtifactsPath 一并隔离 restore），检查后已清理）：11 警告（与批 32/33/34/35/36 同位）、**0 错误**。未执行 Native AOT publish/link，仍为发版门禁。
-- 隔离 Debug 启动：数据根 `C:/Users/simon/AppData/Local/DeskBox-Dev/groupnav-track-a-37-20260926`（DESKBOX_DEV_DATA_ROOT）预置分组导航 4 字段非默认值（Stack 导航+TextOnly 标题+滚轮切换关+悬停切换开，另预置 hasCompletedOnboarding/hasResolvedInitialFileWidgetSetup=true 保持无格子安静启动）。canonical 路径 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe` 启动 PID 35452（本 worktree 唯一实例），启动管线 **36 步（5 critical）、0 degraded、0 failed**（日志中 F7 RegisterHotKey error=1409 为本机并存实例占用热键的环境性记录，非启动步失败，与批 36 同款）；懒领养符合预期（本次会话无设置变更即无持久保存，widget-layout.json 未生成、settings.json 仍为权威并完整保有 4 键——设备层往返已由本批磁盘往返测试覆盖）；按 PID 强制结束（关闭到托盘语义下无 CLI 退出入口，与批 35/36 同款）后磁盘 4 个预置字段全部保持原值。验证后已确认本 worktree 实例归零（并存的他 worktree 实例未触碰）。
+- 隔离 Debug 启动：数据根 `C:/Users/developer/AppData/Local/DeskBox-Dev/groupnav-track-a-37-20260926`（DESKBOX_DEV_DATA_ROOT）预置分组导航 4 字段非默认值（Stack 导航+TextOnly 标题+滚轮切换关+悬停切换开，另预置 hasCompletedOnboarding/hasResolvedInitialFileWidgetSetup=true 保持无格子安静启动）。canonical 路径 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe` 启动 PID 35452（本 worktree 唯一实例），启动管线 **36 步（5 critical）、0 degraded、0 failed**（日志中 F7 RegisterHotKey error=1409 为本机并存实例占用热键的环境性记录，非启动步失败，与批 36 同款）；懒领养符合预期（本次会话无设置变更即无持久保存，widget-layout.json 未生成、settings.json 仍为权威并完整保有 4 键——设备层往返已由本批磁盘往返测试覆盖）；按 PID 强制结束（关闭到托盘语义下无 CLI 退出入口，与批 35/36 同款）后磁盘 4 个预置字段全部保持原值。验证后已确认本 worktree 实例归零（并存的他 worktree 实例未触碰）。
 - `git diff --check` 通过。
 - 已知残余：设置壳的 GroupNavigation 属性 get/概要/既有组投影读仍走门面读（无写入，ratchet 20 计数内）；per-group 覆盖写（WidgetGroupConfig 对象）按口径留在壳（非平铺门面写入）；未做真实设置页点击（导航风格/标题显示切换后真实组表面呈现刷新）的设备级手感验收，自动化证据不替代分组导航页实际操作与组切换行为的视觉验收。
 
@@ -861,7 +861,7 @@ Simon 拍板放弃"随触碰 ratchet"，对 Platform 域的 DllImport/LibraryImp
 - 定向测试 62/62 通过（新增 FeatureWidgetsSettingsCoordinatorTests 6 用例：音乐+杂项经编辑器缝写入/未变化跳过/无效值按页面归一化收口、天气政策路径写入与无效值收口与刷新间隔钳制/未变化跳过/未知显示开关抛参、手动城市政策拒绝（91°/NaN）与有效写入及同城市重选零保存、功能重置默认不排保存+调用方单次保存后全量磁盘往返（含 WeatherDataSource 不在重置块的保真）、功能卡启停写不排保存+保存后经设备层保持、停止后全端口拒写；QuickCaptureSettingsCoordinatorTests 新增 1 用例：编辑器 5 字段归一化/未变化跳过/磁盘往返/重置清 LastQuickCaptureFileWidgetId 不排保存；SettingsSliceOwnership 7；FeatureSettingsBoundary 3；ModuleBoundary；AotStage5B4B2C2A 11）。首轮全量 4,321/4,322：唯一失败是 AotStage5B4B2C2A 的"产品政策复用"钉仍指向壳文件，已随归属更新为协调器。
 - 全量 x64 测试：**4,322/4,322 通过**（新基线 4,315 + 本批 7 个新用例）。
 - AOT 定义编译检查（x64、`DefineConstants=TRACE;DEBUG;DESKBOX_NATIVE_AOT`，`ArtifactsPath`/`RestorePackagesPath` 隔离于 `.aotcheck/`，Updater 引用随同隔离 restore，检查后已清理）：11 警告（与批 32-37 同位）、**0 错误**。未执行 Native AOT publish/link 或发布包运行，仍为发版门禁。
-- 隔离 Debug 启动：数据根 `C:/Users/simon/AppData/Local/DeskBox-Dev/featurewidgets-track-a-38-20260926`（DESKBOX_DEV_DATA_ROOT）预置功能节 24 项非默认值（音乐 Controls/双 false、天气 Hanoi 21.03/105.85 手动定位+Fahrenheit+mph+Week+Rich+OpenMeteo+Wind 关/Pressure 开+180 分、QuickCapture 编辑器 EnterSaves/PlainText/DualPane/Editing/远程图片开、附件 Copy/托管拖放 FollowWindows/文件夹打开 Embedded、功能卡 Music 关/Weather 开，另预置 hasCompletedOnboarding/hasResolvedInitialFileWidgetSetup=true 保持无格子安静启动）。canonical 路径 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe` 启动 PID 35804（本 worktree 唯一实例，进程路径核验一致；并存的 wingezi-p1c 实例未触碰），启动管线 **36 步（5 critical）、0 degraded、0 failed**；按 PID 强制结束（关闭到托盘语义下无 CLI 退出入口，与批 35-37 同款）后磁盘 24 项预置字段全部保持原值（本会话无设置变更即无持久保存，settings.json 未被重写，与批 37 懒领养观察一致）。
+- 隔离 Debug 启动：数据根 `C:/Users/developer/AppData/Local/DeskBox-Dev/featurewidgets-track-a-38-20260926`（DESKBOX_DEV_DATA_ROOT）预置功能节 24 项非默认值（音乐 Controls/双 false、天气 Hanoi 21.03/105.85 手动定位+Fahrenheit+mph+Week+Rich+OpenMeteo+Wind 关/Pressure 开+180 分、QuickCapture 编辑器 EnterSaves/PlainText/DualPane/Editing/远程图片开、附件 Copy/托管拖放 FollowWindows/文件夹打开 Embedded、功能卡 Music 关/Weather 开，另预置 hasCompletedOnboarding/hasResolvedInitialFileWidgetSetup=true 保持无格子安静启动）。canonical 路径 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe` 启动 PID 35804（本 worktree 唯一实例，进程路径核验一致；并存的 wingezi-p1c 实例未触碰），启动管线 **36 步（5 critical）、0 degraded、0 failed**；按 PID 强制结束（关闭到托盘语义下无 CLI 退出入口，与批 35-37 同款）后磁盘 24 项预置字段全部保持原值（本会话无设置变更即无持久保存，settings.json 未被重写，与批 37 懒领养观察一致）。
 - `git diff --check` 通过。
 - 已知残余：设置壳构造/快照/属性 get 的功能节读仍走门面读（无写入，ratchet 内）；天气城市搜索的定位状态/建议列表 UI 状态机仍留在壳门面（非设置写入）；publish-aot-audit.ps1 的 stage5B4B2C2A 文件清单已随归属更新但完整 Native AOT publish/link 审计未在本批重跑（发版门禁时验证）；未做真实设置页点击（音乐显示模式切换、天气单位/城市选择、功能卡开关后真实格子创建隐藏、QuickCapture 编辑器格式切换后真实编辑行为）的设备级手感验收，自动化证据不替代功能节实际操作与天气/音乐格子呈现的视觉验收。
 
@@ -888,7 +888,7 @@ Simon 拍板放弃"随触碰 ratchet"，对 Platform 域的 DllImport/LibraryImp
 - 定向测试 48/48 通过（新增 ManagedStorageSettingsCoordinatorTests 4 用例：归一化写入+广播保持/空路径回退默认根/磁盘往返/停止拒写；MaintenanceSettingsCoordinatorTests 3 用例：静默记录零广播/磁盘往返/停止拒写；SettingsSliceOwnership 7、FeatureSettingsBoundary 3、ModuleBoundary、AotStage7C1、第 22 批字号回归 2 等边界组全绿）。
 - 全量 x64 测试：**4,329/4,329 通过**（新基线 4,322 + 本批 7 个新用例）。
 - AOT 定义编译检查（x64、`DefineConstants=TRACE;DEBUG;DESKBOX_NATIVE_AOT`，`ArtifactsPath`/`RestorePackagesPath` 隔离于 `.aotcheck/`，Updater 引用随同隔离 restore，检查后已清理）：11 警告（与批 32-38 同位）、**0 错误**。未执行 Native AOT publish/link 或发布包运行，仍为发版门禁。
-- 隔离 Debug 启动：数据根 `C:/Users/simon/AppData/Local/DeskBox-Dev/storage-tail-39-20260927-a1c4e8f2` 预置两字段非默认值（`defaultManagedStorageRootPath=batch39-managed-store`、`lastUpdateCheckAt=2026-09-20T10:11:12+08:00`、`autoCheckForUpdates=false` 防宿主后台检查改写、空格子布局全功能关）。canonical 路径 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe` 启动 PID 21472（仓库下唯一实例），启动管线 35 步、0 degraded、0 failed；停止后磁盘两字段保持预置值（路径斜杠方向由既有加载归一化统一为反斜杠，语义位置不变）。验证后已按路径停止本 worktree 实例。
+- 隔离 Debug 启动：数据根 `C:/Users/developer/AppData/Local/DeskBox-Dev/storage-tail-39-20260927-a1c4e8f2` 预置两字段非默认值（`defaultManagedStorageRootPath=batch39-managed-store`、`lastUpdateCheckAt=2026-09-20T10:11:12+08:00`、`autoCheckForUpdates=false` 防宿主后台检查改写、空格子布局全功能关）。canonical 路径 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe` 启动 PID 21472（仓库下唯一实例），启动管线 35 步、0 degraded、0 failed；停止后磁盘两字段保持预置值（路径斜杠方向由既有加载归一化统一为反斜杠，语义位置不变）。验证后已按路径停止本 worktree 实例。
 - `git diff --check` 通过。
 
 ### Track A 收官对账（批 29-39 结账）
@@ -1031,7 +1031,7 @@ Track A 就此收官：设置页（SettingsViewModel）不再有任何平铺门�
 - canonical Debug（非平台）构建 0 错误；x64 Debug 随测试构建 0 错误。
 - 新增 `FileSettingsEditorTests` 12 用例（两编辑器构造投影/快照归一化/写穿透+广播计数与unchanged跳过/外部同步零回写/CommitRootPath 归一化持久推面/快速访问推面/选项表/本地化重建/常量别名/壳反射面无残留/XAML+桥+接线+烟囱文本钉）。另将批 35 的 FileDisplaySettingsCoordinatorTests/ManagedStorageSettingsCoordinatorTests 两处旧薄缝调用改指新绑定面。全量 x64 测试：**4,361/4,361 通过**（批 41 基线 4,349 + 本批 12）。
 - AOT 定义编译检查（x64、`DefineConstants=TRACE;DEBUG;DESKBOX_NATIVE_AOT`，`ArtifactsPath`/`RestorePackagesPath` 隔离于 `.aotcheck/`，DeskBox 与 Updater 均随隔离 restore，`--no-incremental` 全量重编确认 DefineConstants 经 `-getProperty` 实际生效——Git Bash 下分号属性需内嵌引号传递，检查后已清理）：**0 错误**、22 警告。未执行 Native AOT publish/link 或发布包运行，仍为发版门禁。
-- **绑定实效验证（UIA 探针）**：隔离数据根 `facade-file-42-20260928-c42f7d` 的 `<root>/data/settings.json` 预置 `showFileExtensions=true`、`hideShortcutExtensionWhenShowingFileExtensions=false`、`showImageFilesAsIcons=true`、`hideShortcutArrowOverlay=false`、`showListItemDetails=true`、`showFileItemPathTooltips=false`、`managedDropAction=FollowWindows`（camelCase，schemaVersion 9）+已完成 onboarding、zh-CN。canonical Debug `--open-settings` 启动（跳转列表激活路径），UIA 选中"文件格子"导航：收纳与路径节读到拖放下拉选中**跟随 Windows 默认**（预置 FollowWindows）与只读根路径 `C:\Users\simon\DeskBox`；drill-down 进入文件显示节后六 ToggleSwitch 读到 **On/Off/On/Off/On/Off**——与预置逐项一致（绑定若死则控件呈编辑器默认 Off/On/Off/On/Off/On）。再经 TogglePattern 把"图片和视频只显示图标"拨到 Off，4 秒后磁盘 `showImageFilesAsIcons=false` 且其余预置字段（含 managedDropAction）不动——TwoWay 经"控件→{Binding}→编辑器 setter→协调器→SaveDebounced→磁盘"回写贯通。启动管线 35 步（5 critical）、0 degraded、0 failed；FileDisplaySettings/FileStorageSettings 两节延迟创建正常。探针后已按路径停止本 worktree 实例（主检出实例未触碰）；探针脚本临时件未入库。
+- **绑定实效验证（UIA 探针）**：隔离数据根 `facade-file-42-20260928-c42f7d` 的 `<root>/data/settings.json` 预置 `showFileExtensions=true`、`hideShortcutExtensionWhenShowingFileExtensions=false`、`showImageFilesAsIcons=true`、`hideShortcutArrowOverlay=false`、`showListItemDetails=true`、`showFileItemPathTooltips=false`、`managedDropAction=FollowWindows`（camelCase，schemaVersion 9）+已完成 onboarding、zh-CN。canonical Debug `--open-settings` 启动（跳转列表激活路径），UIA 选中"文件格子"导航：收纳与路径节读到拖放下拉选中**跟随 Windows 默认**（预置 FollowWindows）与只读根路径 `C:\Users\developer\DeskBox`；drill-down 进入文件显示节后六 ToggleSwitch 读到 **On/Off/On/Off/On/Off**——与预置逐项一致（绑定若死则控件呈编辑器默认 Off/On/Off/On/Off/On）。再经 TogglePattern 把"图片和视频只显示图标"拨到 Off，4 秒后磁盘 `showImageFilesAsIcons=false` 且其余预置字段（含 managedDropAction）不动——TwoWay 经"控件→{Binding}→编辑器 setter→协调器→SaveDebounced→磁盘"回写贯通。启动管线 35 步（5 critical）、0 degraded、0 failed；FileDisplaySettings/FileStorageSettings 两节延迟创建正常。探针后已按路径停止本 worktree 实例（主检出实例未触碰）；探针脚本临时件未入库。
 - `git diff --check` 通过。
 - 遗留风险：①快速访问推面为全量五字段 push（状态机在壳，迁编辑器需一并下沉 Explorer 查询委托与本地化）；②FileWidget 总览节仍走壳门面 x:Bind（DP 类型改 x:Bind 免桥路线已评估未执行，见上），其 5 绑定与 FileStack 批耦合；③根路径显示值首开帧从裸值变归一化值（正常安装两者相同）；④未做真实设置页逐控件操作手感验收（文件夹选择器/迁移对话框/桌面快捷方式开关的交互流仍是代码后置原路径，未受本批影响）。
 
@@ -1332,7 +1332,7 @@ Track A 就此收官：设置页（SettingsViewModel）不再有任何平铺门�
 - 本批运行时代码零改动（AppSettings.cs 仅增 remarks 注释，git diff 证全为文档）；restore Updater 后 `dotnet build src/DeskBox/DeskBox.csproj -p:Platform=x64`：**0 错误**、22 警告（存量位，与批 50 同数）；canonical 非平台 Debug（启动用）0 错误、22 警告。
 - 全量 x64 测试 `dotnet test ./tests/DeskBox.Tests/DeskBox.Tests.csproj --no-restore --verbosity:minimal -p:Platform=x64`：**4,487/4,487 通过**（批 50 基线 4,483 + 本批新增 `AppSettingsFacadeNarrowingContractTests` 4 用例）；**字节等价契约测试原样全绿未改动**（SettingsSliceContractBaselineTests 两用例 + SettingsSliceOwnershipContractTests 往返字节等价用例逐字未动；唯一触碰是 FacadeAccessManifest 预算收紧与清单头注记）。
 - AOT 定义编译检查（x64、`DefineConstants=TRACE;DEBUG;DESKBOX_NATIVE_AOT` 以 `%3B` 内码传递、`-getProperty:DefineConstants` 确认生效，`ArtifactsPath`/`RestorePackagesPath` 绝对路径隔离于 `.aotcheck/`，DeskBox 与 Updater 均随隔离 restore、`-t:Rebuild` 全量，隔离产物含 DeskBox.exe/DeskBox.Updater.exe/DeskBox.ThumbnailProxy.exe，检查后已清理）：**0 错误**、22 警告（码集与批 41-50 同位）。
-- 隔离 Debug 启动：数据根 `C:/Users/simon/AppData/Local/DeskBox-Dev/appsettings-narrow-51-022350`（DESKBOX_DEV_DATA_ROOT）预置 59 个非默认值覆盖全部 12 个内容切片组+legacy 键（Core 9/Performance 9/QuickCapture 4/Todo 3/Music 1/WidgetShell 8/FileWidget 4/Backup 3/DesktopOrganization 1/Weather 6/Search 4/CloudBackup 5/legacy 1）。canonical 路径启动 PID 7256，启动管线 **35 步（5 critical）、0 degraded、0 failed**；停机后磁盘 **59 个预置字段中 58 个逐字段原值保持**（schemaVersion 与全部内容值零漂移）。仅有的两处非保持均为既有按设计行为、与本批无关：①`widgetCapsuleModeEnabled=true` 被加载归一化消费（SettingsService.cs:1658-1674 迁移期旧键折叠进 widgetCollapseBehavior 后清空，WhenWritingNull 随之省略——本批 AppSettings 零运行时改动，main 同行为）；②11 个布局键（widgets/widgetGroups/…/featureWidgetEnabledStates）由 2B-3 领养剥离至 widget-layout.json（终态 settings.json 209 成员=221-11 布局键-1 已消费 legacy 键）。探针后已按路径停止本 worktree 实例（主检出 D:\project\wingezi 实例未触碰），数据根已清理。
+- 隔离 Debug 启动：数据根 `C:/Users/developer/AppData/Local/DeskBox-Dev/appsettings-narrow-51-022350`（DESKBOX_DEV_DATA_ROOT）预置 59 个非默认值覆盖全部 12 个内容切片组+legacy 键（Core 9/Performance 9/QuickCapture 4/Todo 3/Music 1/WidgetShell 8/FileWidget 4/Backup 3/DesktopOrganization 1/Weather 6/Search 4/CloudBackup 5/legacy 1）。canonical 路径启动 PID 7256，启动管线 **35 步（5 critical）、0 degraded、0 failed**；停机后磁盘 **59 个预置字段中 58 个逐字段原值保持**（schemaVersion 与全部内容值零漂移）。仅有的两处非保持均为既有按设计行为、与本批无关：①`widgetCapsuleModeEnabled=true` 被加载归一化消费（SettingsService.cs:1658-1674 迁移期旧键折叠进 widgetCollapseBehavior 后清空，WhenWritingNull 随之省略——本批 AppSettings 零运行时改动，main 同行为）；②11 个布局键（widgets/widgetGroups/…/featureWidgetEnabledStates）由 2B-3 领养剥离至 widget-layout.json（终态 settings.json 209 成员=221-11 布局键-1 已消费 legacy 键）。探针后已按路径停止本 worktree 实例（主检出 D:\project\wingezi 实例未触碰），数据根已清理。
 - `git diff --check` 通过。
 
 
@@ -1377,7 +1377,7 @@ Track A 就此收官：设置页（SettingsViewModel）不再有任何平铺门�
 - AOT 条件编译：x64 / win-x64、`DeskBoxAotAudit=true`、`DeskBoxAotSmokeHarness=true`、`DeskBoxRustNative=true` 的 Release build 通过，0 错误。构建报告 890 个警告，包含 WMC1510 等绑定提示；这是条件编译验证，没有执行 Native AOT publish/link 或发布包 smoke。
 - AOT 构建使用临时 artifacts 和独立 NuGet lock 路径。普通仓库锁文件不包含 AOT 隐式编译器依赖，初次 locked restore 失败后改用隔离的 AOT restore；仓库锁文件未改动。
 - 最终 canonical Debug 进程：`src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe`；2026-09-22 20:01 核验 PID 22844，仓库下只运行这一个 DeskBox 实例，Medium 完整性。
-- 使用独立开发数据目录 `C:/Users/simon/AppData/Local/DeskBox-Dev/todo-architecture-20260922-a82b40bd` 启动，预置空数据和启用的 Todo 提醒。日志确认提醒实例按需创建一次、设置窗口完成构造和加载、启动 35 步中 0 degraded / 0 failed。原安装版进程继续运行。
+- 使用独立开发数据目录 `C:/Users/developer/AppData/Local/DeskBox-Dev/todo-architecture-20260922-a82b40bd` 启动，预置空数据和启用的 Todo 提醒。日志确认提醒实例按需创建一次、设置窗口完成构造和加载、启动 35 步中 0 degraded / 0 failed。原安装版进程继续运行。
 - `git diff --check`：通过。
 
 可复查的本地证据：`tests/DeskBox.Tests/TestResults/todo-architecture-full-final.trx`，以及 `%TEMP%/deskbox-todo-architecture-full-final.log`、`%TEMP%/deskbox-todo-architecture-aot-build.log`、`%TEMP%/deskbox-todo-architecture-debug-final.log`。日志和构建产物不加入版本控制。
@@ -1421,7 +1421,7 @@ Track A 就此收官：设置页（SettingsViewModel）不再有任何平铺门�
 - 最终全量 x64 测试：4,085/4,085 通过。首次全量唯一失败为旧 AOT 源码测试把 `_searchSettingsViewModel.Dispose()` 子串误认成 `ViewModel.Dispose()`；精确匹配主属性后仍保留“先解除绑定、后释放主 ViewModel”的顺序要求。
 - 最终 AOT 条件编译通过，0 错误、888 警告，含 WMC1510 等绑定提示。采用 x64/win-x64、AOT audit 与 smoke 条件编译、隔离 artifacts/lock 路径；未执行 Native AOT publish/link 或发布包运行验证。
 - 最终 canonical Debug 构建：22 警告、0 错误。2026-09-22 20:46 核验进程 PID 23652，路径为 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe`，仓库下唯一 DeskBox 实例，Medium 完整性。
-- 开发数据目录为 `C:/Users/simon/AppData/Local/DeskBox-Dev/search-architecture-20260922-42d41e6f`。预置 Search 功能启用、Everything 查询授权关闭、搜索快捷键关闭；启动日志确认搜索历史/快捷键服务/Everything provider 各初始化一次，设置窗口完成加载，启动 36 步中 0 degraded / 0 failed。未用此启动检查冒充 Search 页或 Everything IPC 实机验收。
+- 开发数据目录为 `C:/Users/developer/AppData/Local/DeskBox-Dev/search-architecture-20260922-42d41e6f`。预置 Search 功能启用、Everything 查询授权关闭、搜索快捷键关闭；启动日志确认搜索历史/快捷键服务/Everything provider 各初始化一次，设置窗口完成加载，启动 36 步中 0 degraded / 0 failed。未用此启动检查冒充 Search 页或 Everything IPC 实机验收。
 - `git diff --check` 通过；SearchSettingsSection 的 App.Current 和具体设置/搜索运行时类型引用均为 0。
 
 第二批证据使用 `tests/DeskBox.Tests/TestResults/search-architecture-full-final.trx` 及 `%TEMP%/deskbox-search-architecture-*.log`。实际页面点击、快捷键设备行为和 Everything 实例联调仍需人工验收。
@@ -1474,7 +1474,7 @@ Generic Host、程序集拆分、WidgetManager 的 Z-order/托盘动画拆分继
 - 最终全量 x64 测试 4,102/4,102 通过，包含手动/定时重叠、排队取消、提交排空、重试、配置重入、刷盘失败、退出步骤故障、上传确认前/后取消、保留清理取消及观察者异常。
 - AOT 条件编译通过：x64/win-x64、audit + smoke 编译配置，888 警告、0 错误。没有做 Native AOT publish/link 或发布包运行验证。
 - 最终 canonical Debug 构建：22 警告、0 错误。2026-09-22 21:50 核验 PID 33600，仓库下唯一 DeskBox 实例，路径为 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe`，Medium 完整性。
-- 独立开发数据为 `C:/Users/simon/AppData/Local/DeskBox-Dev/backup-architecture-20260922-8b0415bf`，仅放入样例配置，启用本地自动备份（5 分钟、保留 2 份），未配置云端。启动生成 21:50 的快照，5 分钟调度又生成 21:55 的快照；读取最新 ZIP，核对 `manifest.json` 所列两个数据文件的长度和 SHA-256 全部一致。启动 35 步中 0 degraded / 0 failed。
+- 独立开发数据为 `C:/Users/developer/AppData/Local/DeskBox-Dev/backup-architecture-20260922-8b0415bf`，仅放入样例配置，启用本地自动备份（5 分钟、保留 2 份），未配置云端。启动生成 21:50 的快照，5 分钟调度又生成 21:55 的快照；读取最新 ZIP，核对 `manifest.json` 所列两个数据文件的长度和 SHA-256 全部一致。启动 35 步中 0 degraded / 0 failed。
 - `git diff --check` 通过。
 - 使用模拟 WebDAV 传输验证取消边界；真实服务器联调和用户点击退出时的实机表现尚未验收。
 
@@ -1507,7 +1507,7 @@ Generic Host、程序集拆分、WidgetManager 的 Z-order/托盘动画拆分继
 - 全量回归后补充的上传完成端点断言，云备份传输定向测试 60/60 通过。
 - AOT 条件编译：x64/win-x64，audit + smoke 编译配置，888 警告、0 错误；未做 Native AOT publish/link 或发布包运行验证。
 - canonical Debug 构建：22 警告、0 错误。2026-09-23 09:45 最终核验 PID 6632，仓库下只有一个 DeskBox 实例，路径为 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe`；启动器为 Medium 完整性。
-- 独立开发数据目录：`C:/Users/simon/AppData/Local/DeskBox-Dev/backup-settings-architecture-20260923-c6834218`，关闭自动备份、云端配置和实验开关。启动日志显示设置窗口构造完成、35 个启动步骤中 0 degraded / 0 failed，未见备份设置错误或致命异常。此项只证明启动和默认设置页装配；真实 WebDAV、密码输入、云备份页面与恢复对话框的设备交互仍需人工验收。
+- 独立开发数据目录：`C:/Users/developer/AppData/Local/DeskBox-Dev/backup-settings-architecture-20260923-c6834218`，关闭自动备份、云端配置和实验开关。启动日志显示设置窗口构造完成、35 个启动步骤中 0 degraded / 0 failed，未见备份设置错误或致命异常。此项只证明启动和默认设置页装配；真实 WebDAV、密码输入、云备份页面与恢复对话框的设备交互仍需人工验收。
 - `git diff --check` 通过；未提交、推送或合并并行实验改动。
 
 测试记录：`tests/DeskBox.Tests/TestResults/backup-settings-full-final3-20260923.trx`；构建与测试日志位于 `%TEMP%/deskbox-backup-settings-*.log`。测试数据使用独立开发目录，不使用正式用户配置或系统凭据。
@@ -1535,7 +1535,7 @@ Generic Host、程序集拆分、WidgetManager 的 Z-order/托盘动画拆分继
 - 最终全量 x64 测试 4,120/4,120 通过，记录在 `tests/DeskBox.Tests/TestResults/quickcapture-architecture-full-final3-20260923.trx`。覆盖新协调器、单监听运行时、迟到读取取消及拒写、停用及重置等待、默认/外部设置归一化和原有功能回归。
 - AOT 条件编译通过：x64/win-x64、audit + smoke 配置，888 警告、0 错误。未执行 Native AOT publish/link 或发布包运行验证。
 - canonical Debug 构建：22 警告、0 错误。2026-09-23 10:40 最终核验 PID 36108，仓库下只有一个 DeskBox 实例，路径为 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe`；启动器为 Medium 完整性。
-- 独立开发数据目录 `C:/Users/simon/AppData/Local/DeskBox-Dev/quickcapture-architecture-20260923-32e4264d` 关闭了录制和实验开关。日志确认设置窗口构造完成、35 个启动步骤中 0 degraded / 0 failed、没有创建剪贴板监听或出现 QuickCapture 错误。此项验证装配与关闭状态，实际系统剪贴板和 QuickCapture 页面交互仍需人工验收。
+- 独立开发数据目录 `C:/Users/developer/AppData/Local/DeskBox-Dev/quickcapture-architecture-20260923-32e4264d` 关闭了录制和实验开关。日志确认设置窗口构造完成、35 个启动步骤中 0 degraded / 0 failed、没有创建剪贴板监听或出现 QuickCapture 错误。此项验证装配与关闭状态，实际系统剪贴板和 QuickCapture 页面交互仍需人工验收。
 - `git diff --check` 通过；未提交、推送或混入并行内存实验改动。自动测试不能替代系统剪贴板与真实 UI 的设备交互验收。
 
 ## 第六批：Search 总开关与全局运行时入口
@@ -1560,7 +1560,7 @@ Generic Host、程序集拆分、WidgetManager 的 Z-order/托盘动画拆分继
 - 全量 x64 测试 4,125/4,125 通过，记录在 `tests/DeskBox.Tests/TestResults/search-master-architecture-full-20260923.trx`。
 - AOT 条件编译通过：x64/win-x64、audit + smoke 配置，888 警告、0 错误。未做 Native AOT publish/link 或发布包运行验证。
 - canonical Debug 构建：11 警告、0 错误。2026-09-23 10:59 核验 PID 17928，仓库下只有一个 DeskBox 实例，路径为 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe`；启动器为 Medium 完整性。
-- 独立开发数据目录 `C:/Users/simon/AppData/Local/DeskBox-Dev/search-master-architecture-20260923-187bf5e4` 关闭 Search 功能与热键。日志确认设置窗口构造完成、35 个启动步骤中 0 degraded / 0 failed，没有建立 Everything provider 或记录 Search 错误。此项只验证装配及禁用状态；测试中的假宿主和启动日志无法替代 Everything IPC、系统热键及真实 Search 页交互验收。
+- 独立开发数据目录 `C:/Users/developer/AppData/Local/DeskBox-Dev/search-master-architecture-20260923-187bf5e4` 关闭 Search 功能与热键。日志确认设置窗口构造完成、35 个启动步骤中 0 degraded / 0 failed，没有建立 Everything provider 或记录 Search 错误。此项只验证装配及禁用状态；测试中的假宿主和启动日志无法替代 Everything IPC、系统热键及真实 Search 页交互验收。
 - `git diff --check` 通过；未提交、推送或混入并行内存实验改动。
 
 ## 第七批：WidgetManager 内容窗口注册与清理
@@ -1579,7 +1579,7 @@ Generic Host、程序集拆分、WidgetManager 的 Z-order/托盘动画拆分继
 - 全量 x64 测试 4,130/4,130 通过，记录在 `tests/DeskBox.Tests/TestResults/window-registration-full-20260923.trx`；包含内容注册身份边界及原有分组、Surface、文件窗口回归。
 - AOT 条件编译通过：x64/win-x64、audit + smoke 配置，888 警告、0 错误。未执行 Native AOT publish/link 或发布包运行验证。
 - canonical Debug 构建：11 警告、0 错误。2026-09-23 11:31 核验 PID 41836，仓库下只有一个 DeskBox 实例，路径为 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe`；启动器为 Medium 完整性。
-- 独立开发数据目录 `C:/Users/simon/AppData/Local/DeskBox-Dev/window-registration-20260923-2716c2d1` 不创建可见格子，也关闭剪贴板录制和热键。日志确认 WidgetManager 与设置窗口构造完成，35 个启动步骤中 0 degraded / 0 failed，没有窗口注册错误或致命异常。此项只验证装配与空窗口启动；真实分组切换、文件拖拽及动画仍需设备验收。
+- 独立开发数据目录 `C:/Users/developer/AppData/Local/DeskBox-Dev/window-registration-20260923-2716c2d1` 不创建可见格子，也关闭剪贴板录制和热键。日志确认 WidgetManager 与设置窗口构造完成，35 个启动步骤中 0 degraded / 0 failed，没有窗口注册错误或致命异常。此项只验证装配与空窗口启动；真实分组切换、文件拖拽及动画仍需设备验收。
 - `git diff --check` 通过；未提交、推送或混入并行内存实验改动。
 
 ## 第八批：文件格子会话的身份与清理
@@ -1598,7 +1598,7 @@ Generic Host、程序集拆分、WidgetManager 的 Z-order/托盘动画拆分继
 - 全量 x64 测试 4,134/4,134 通过，记录在 `tests/DeskBox.Tests/TestResults/file-session-architecture-full-20260923.trx`，包含文件会话身份边界与原有 Surface、分组、存储清理回归。
 - AOT 条件编译通过：x64/win-x64、audit + smoke 配置，888 警告、0 错误。未执行 Native AOT publish/link 或发布包运行验证。
 - canonical Debug 构建：11 警告、0 错误。2026-09-23 11:58 核验 PID 24452，仓库下只有一个 DeskBox 实例，路径为 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe`；启动器为 Medium 完整性。
-- 独立开发数据目录 `C:/Users/simon/AppData/Local/DeskBox-Dev/file-session-architecture-20260923-5364728d` 未创建可见格子，也关闭剪贴板录制与热键。日志确认 WidgetManager 与设置窗口构造完成，35 个启动步骤中 0 degraded / 0 failed，没有文件会话错误或致命异常。此项只验证装配与空窗口启动；实际文件拖拽和组切换仍需设备验收。
+- 独立开发数据目录 `C:/Users/developer/AppData/Local/DeskBox-Dev/file-session-architecture-20260923-5364728d` 未创建可见格子，也关闭剪贴板录制与热键。日志确认 WidgetManager 与设置窗口构造完成，35 个启动步骤中 0 degraded / 0 failed，没有文件会话错误或致命异常。此项只验证装配与空窗口启动；实际文件拖拽和组切换仍需设备验收。
 - `git diff --check` 通过；未提交、推送或混入并行内存实验改动。
 
 ## 第九批：Surface 宿主声明的提交与回滚
@@ -1615,7 +1615,7 @@ Generic Host、程序集拆分、WidgetManager 的 Z-order/托盘动画拆分继
 - 最终全量 x64 测试 4,139/4,139 通过，记录在 `tests/DeskBox.Tests/TestResults/surface-registry-full-final2-20260923.trx`。
 - AOT 条件编译通过：x64/win-x64、audit + smoke 配置，888 警告、0 错误；没有执行 Native AOT publish/link 或发布包运行验证。
 - canonical Debug 构建：22 警告、0 错误。2026-09-23 12:25 最终核验 PID 7860，仓库下只有一个 DeskBox 实例，路径为 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe`，进程为 Medium 完整性。
-- 独立开发数据目录 `C:/Users/simon/AppData/Local/DeskBox-Dev/surface-registry-20260923-d299a602` 使用空格子布局并关闭功能热键、剪贴板录制和自动备份。日志确认 WidgetManager 和设置窗口构造完成，35 个启动步骤中 0 degraded / 0 failed。此项只验证空布局启动装配；真实分组提升、拆离和首帧动画仍需设备验收。
+- 独立开发数据目录 `C:/Users/developer/AppData/Local/DeskBox-Dev/surface-registry-20260923-d299a602` 使用空格子布局并关闭功能热键、剪贴板录制和自动备份。日志确认 WidgetManager 和设置窗口构造完成，35 个启动步骤中 0 degraded / 0 failed。此项只验证空布局启动装配；真实分组提升、拆离和首帧动画仍需设备验收。
 - `git diff --check` 通过；未提交、推送或合并并行实验改动。
 
 ## 第十批：Surface 成员声明转移与拓扑对账
@@ -1634,7 +1634,7 @@ Generic Host、程序集拆分、WidgetManager 的 Z-order/托盘动画拆分继
 - 最终全量 x64 测试 4,154/4,154 通过，记录在 `tests/DeskBox.Tests/TestResults/surface-claim-transfer-full-final-20260923.trx`。
 - AOT 条件编译通过：x64/win-x64、audit + smoke 配置，888 警告、0 错误；没有执行 Native AOT publish/link 或发布包运行验证。
 - canonical Debug 构建：22 警告、0 错误。2026-09-23 13:05 最终核验 PID 12192，仓库下只有一个 DeskBox 实例，路径为 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe`，进程为 Medium 完整性。
-- 独立开发数据目录 `C:/Users/simon/AppData/Local/DeskBox-Dev/surface-claim-transfer-20260923-27ff52b1` 使用空格子布局并关闭功能热键、剪贴板录制和自动备份。日志确认 WidgetManager 和设置窗口构造完成，35 个启动步骤中 0 degraded / 0 failed。未得到真实分组合并、拆离或解散的设备日志；自动化假宿主测试与空布局启动不能代替实际窗口、拖动及动画验收。
+- 独立开发数据目录 `C:/Users/developer/AppData/Local/DeskBox-Dev/surface-claim-transfer-20260923-27ff52b1` 使用空格子布局并关闭功能热键、剪贴板录制和自动备份。日志确认 WidgetManager 和设置窗口构造完成，35 个启动步骤中 0 degraded / 0 failed。未得到真实分组合并、拆离或解散的设备日志；自动化假宿主测试与空布局启动不能代替实际窗口、拖动及动画验收。
 - `git diff --check` 通过；未提交、推送或合并并行实验改动。
 
 ## 第十一批：分组持久化后窗口失败的补偿
@@ -1651,7 +1651,7 @@ Generic Host、程序集拆分、WidgetManager 的 Z-order/托盘动画拆分继
 - 首次全量测试 4,157/4,158：唯一失败是设置切片访问门禁发现新增 2 处平铺访问。新代码已改为通过 `WidgetLayout` 切片写入，门禁单测通过；最终全量 x64 测试 4,158/4,158 通过，记录在 `tests/DeskBox.Tests/TestResults/group-replacement-recovery-full-final2-20260923.trx`。未扩张旧访问清单。
 - AOT 条件编译通过：x64/win-x64、audit + smoke 配置，888 警告、0 错误；没有执行 Native AOT publish/link 或发布包运行验证。
 - canonical Debug 构建：22 警告、0 错误。2026-09-23 14:06 最终核验 PID 9484，仓库下只有一个 DeskBox 实例，路径为 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe`，进程为 Medium 完整性。
-- 独立开发数据目录 `C:/Users/simon/AppData/Local/DeskBox-Dev/group-recovery-20260923-78703819` 使用空格子布局并关闭功能热键、剪贴板录制和自动备份。日志确认设置窗口完成构造、35 个启动步骤中 0 degraded / 0 failed。此项只验证装配；真实分组窗口的创建、首帧、拖动和动画仍需设备验收。
+- 独立开发数据目录 `C:/Users/developer/AppData/Local/DeskBox-Dev/group-recovery-20260923-78703819` 使用空格子布局并关闭功能热键、剪贴板录制和自动备份。日志确认设置窗口完成构造、35 个启动步骤中 0 degraded / 0 failed。此项只验证装配；真实分组窗口的创建、首帧、拖动和动画仍需设备验收。
 - `git diff --check` 通过；未提交、推送或合并并行实验改动。
 
 ## 第十二批：复用拆离的持久化回滚与设备检查
@@ -1665,7 +1665,7 @@ Generic Host、程序集拆分、WidgetManager 的 Z-order/托盘动画拆分继
 - Surface、分组、呈现、设置访问门禁及故障探针定向测试 235/235 通过；最终移除临时启动动作入口后，全量 x64 测试 4,166/4,166 通过，记录在 `tests/DeskBox.Tests/TestResults/reused-detach-rollback-final-clean-20260923.trx`。用例覆盖回滚写盘成功与失败时的内存/Registry 归属，以及写盘确认前不恢复旧组声明。
 - AOT 条件编译通过：x64/win-x64、audit + smoke 配置，888 警告、0 错误；未执行 Native AOT publish/link 或发布包运行验证。canonical Debug 构建 22 警告、0 错误。
 - 独立配置中的真实 HWND 检查：正常复用拆离从 1 个组宿主变为 2 个可见独立宿主，原 HWND `0x9B0E5C` 保留；替换创建失败时旧组与原 HWND `0xE610DA` 保留；替换首帧失败时回滚写盘成功，旧组与原 HWND `0x420210` 保留，替换窗口不再可见；首帧失败且注入回滚写盘拒绝时磁盘组数为 0、Registry 有 2 个 Surface，两个实际 HWND 均可见。合并检查中源 HWND 关闭、目标 HWND 保留，2 个窗口归为 1 个组 Surface；解散检查中旧组 HWND 关闭，出现 2 个可见独立窗口。上述操作由隔离 Debug 诊断入口自动触发，完成后入口已移除；它验证了 Win32 HWND/注册关系，不等同于用户拖拽手势、视觉动画或窗口层级的人工验收。
-- 最终空布局 Debug 使用 `C:/Users/simon/AppData/Local/DeskBox-Dev/reused-detach-final-20260923-80ffe2f9`，2026-09-23 15:07 核验 PID 39020，仓库下唯一实例，路径为 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe`，Medium 完整性；设置窗口构造完成，启动 35 步中 0 degraded / 0 failed。`git diff --check` 通过，未提交或推送。
+- 最终空布局 Debug 使用 `C:/Users/developer/AppData/Local/DeskBox-Dev/reused-detach-final-20260923-80ffe2f9`，2026-09-23 15:07 核验 PID 39020，仓库下唯一实例，路径为 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe`，Medium 完整性；设置窗口构造完成，启动 35 步中 0 degraded / 0 failed。`git diff --check` 通过，未提交或推送。
 
 ## 第十三批：Todo 布局设置的单一写入入口
 
@@ -1678,7 +1678,7 @@ Generic Host、程序集拆分、WidgetManager 的 Z-order/托盘动画拆分继
 - Todo 协调器、设置切片/模块边界和 AOT 定向测试在最终小幅时序调整后 529/529 通过。新增用例覆盖布局模式与旧兼容字段同时写入、宽布局自动选中、外部变化刷新、默认值重置、持久化往返和协调器停止后的失败回退。
 - 最终全量 x64 测试 4,169/4,169 通过，记录在 `tests/DeskBox.Tests/TestResults/todo-layout-writer-full-final-20260923.trx`。既有 JSON 默认值、序列化、设置绑定与 Surface 回归均通过。
 - AOT 条件编译通过：x64/win-x64、audit + smoke 配置，888 警告、0 错误；未执行 Native AOT publish/link 或发布包运行验证。canonical Debug 构建 22 警告、0 错误。
-- 独立开发数据目录 `C:/Users/simon/AppData/Local/DeskBox-Dev/todo-layout-final-20260923-ad163b26` 预置 `SinglePane`、兼容宽布局关闭、自动选中关闭及空格子布局。2026-09-23 15:28 核验 PID 3964，仓库下唯一实例，路径为 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe`，Medium 完整性。设置窗口构造完成，启动 35 步中 0 degraded / 0 failed，三个磁盘字段保持一致。此项验证装配与既有状态加载；Todo 设置页实际点击、运行中宽窄布局切换仍需设备交互验收。
+- 独立开发数据目录 `C:/Users/developer/AppData/Local/DeskBox-Dev/todo-layout-final-20260923-ad163b26` 预置 `SinglePane`、兼容宽布局关闭、自动选中关闭及空格子布局。2026-09-23 15:28 核验 PID 3964，仓库下唯一实例，路径为 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe`，Medium 完整性。设置窗口构造完成，启动 35 步中 0 degraded / 0 failed，三个磁盘字段保持一致。此项验证装配与既有状态加载；Todo 设置页实际点击、运行中宽窄布局切换仍需设备交互验收。
 - `git diff --check` 通过；未提交、推送或合并并行实验改动。
 
 ## 第十四批：Todo 默认筛选与标签可见性的联动写入
@@ -1694,7 +1694,7 @@ Generic Host、程序集拆分、WidgetManager 的 Z-order/托盘动画拆分继
 - 最终无效外部配置边界修复后的定向 x64 测试 657/657 通过，覆盖选择隐藏筛选时自动显示标签、隐藏当前默认标签后的顺序回退、最后一个标签不能消失、标签栏开关、外部刷新、默认重置与持久化往返。
 - 最终全量 x64 测试 4,173/4,173 通过，记录在 `tests/DeskBox.Tests/TestResults/todo-tab-writer-full-final-20260923.trx`；原设置、绑定、AOT 契约及 Surface 回归通过。
 - AOT 条件编译通过：x64/win-x64、audit + smoke 配置，888 警告、0 错误；未执行 Native AOT publish/link 或发布包运行验证。canonical Debug 构建 22 警告、0 错误。
-- 独立开发数据目录 `C:/Users/simon/AppData/Local/DeskBox-Dev/todo-tab-writer-20260923-8e4dec31` 预置 `ThisWeek` 为默认筛选及唯一可见标签，其他功能与热键关闭、格子布局为空。2026-09-23 15:54 核验 PID 36904，仓库下唯一实例，路径为 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe`，Medium 完整性；设置窗口构造完成，启动 35 步中 0 degraded / 0 failed，磁盘筛选/标签组合保持一致。此项只验证装配与已保存状态加载；Todo 设置页实际点击和运行中格子切换仍需设备验收。
+- 独立开发数据目录 `C:/Users/developer/AppData/Local/DeskBox-Dev/todo-tab-writer-20260923-8e4dec31` 预置 `ThisWeek` 为默认筛选及唯一可见标签，其他功能与热键关闭、格子布局为空。2026-09-23 15:54 核验 PID 36904，仓库下唯一实例，路径为 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe`，Medium 完整性；设置窗口构造完成，启动 35 步中 0 degraded / 0 failed，磁盘筛选/标签组合保持一致。此项只验证装配与已保存状态加载；Todo 设置页实际点击和运行中格子切换仍需设备验收。
 - `git diff --check` 通过；未提交、推送或合并并行实验改动。
 
 ## 第十五批：Todo 内容密度与文字大小设置
@@ -1709,7 +1709,7 @@ Generic Host、程序集拆分、WidgetManager 的 Z-order/托盘动画拆分继
 
 - Todo、SettingsService、设置切片/模块边界、AOT 与设置同步定向 x64 测试 677/677 通过，新增用例覆盖字号 `0` 继承全局值、显式字号覆盖后的独立保持、半点归一化、预览行数上下界、默认恢复、持久化往返与停止后拒写。
 - 全量 x64 测试 4,176/4,176 通过，记录在 `tests/DeskBox.Tests/TestResults/todo-density-writer-full-20260923.trx`。AOT 条件编译通过：x64/win-x64、audit + smoke 配置，888 警告、0 错误；未执行 Native AOT publish/link 或发布包运行验证。
-- canonical Debug 最终构建 22 警告、0 错误。独立开发数据目录 `C:/Users/simon/AppData/Local/DeskBox-Dev/todo-density-20260923-93839b4b` 预置全局字号 12.5、Todo 预览 4 行、列表字号覆盖值 0、正文覆盖值 13.5 及空格子布局。2026-09-23 17:47 核验 PID 38288，仓库下唯一实例，路径为 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe`，Medium 完整性。设置窗口构造完成，启动 35 步中 0 degraded / 0 failed，磁盘字段保持原值。此项验证装配与加载，未代替 Todo 设置页滑块拖动和运行中格子字号变化的设备验收。
+- canonical Debug 最终构建 22 警告、0 错误。独立开发数据目录 `C:/Users/developer/AppData/Local/DeskBox-Dev/todo-density-20260923-93839b4b` 预置全局字号 12.5、Todo 预览 4 行、列表字号覆盖值 0、正文覆盖值 13.5 及空格子布局。2026-09-23 17:47 核验 PID 38288，仓库下唯一实例，路径为 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe`，Medium 完整性。设置窗口构造完成，启动 35 步中 0 degraded / 0 failed，磁盘字段保持原值。此项验证装配与加载，未代替 Todo 设置页滑块拖动和运行中格子字号变化的设备验收。
 - `git diff --check` 通过；未提交、推送或合并并行实验改动。
 
 ## 第十六批：Todo 输入行为设置的写入归属
@@ -1722,7 +1722,7 @@ Generic Host、程序集拆分、WidgetManager 的 Z-order/托盘动画拆分继
 
 - Todo 协调器、Todo 运行时、SettingsService、设置切片/模块边界和 AOT 定向 x64 测试 734/734 通过。新增用例覆盖 Bottom/EnterSaves 写入与持久化、Enter 和 Ctrl+Enter 原按键规则、非法值回退、外部刷新、默认重置与停止后的拒写。
 - 全量 x64 测试 4,179/4,179 通过，记录在 `tests/DeskBox.Tests/TestResults/todo-input-writer-full-20260923.trx`。AOT 条件编译通过：x64/win-x64、audit + smoke 配置，888 警告、0 错误；未执行 Native AOT publish/link 或发布包运行验证。
-- canonical Debug 构建 22 警告、0 错误。独立开发数据目录 `C:/Users/simon/AppData/Local/DeskBox-Dev/todo-input-20260923-a49138a2` 预置 Bottom、EnterSaves 与空格子布局。2026-09-23 17:59 核验 PID 32308，仓库下唯一实例，路径为 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe`，Medium 完整性；设置窗口构造完成，启动 35 步中 0 degraded / 0 failed，磁盘字段保持原值。此项验证装配与加载；真实 Todo 编辑器按键输入、新任务插入位置仍需设备交互验收。
+- canonical Debug 构建 22 警告、0 错误。独立开发数据目录 `C:/Users/developer/AppData/Local/DeskBox-Dev/todo-input-20260923-a49138a2` 预置 Bottom、EnterSaves 与空格子布局。2026-09-23 17:59 核验 PID 32308，仓库下唯一实例，路径为 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe`，Medium 完整性；设置窗口构造完成，启动 35 步中 0 degraded / 0 failed，磁盘字段保持原值。此项验证装配与加载；真实 Todo 编辑器按键输入、新任务插入位置仍需设备交互验收。
 - `git diff --check` 通过；未提交、推送或合并并行实验改动。
 
 ## 第十七批：Todo 显示开关与标签样式的写入归属
@@ -1735,7 +1735,7 @@ Generic Host、程序集拆分、WidgetManager 的 Z-order/托盘动画拆分继
 
 - Todo 协调器、SettingsService、设置切片/模块边界、设置同步与 AOT 定向 x64 测试 682/682 通过。新增用例覆盖四项设置的持久化往返、外部刷新、无效标签样式只读归一化及重置写回、协调器停止后的拒写与状态回退。
 - 全量 x64 测试 4,181/4,181 通过。AOT 条件编译通过：x64/win-x64、audit + smoke 配置，888 警告、0 错误；未执行 Native AOT publish/link 或发布包运行验证。canonical Debug 构建 22 警告、0 错误。
-- 独立开发数据目录 `C:/Users/simon/AppData/Local/DeskBox-Dev/todo-display-20260923-1d244a8d` 预置“隐藏已完成、显示页脚统计、隐藏清除按钮、Pivot 标签”和空格子布局。2026-09-23 18:13 核验 PID 32900，仓库下唯一实例，路径为 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe`，Medium 完整性；设置窗口构造完成，启动 35 步中 0 degraded / 0 failed，四个磁盘字段保持原值。这验证装配与已存配置加载，不代替 Todo 设置页实际点击、运行中列表过滤和页脚呈现的设备验收。
+- 独立开发数据目录 `C:/Users/developer/AppData/Local/DeskBox-Dev/todo-display-20260923-1d244a8d` 预置“隐藏已完成、显示页脚统计、隐藏清除按钮、Pivot 标签”和空格子布局。2026-09-23 18:13 核验 PID 32900，仓库下唯一实例，路径为 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe`，Medium 完整性；设置窗口构造完成，启动 35 步中 0 degraded / 0 failed，四个磁盘字段保持原值。这验证装配与已存配置加载，不代替 Todo 设置页实际点击、运行中列表过滤和页脚呈现的设备验收。
 - `git diff --check` 通过；未提交、推送或合并并行实验改动。
 
 ## 第十八批：Todo 功能默认恢复中的提醒写入收尾
@@ -1748,7 +1748,7 @@ Generic Host、程序集拆分、WidgetManager 的 Z-order/托盘动画拆分继
 
 - Todo 协调器、提醒运行时、SettingsService、设置边界和 AOT 定向 x64 测试 691/691 通过；补充真实 `TodoReminderRuntime` 假会话联测后，相关最终定向测试 44/44 通过。用例覆盖默认值快照、外层保存前零刷新、保存后仅一次协调、会话创建与关闭、显式恢复的 `checkNow`、重复重置不重复通知、停止后的拒写、外部保存恢复及持久化往返。
 - 最终全量 x64 测试 4,186/4,186 通过。AOT 条件编译通过：x64/win-x64、audit + smoke 配置，888 警告、0 错误；未执行 Native AOT publish/link 或发布包运行验证。canonical Debug 构建 22 警告、0 错误。
-- 独立开发数据目录 `C:/Users/simon/AppData/Local/DeskBox-Dev/todo-reminder-reset-20260923-30f36340` 预置提醒关闭、提前 30 分钟、Todo 关闭及空格子布局。2026-09-23 20:05 最终核验 PID 44552，仓库下唯一实例，路径为 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe`，Medium 完整性；设置窗口构造完成，启动 35 步中 0 degraded / 0 failed，磁盘提醒值保持原样。该检查证明装配和已有设置加载，未在真实 UI 中执行清空 Todo 数据的功能重置，也不等同于系统通知投递验收。
+- 独立开发数据目录 `C:/Users/developer/AppData/Local/DeskBox-Dev/todo-reminder-reset-20260923-30f36340` 预置提醒关闭、提前 30 分钟、Todo 关闭及空格子布局。2026-09-23 20:05 最终核验 PID 44552，仓库下唯一实例，路径为 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe`，Medium 完整性；设置窗口构造完成，启动 35 步中 0 degraded / 0 failed，磁盘提醒值保持原样。该检查证明装配和已有设置加载，未在真实 UI 中执行清空 Todo 数据的功能重置，也不等同于系统通知投递验收。
 - `git diff --check` 通过；未提交、推送或合并并行实验改动。
 
 ## 第十九批：QuickCapture 默认视图与标签可见性的联动写入
@@ -1763,7 +1763,7 @@ Generic Host、程序集拆分、WidgetManager 的 Z-order/托盘动画拆分继
 
 - QuickCapture 协调器、SettingsService、设置同步/复制、模块边界和 AOT 定向 x64 测试 667/667 通过；补充导航与剪贴板监听隔离用例后，相关最终定向测试 28/28 通过。新增用例覆盖选择隐藏默认视图的一次提交、隐藏当前默认标签后的顺序回退、最后一个标签的保底、无效外部组合的只读展示、默认恢复与持久化、协调器停止后的拒写，以及标签变动不刷新剪贴板会话。
 - 最终全量 x64 测试 4,192/4,192 通过。AOT 条件编译通过：x64/win-x64、audit + smoke 配置，888 警告、0 错误；未执行 Native AOT publish/link 或发布包运行验证。canonical Debug 构建 22 警告、0 错误。
-- 独立开发数据目录 `C:/Users/simon/AppData/Local/DeskBox-Dev/quickcapture-tabs-20260923-8137ed76` 预置默认 Recent、只显示 Recent 标签、隐藏标签栏及空格子布局。2026-09-23 20:40 核验 PID 40120，仓库下唯一实例，路径为 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe`，Medium 完整性；设置窗口构造完成，启动 35 步中 0 degraded / 0 failed，五个磁盘字段保持预置值。这验证装配与已保存状态加载，实际点击标签、运行中 QuickCapture 格子切换及视觉呈现仍需设备交互验收。
+- 独立开发数据目录 `C:/Users/developer/AppData/Local/DeskBox-Dev/quickcapture-tabs-20260923-8137ed76` 预置默认 Recent、只显示 Recent 标签、隐藏标签栏及空格子布局。2026-09-23 20:40 核验 PID 40120，仓库下唯一实例，路径为 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe`，Medium 完整性；设置窗口构造完成，启动 35 步中 0 degraded / 0 failed，五个磁盘字段保持预置值。这验证装配与已保存状态加载，实际点击标签、运行中 QuickCapture 格子切换及视觉呈现仍需设备交互验收。
 - `git diff --check` 通过；未提交、推送或合并并行实验改动。
 
 ## 第二十批：QuickCapture 标签样式与内容预览偏好
@@ -1776,7 +1776,7 @@ Generic Host、程序集拆分、WidgetManager 的 Z-order/托盘动画拆分继
 
 - QuickCapture 协调器、SettingsService、设置同步/复制、模块边界和 AOT 定向 x64 测试 672/672 通过。新增用例覆盖非法样式与越界行数的只读展示、用户写入归一化和持久化往返、默认值重置时不提前保存、外部呈现变化通知且不刷新剪贴板会话，以及停止后的拒写。
 - 全量 x64 测试 4,196/4,196 通过。AOT 条件编译通过：x64/win-x64、audit + smoke 配置，888 警告、0 错误；未执行 Native AOT publish/link 或发布包运行验证。canonical Debug 构建 22 警告、0 错误。
-- 独立开发数据目录 `C:/Users/simon/AppData/Local/DeskBox-Dev/quickcapture-presentation-20260923-76c3d5ba` 预置 Pivot、隐藏创建时间、预览 7 行及空格子布局。2026-09-23 21:02 核验 PID 16628，仓库下唯一实例，路径为 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe`，Medium 完整性；设置窗口构造完成，启动 35 步中 0 degraded / 0 failed，三个磁盘字段保持预置值。这验证装配和已保存状态加载；实际设置页点击、QuickCapture 内容卡片样式及运行中切换仍需设备交互验收。
+- 独立开发数据目录 `C:/Users/developer/AppData/Local/DeskBox-Dev/quickcapture-presentation-20260923-76c3d5ba` 预置 Pivot、隐藏创建时间、预览 7 行及空格子布局。2026-09-23 21:02 核验 PID 16628，仓库下唯一实例，路径为 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe`，Medium 完整性；设置窗口构造完成，启动 35 步中 0 degraded / 0 failed，三个磁盘字段保持预置值。这验证装配和已保存状态加载；实际设置页点击、QuickCapture 内容卡片样式及运行中切换仍需设备交互验收。
 - `git diff --check` 通过；未提交、推送或合并并行实验改动。
 
 ## 第二十一批：QuickCapture 最近记录容量与裁剪归属
@@ -1791,7 +1791,7 @@ Generic Host、程序集拆分、WidgetManager 的 Z-order/托盘动画拆分继
 
 - QuickCapture 协调器、剪贴板运行时/服务、SettingsService、设置同步、模块边界和 AOT 定向 x64 测试 678/678 通过；调整通知顺序后相关最终定向测试 39/39 通过。新增用例覆盖快速设置仅执行最后的待裁剪值、默认恢复取消待执行请求、停止等待活动裁剪并拒绝新写入、失败报告后下一次仍可运行、外部配置改变不刷新剪贴板监听。真实隔离 `QuickCaptureStore` 中的 25 条最近记录按新容量裁为 10 条，重新加载仍为 10 条。
 - 最终全量 x64 测试 4,203/4,203 通过。AOT 条件编译通过：x64/win-x64、audit + smoke 配置，890 警告、0 错误；未执行 Native AOT publish/link 或发布包运行验证。canonical Debug 构建 22 警告、0 错误。
-- 独立开发数据目录 `C:/Users/simon/AppData/Local/DeskBox-Dev/quickcapture-limit-20260923-5731a4ff` 预置容量 80、功能关闭及空格子布局。2026-09-23 22:54 核验 PID 39980，仓库下唯一实例，路径为 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe`，Medium 完整性；设置窗口构造完成，启动 35 步中 0 degraded / 0 failed，磁盘容量保持 80。该启动检查验证装配与加载；真实设置页数字输入交互、运行中剪贴板采集仍需设备验收。
+- 独立开发数据目录 `C:/Users/developer/AppData/Local/DeskBox-Dev/quickcapture-limit-20260923-5731a4ff` 预置容量 80、功能关闭及空格子布局。2026-09-23 22:54 核验 PID 39980，仓库下唯一实例，路径为 `src/DeskBox/bin/Debug/net10.0-windows10.0.22621.0/DeskBox.exe`，Medium 完整性；设置窗口构造完成，启动 35 步中 0 degraded / 0 failed，磁盘容量保持 80。该启动检查验证装配与加载；真实设置页数字输入交互、运行中剪贴板采集仍需设备验收。
 - `git diff --check` 通过；未提交、推送或合并并行实验改动。
 
 ## 历史下一批（第 22 批现已完成）：QuickCapture 列表与正文字号的写入归属
@@ -1812,7 +1812,7 @@ Generic Host、程序集拆分、WidgetManager 的 Z-order/托盘动画拆分继
 
 ## 2026-09-24：A+B/C/D 与第 22 批统一候选收口
 
-当前隔离候选在 `C:/Users/simon/.codex/worktrees/deskbox-surface-group/wingezi`，包含第 1–22 批架构改动及评审核实后的 A+B/C/D 修复；原共享目录 `D:/project/wingezi` 和 `MemoryDestroyProbe` 未并入。候选 HEAD 仍是本地检查点 `f3f357f1`，本轮增量均未提交、推送或创建 PR。
+当前隔离候选在 `C:/Users/developer/.codex/worktrees/deskbox-surface-group/wingezi`，包含第 1–22 批架构改动及评审核实后的 A+B/C/D 修复；原共享目录 `D:/project/wingezi` 和 `MemoryDestroyProbe` 未并入。候选 HEAD 仍是本地检查点 `f3f357f1`，本轮增量均未提交、推送或创建 PR。
 
 - QuickCapture 最近记录裁剪贯通退出取消令牌，15 秒退出步骤上限兜底；不可取消的原子持久化仍可能在超时后运行，退出会记录该情况。随记格子内启用剪贴板捕获改为先保存设置、后刷新监听，避免额外显示格子；协调器测试钉住该行为。
 - Todo 列表/正文非有限字号输入在协调器和编辑门面均拒写。第 22 批 QuickCapture 两个字号覆盖值已单独提取到候选：原始 `0` 继续继承全局字号，设置页由协调器写入；增加实际设置门面的继承、保存、再显式覆盖往返测试。
@@ -1820,7 +1820,7 @@ Generic Host、程序集拆分、WidgetManager 的 Z-order/托盘动画拆分继
 - 最终统一候选全量 x64 测试 **4,226/4,226 通过**，本地 TRX 为 `tests/DeskBox.Tests/TestResults/architecture-final-x64-20260924.trx`（按仓库规则被忽略）；Release AOT audit+smoke 条件构建 888 警告、0 错误，canonical Debug 构建 22 警告、0 错误。
 - x64 Native AOT publish/link 与完整 `publish-aot-audit.ps1` 审计通过，产物 44 个文件、约 95.7 MiB，`AlwaysThrowCount=0`，源码快照审计前后一致。真实 AOT 程序在独立数据根启动，36 步 0 degraded / 0 failed。审计中发现两处旧源码形态匹配误报（主 ViewModel `Dispose` 子串匹配、Todo 提醒异步入口改为包装+核心方法），已收紧对应审计条件；两次失败的原始产物和摘要均保留在 `.artifacts/aot-audit/` 下。
 - x64 Native AOT 测试 MSIX `1.5.5.0` 构建完成，原始包 73 文件、签名副本 75 文件的静态包审计均通过。未签名包被 `0x80073CFF` 拒绝；当前用户 TrustedPeople/Root 信任仍被 `0x800B0109` 拒绝，符合微软文档对 `LocalMachine\TrustedPeople` 的要求。经用户另行授权后，短期测试证书仅临时加入整机 TrustedPeople：MSIX 成功安装，状态 `Ok`。从包入口启动的 PID 13096 位于 `WindowsApps`，`GetPackageFullName` 与安装包身份完全一致，exe SHA-256 与审计解包文件一致，完整性级别为 Medium；“DeskBox 设置”窗口可响应，导航按钮实际切换并恢复。随后结束该进程、卸载包并移除整机证书信任；当前用户/整机均无该证书，包与进程均为 0。包内启动证据保存在 `.artifacts/architecture-final-sideload-test-x64-20260924/packaged-run-evidence.json`。正式双架构安装包、商店合并上传包与发布不属于这次架构候选。
-- 隔离 Debug 数据根 `C:/Users/simon/AppData/Local/DeskBox-Dev/architecture-final-quickcapture-ui-20260924` 预置全局字号 12.5、随记列表原始覆盖值 `0`、正文覆盖值 13.5。用户在真实设置页看到列表 12.5pt/正文 13.5pt，调列表滑块到 13pt 正常；磁盘只将列表原始值改为 13，正文仍为 13.5。用户开启随记格子并在「最近」页点击「开启记录」，界面仍只有 1 个随记窗口、最近页正常；磁盘记录功能与剪贴板记录均启用，布局仅 1 个随记格子，日志有监听启动与一次文本捕获、无相关错误。强制结束测试进程后重启同一目录，1 个随记格子和字号/记录设置保持不变，启动 35 步 0 degraded / 0 failed，监听恢复。测试实例最后已结束，不影响生产数据根。
+- 隔离 Debug 数据根 `C:/Users/developer/AppData/Local/DeskBox-Dev/architecture-final-quickcapture-ui-20260924` 预置全局字号 12.5、随记列表原始覆盖值 `0`、正文覆盖值 13.5。用户在真实设置页看到列表 12.5pt/正文 13.5pt，调列表滑块到 13pt 正常；磁盘只将列表原始值改为 13，正文仍为 13.5。用户开启随记格子并在「最近」页点击「开启记录」，界面仍只有 1 个随记窗口、最近页正常；磁盘记录功能与剪贴板记录均启用，布局仅 1 个随记格子，日志有监听启动与一次文本捕获、无相关错误。强制结束测试进程后重启同一目录，1 个随记格子和字号/记录设置保持不变，启动 35 步 0 degraded / 0 failed，监听恢复。测试实例最后已结束，不影响生产数据根。
 
 ### 下一批
 
@@ -1863,7 +1863,7 @@ A+B 工作树已补齐最终 QuickCapture 退出/快捷入口和 Todo 非有限�
 
 实施基线：`53c65f9d`。本批只处理退出序列中 `todo-settings`、`search-settings`、`todo-reminders` 三步的等待所有权；设置 schema、用户交互与其余步骤不变。
 
-实现：`ShutdownSequence.RunAsync` 返回完整清理是否执行。`ShutdownStep.Bounded` 期限届满抛出专用 `ShutdownStepDeadlineExceededException`；后端自身的超时或失败仍按普通失败记录并继续，不触发中止。带 `abortFollowingStepsOnTimeout` 的步骤超时后中止其余步骤并返回 false——超时后仍会运行的操作不得与随后关闭窗口、释放服务和容器的步骤竞争。三步均以 15 秒期限启用该语义。`ShutdownApplicationAsync` 的 finally 成为兜底：托盘窗关闭、单实例互斥释放并置空（正常路径由 `single-instance` 步执行并置空，null 传播防止双重释放）。`SearchSettingsCoordinator` 停止时移除内部 5 秒上限，改为排空全部在途请求：期限由 App 层统一持有，协调器报告完成即代表没有请求再使用连接；超时则不释放借用的搜索运行时，交由进程退出接管。
+实现：`ShutdownSequence.RunAsync` 返回完整清理是否执行。`ShutdownStep.Bounded` 期限届满抛出专用 `ShutdownStepDeadlineExceededException`；后端自身的超时或失败仍按普通失败记录并继续，不触发中止。带 `abortFollowingStepsOnTimeout` 的步骤超时后中止其余步骤并返回 false——超时后仍会运行的操作不得与随后关闭窗口、释放服务和容器的步骤竞争。三步均以 15 秒期限启用该语义。`ShutdownApplicationAsync` 的 finally 成为兜底：托盘窗关闭、单实例互斥释放并置空（唯一释放点：`single-instance` 步已移除，改由本 finally 在完整清理返回后释放并置空，避免在日志落盘与窗口拆除前就放开互斥体；null 传播防止双重释放）。`SearchSettingsCoordinator` 停止时移除内部 5 秒上限，改为排空全部在途请求：期限由 App 层统一持有，协调器报告完成即代表没有请求再使用连接；超时则不释放借用的搜索运行时，交由进程退出接管。
 
 测量与故障注入（隔离 Debug，数据根含 `architecture-shutdown-ownership-20260925`，`DESKBOX_DEV_SHUTDOWN_PROBE`）：`clean-exit` 全序列执行、2 秒退出；`hang-todo` 在 15 秒整抛出期限并跳过依赖清理。测量发现：跳过依赖清理时 `Application.Exit()` 返回后 XAML 消息循环继续泵送（dotnet-stack 证实 UI 线程空转于 Main、无前台线程阻塞、`ShutdownApplicationAsync` 已完成），进程无限存活。修复：deadline 路径在 `Exit()` 前布置 3 秒 `Environment.Exit(0)` 看门狗，仅该路径武装。修复后 `hang-todo` 20 秒退出（15 秒期限 + 3 秒看门狗 + 余量），`clean-exit` 仍 2 秒且不触及看门狗；契约测试钉住看门狗与跳过日志。注意本批首次尝试用 `BaseIntermediateOutputPath` 隔离 AOT 构建会破坏 XamlCompiler 状态（WMC9999），隔离应使用 SDK `ArtifactsPath`。
 

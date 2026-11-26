@@ -30,7 +30,7 @@ public sealed partial class WidgetManager
     private bool _lastRaiseOriginatedFromTrayIcon;
     private DateTime _lastQuickRevealDismissUtc = DateTime.MinValue;
     private bool _lastQuickRevealDismissTaskbarOrigin;
-    private long _idlePeerOrderGeneration;
+    private readonly IdleWidgetZOrderRequest _idlePeerOrderRequest = new();
     private int _idleNormalizeAnimationDefers;
     private WidgetTemporaryRaiseLease _temporaryRaiseLease;
 
@@ -281,7 +281,7 @@ public sealed partial class WidgetManager
         _expandedWidgetLayerLease = WidgetExpandedLayerLeasePolicy.Acquire(
             _expandedWidgetLayerLease,
             windowHandle);
-        _idlePeerOrderGeneration++;
+        _idlePeerOrderRequest.Invalidate();
 
         List<IntPtr> peerOrder = [windowHandle];
         peerOrder.AddRange(
@@ -330,7 +330,7 @@ public sealed partial class WidgetManager
         // defers — the lease just ended with the expanded window on top of the
         // peer order, and compact arrangements read that residue as capsules
         // occluding each other (#302).
-        QueueIdleWidgetZOrderNormalization(reason, cohesionExit: true);
+        QueueIdleWidgetZOrderNormalization(reason, TimeSpan.Zero, requirePeerOrderRestore: true);
         return true;
     }
 
@@ -408,12 +408,12 @@ public sealed partial class WidgetManager
     internal void QueueIdleWidgetZOrderNormalization(
         string reason,
         TimeSpan? delay = null,
-        bool cohesionExit = false)
+        bool requirePeerOrderRestore = false)
     {
         if (!HasUiThreadAccess())
         {
             UiDispatch.RunOrDefer(
-                () => QueueIdleWidgetZOrderNormalization(reason, delay, cohesionExit));
+                () => QueueIdleWidgetZOrderNormalization(reason, delay, requirePeerOrderRestore));
             return;
         }
 
@@ -424,21 +424,24 @@ public sealed partial class WidgetManager
         // bedding watchdog.
         EnsureDesktopPinnedBeddingWatchdogArmed();
 
+        // Coalescing may replace the callback, never the obligation to undo
+        // the peer order left by an expansion or native capsule activation.
+        requirePeerOrderRestore |= _idlePeerOrderRequest.RequiresPeerOrderRestore;
+
         // Idle normalization is shadow-protection work only; queueing it while
         // Windows drop shadows are off can only produce needless reorders.
-        // A cohesion-exit request is different: an expanded-layer lease (for
-        // example a capsule collapsing back into a compact arrangement) has
-        // just left the peer order with the expanded window on top, and
-        // leaving that residue behind shows as capsules occluding each other
-        // (#302). Correctness outranks the shadow policy there.
-        if (!cohesionExit &&
+        // Required repairs also cover native activation: Windows can raise a
+        // collapsed capsule without an expansion lease. Both paths leave a
+        // compact window above its lower neighbours and must restore the order
+        // even while that window is logically raised or a tray session is live.
+        if (!requirePeerOrderRestore &&
             Win32Helper.TryGetWindowDropShadowEnabled(out bool shadowEnabledAtQueue) &&
             !IdleWidgetZOrderPolicy.ShouldNormalizeIdlePeerOrder(shadowEnabledAtQueue))
         {
             return;
         }
 
-        long generation = ++_idlePeerOrderGeneration;
+        long generation = _idlePeerOrderRequest.Queue(requirePeerOrderRestore);
         TimeSpan effectiveDelay = delay ?? TimeSpan.FromMilliseconds(120);
         // Chained follow-up reasons ("-band-repaired" on a "-band-sweep"
         // pass, "-animation-deferred") grow without bound in pathological
@@ -451,13 +454,27 @@ public sealed partial class WidgetManager
         App.UiDispatcherQueue.TryEnqueue(async () =>
         {
             await Task.Delay(effectiveDelay);
-            if (generation != _idlePeerOrderGeneration)
+            if (generation != _idlePeerOrderRequest.Generation)
             {
                 return;
             }
 
-            NormalizeIdleWidgetZOrder(reason, cohesionExit);
+            if (NormalizeIdleWidgetZOrder(reason, requirePeerOrderRestore) &&
+                _idlePeerOrderRequest.Complete(generation) && requirePeerOrderRestore)
+            {
+                // The required peer repair is settled. Global band integrity
+                // remains the responsibility of the ordinary idle pass.
+                QueueIdleWidgetZOrderNormalization($"{reason}-band-sweep");
+            }
         });
+    }
+
+    internal void ResumePendingIdleWidgetZOrderNormalization()
+    {
+        if (_idlePeerOrderRequest.RequiresPeerOrderRestore)
+        {
+            QueueIdleWidgetZOrderNormalization("bounds-transition-settled");
+        }
     }
 
     // ── Interaction-leak watchdog (坑 #4) ──────────────────────────
@@ -987,7 +1004,7 @@ public sealed partial class WidgetManager
             $"[ZOrder] TemporaryRaise cleared reason={reason} count={count}");
     }
 
-    private bool NormalizeIdleWidgetZOrder(string reason, bool cohesionExit = false)
+    private bool NormalizeIdleWidgetZOrder(string reason, bool requirePeerOrderRestore = false)
     {
         // Keep the legacy behavior when the system setting cannot be read:
         // skipping normalization on a query failure would silently reintroduce
@@ -997,13 +1014,12 @@ public sealed partial class WidgetManager
             dropShadowEnabled = true;
         }
 
-        if (_widgetsRaisedFromTray ||
-            _isTogglingWidgetsDesktopLayer ||
+        if (_isTogglingWidgetsDesktopLayer ||
             _sessionManager.IsInteractionActive ||
             _sessionManager.State == WidgetSessionState.Hidden ||
             HasActiveExpandedWidgetLayerLease() ||
-            (!cohesionExit &&
-                !IdleWidgetZOrderPolicy.ShouldNormalizeIdlePeerOrder(dropShadowEnabled)))
+            (!requirePeerOrderRestore && (_widgetsRaisedFromTray ||
+                !IdleWidgetZOrderPolicy.ShouldNormalizeIdlePeerOrder(dropShadowEnabled))))
         {
             _idleNormalizeAnimationDefers = 0;
             App.LogVerbose(
@@ -1016,19 +1032,17 @@ public sealed partial class WidgetManager
         }
 
         List<IDesktopWidgetWindow> candidates = GetLoadedDesktopWindows()
-            .Where(window => window.Visible && !window.IsRaisedAboveDesktopLayer)
+            .Where(window => window.Visible &&
+                (requirePeerOrderRestore || !window.IsRaisedAboveDesktopLayer))
             .ToList();
 
         // Ordering on transient animation bounds produces a different order
         // once the windows settle, which replays as a visible second reorder.
         // Wait for the transitions to finish instead of dropping the request.
-        // A cohesion-exit request may not wait forever: the sort keys come
-        // from RestingAnimationBounds, which already report the animation
-        // target, so after the bounded defers the residue from the just-ended
-        // expanded lease (#302) is applied with deterministic keys instead of
-        // being abandoned to an unrelated future trigger.
-        if (!cohesionExit &&
-            candidates.Any(window => window.IsBoundsTransitionActive))
+        // A required repair stays pending across bounded retries and resumes
+        // from the host's completion notification. Compact morph bounds are
+        // still live here, so even a cohesion exit must wait for them to settle.
+        if (candidates.Any(window => window.IsBoundsTransitionActive))
         {
             if (_idleNormalizeAnimationDefers < MaxIdleNormalizeAnimationDefers)
             {
@@ -1036,7 +1050,8 @@ public sealed partial class WidgetManager
                 App.LogVerbose(
                     $"[ZOrder] Idle normalize deferred reason={reason} " +
                     $"defers={_idleNormalizeAnimationDefers}");
-                QueueIdleWidgetZOrderNormalization($"{reason}-animation-deferred");
+                QueueIdleWidgetZOrderNormalization(
+                    $"{reason}-animation-deferred", requirePeerOrderRestore: requirePeerOrderRestore);
             }
             else
             {
@@ -1053,21 +1068,32 @@ public sealed partial class WidgetManager
         // EndDeferWindowPos batch forces a DWM recomposition that stalls the
         // morph's next frame, so re-apply the batch after it settles instead
         // of mid-animation. The generation guard coalesces repeats.
+        // R8 B14 (round-2 P3-04): this branch counts against the same defer
+        // budget as the bounds-transition branch above — a window whose
+        // compact-render flag is stuck would otherwise requeue itself every
+        // 120ms forever.
         if (candidates.Any(window => window.IsCompactAnimationRendering))
         {
-            QueueIdleWidgetZOrderNormalization(reason, TimeSpan.FromMilliseconds(120));
-            App.LogVerbose(
-                $"[ZOrder] Idle normalize deferred while animating reason={reason}");
-            return false;
-        }
+            if (_idleNormalizeAnimationDefers < MaxIdleNormalizeAnimationDefers)
+            {
+                _idleNormalizeAnimationDefers++;
+                QueueIdleWidgetZOrderNormalization(
+                    reason,
+                    TimeSpan.FromMilliseconds(120),
+                    requirePeerOrderRestore: requirePeerOrderRestore);
+                App.LogVerbose(
+                    $"[ZOrder] Idle normalize deferred while animating reason={reason} " +
+                    $"defers={_idleNormalizeAnimationDefers}");
+            }
+            else
+            {
+                App.LogVerbose(
+                    $"[ZOrder] Idle normalize abandon while animating reason={reason} " +
+                    $"defers={_idleNormalizeAnimationDefers} compact-stuck");
+                _idleNormalizeAnimationDefers = 0;
+            }
 
-        // Upstream: the cohesion exit deliberately normalizes even while a
-        // bounds transition is still animating, so record that it did.
-        if (cohesionExit && candidates.Any(window => window.IsBoundsTransitionActive))
-        {
-            App.LogVerbose(
-                $"[ZOrder] Cohesion-exit normalize applied while animating reason={reason} " +
-                $"defers={_idleNormalizeAnimationDefers}");
+            return false;
         }
 
         _idleNormalizeAnimationDefers = 0;
@@ -1086,7 +1112,7 @@ public sealed partial class WidgetManager
         // passes (their job is to preserve the just-collapsed capsule's
         // relative residue) and never in the pinned band (its own bedding
         // watchdog owns repairs there).
-        if (!cohesionExit && !WidgetLayerService.UsesDesktopPinnedMode())
+        if (!requirePeerOrderRestore && !WidgetLayerService.UsesDesktopPinnedMode())
         {
             List<IDesktopWidgetWindow> bandWindows = GetLoadedDesktopWindows()
                 .Where(window => window.Visible &&
@@ -1166,19 +1192,13 @@ public sealed partial class WidgetManager
         // Normalization is deliberately peer-only. The current highest widget
         // supplies the global boundary, so a group restored directly behind an
         // activated application is not subsequently flattened to HWND_BOTTOM.
-        bool applied = WidgetLayerService.ApplyPeerOrderHighestToLowest(
-            ordered.Select(window => window.WindowHandle).ToList());
+        List<IntPtr> orderedHandles = ordered.Select(window => window.WindowHandle).ToList();
+        bool applied = requirePeerOrderRestore
+            ? WidgetLayerService.ApplyPeerOrderWithinCurrentBands(orderedHandles)
+            : WidgetLayerService.ApplyPeerOrderHighestToLowest(orderedHandles);
         App.LogVerbose(
             $"[ZOrder] Idle peer normalize reason={reason} count={ordered.Count} " +
             $"applied={applied} order={FormatIdlePeerOrder(ordered)}");
-        if (cohesionExit && applied)
-        {
-            // A cohesion-exit pass deliberately leaves the collapsed capsule's
-            // relative residue untouched; follow up with a plain pass so the
-            // band-integrity sweep above can evaluate the settled band.
-            QueueIdleWidgetZOrderNormalization($"{reason}-band-sweep");
-        }
-
         return applied;
     }
 

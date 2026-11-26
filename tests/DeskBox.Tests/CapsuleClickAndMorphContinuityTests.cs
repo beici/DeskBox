@@ -278,7 +278,7 @@ public sealed class CapsuleClickAndMorphContinuityTests
         string rendering = SliceMethod(
             collapse,
             "    private void CollapseAnimationRendering()",
-            "    private void RecordCollapseAnimationTickCadence(");
+            "    private void CommitCollapseAnimationBounds(");
         int firstFrame = rendering.IndexOf(
             "if (!_hasCommittedCollapseAnimationFrame)",
             StringComparison.Ordinal);

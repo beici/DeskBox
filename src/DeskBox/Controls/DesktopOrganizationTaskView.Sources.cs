@@ -77,6 +77,10 @@ public sealed partial class DesktopOrganizationTaskView
     {
         if (_isExecuting) return;
         _isExecuting = true;
+        // Recovery is not cancellable through CancelExecutionAndCloseWhenSafe;
+        // gate the close-request flag so a click during recovery cannot arm a
+        // stale auto-close that a later execution would consume.
+        _isUndoing = true;
         RecoverButton.IsEnabled = false;
         RefreshButton.IsEnabled = false;
         SourceSelectionHost.IsEnabled = false;
@@ -93,6 +97,7 @@ public sealed partial class DesktopOrganizationTaskView
         finally
         {
             _isExecuting = false;
+            _isUndoing = false;
             RecoverButton.IsEnabled = true;
             RefreshButton.IsEnabled = true;
             SourceSelectionHost.IsEnabled = true;

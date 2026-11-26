@@ -7,7 +7,7 @@ public sealed class FeatureWidgetEntryFactoryTests
     [Fact]
     public void CreateEntries_OnlyIncludesAvailableImplementedKinds()
     {
-        var settingsService = new SettingsService();
+        var settingsService = TestServices.CreateSettingsService();
         var localizationService = TestServices.CreateLocalizationService();
         var factory = new FeatureWidgetEntryFactory(
             localizationService,

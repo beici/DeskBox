@@ -77,6 +77,7 @@ public sealed partial class TodoWidgetContent : UserControl
     {
         InitializeComponent();
         InitializeDetailNotesAndSteps();
+        TextCompositionTracker.Attach(DetailTitleTextBox);
         DetailTitleTextBox.AddHandler(
             UIElement.PreviewKeyDownEvent,
             new KeyEventHandler(DetailTitleTextBox_KeyDown),
@@ -175,6 +176,12 @@ public sealed partial class TodoWidgetContent : UserControl
             ViewModel.VisibleItems.CollectionChanged -= VisibleItems_CollectionChanged;
             ViewModel.VisibleItems.CollectionChanged += VisibleItems_CollectionChanged;
         }
+
+        // FEXC-03 / R2 ⑥-1: SaveFailed feedback wiring used to hang off
+        // ClearAllTodos, which is dead code — the subscription never ran in a
+        // live app. Loaded is the live path and is idempotent (the helper
+        // unsubscribes any previous view model first).
+        EnsureSaveFailedFeedbackWiring();
 
         // DEF-043: merge background reminder writes into the live view model
         // while the view is loaded, so the next user-driven save cannot revert
@@ -964,13 +971,31 @@ public sealed partial class TodoWidgetContent : UserControl
     {
         if (e.Key == VirtualKey.Escape)
         {
-            await CloseDetailAsync();
+            if (TextCompositionTracker.IsComposing(DetailTitleTextBox))
+            {
+                // Escape closes the IME candidate window; closing the detail here would
+                // also persist the still-composing title through the draft finalizer.
+                return;
+            }
+
+            // Mark the key handled before awaiting: CloseDetailAsync yields several
+            // times, and by the time it returns the event has already finished
+            // dispatching, so a late Handled flag lets Escape bubble into the list
+            // and window handlers (detail closed plus widget collapsed).
             e.Handled = true;
+            await CloseDetailAsync();
             return;
         }
 
         if (e.Key == VirtualKey.Enter)
         {
+            if (TextCompositionTracker.IsComposing(DetailTitleTextBox))
+            {
+                // The IME is committing a candidate; let it keep the key so the
+                // romanized composition never becomes the stored title.
+                return;
+            }
+
             e.Handled = true;
             if (ShouldSubmitTodoEditor(e))
             {

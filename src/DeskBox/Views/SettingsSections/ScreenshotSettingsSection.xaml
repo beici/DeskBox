@@ -15,6 +15,14 @@
     xmlns:svc="using:DeskBox.Services"
     mc:Ignorable="d">
 
+    <UserControl.Resources>
+        <ResourceDictionary>
+            <ResourceDictionary.MergedDictionaries>
+                <ResourceDictionary Source="ms-appx:///Styles/SettingsOverviewResources.xaml" />
+            </ResourceDictionary.MergedDictionaries>
+        </ResourceDictionary>
+    </UserControl.Resources>
+
     <StackPanel Style="{StaticResource SectionPanelStyle}">
         <toolkit:SettingsExpander
             x:Name="ScreenshotHotkeyExpander"

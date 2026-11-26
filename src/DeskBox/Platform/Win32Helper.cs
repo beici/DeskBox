@@ -438,6 +438,25 @@ public static partial class Win32Helper
         return SetForegroundWindowNative(hWnd);
     }
 
+    /// <summary>
+    /// Foreground-activation wrapper with failure visibility. The foreground
+    /// lock makes a silent false return routine (background process, another
+    /// window mid-activation), and call sites that discarded the result hid
+    /// activation failures entirely; the log makes those misses diagnosable.
+    /// </summary>
+    public static bool TrySetForegroundWindow(IntPtr hWnd, string context)
+    {
+        bool activated = SetForegroundWindow(hWnd);
+        if (!activated)
+        {
+            App.Log(
+                $"[Foreground] SetForegroundWindow failed for " +
+                $"0x{hWnd.ToInt64():X} ({context}).");
+        }
+
+        return activated;
+    }
+
     [LibraryImport("user32.dll")]
     public static partial IntPtr WindowFromPoint(POINT point);
 
@@ -1820,6 +1839,20 @@ public static partial class Win32Helper
         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
 
     /// <summary>
+    /// Resolves a peer-order ceiling without promoting a normal window into
+    /// the topmost band. Inserting within topmost HWNDs changes WS_EX_TOPMOST;
+    /// HWND_TOP instead selects the top of the window's existing normal band.
+    /// A window already topmost keeps its concrete peer anchor.
+    /// </summary>
+    internal static IntPtr ResolvePeerZOrderAnchor(IntPtr windowHandle, IntPtr insertAfter)
+    {
+        return insertAfter == IntPtr.Zero ||
+            (!IsWindowTopMost(windowHandle) && IsWindowTopMost(insertAfter))
+                ? HWND_TOP
+                : insertAfter;
+    }
+
+    /// <summary>
     /// Push a window to the bottom of the Z-order so it sits at desktop level.
     /// </summary>
     public static void SetWindowToBottom(IntPtr hWnd)
@@ -1829,6 +1862,29 @@ public static partial class Win32Helper
         bool r2 = SetWindowPos(hWnd, HWND_BOTTOM, 0, 0, 0, 0,
             ZOrderBottomFlags);
         App.LogVerbose($"[ZOrder] SetWindowToBottom hwnd=0x{hWnd.ToInt64():X} r1={r1} r2={r2}");
+    }
+
+    /// <summary>
+    /// Requests a nonclient frame recalculation after an Explorer desktop-layer
+    /// transition. Normal bounds moves and peer ordering retain native repaint
+    /// invalidation and do not need this material-disrupting fallback.
+    /// </summary>
+    public static bool TryNudgeDwmBackdropComposition(IntPtr hWnd)
+    {
+        if (hWnd == IntPtr.Zero || !IsWindow(hWnd))
+        {
+            return false;
+        }
+
+        return SetWindowPos(
+            hWnd,
+            IntPtr.Zero,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER |
+            SWP_NOACTIVATE | SWP_FRAMECHANGED);
     }
 
     /// <summary>
@@ -1969,6 +2025,24 @@ public static partial class Win32Helper
     public static bool IsWindowTopMost(IntPtr hWnd)
     {
         return (GetWindowLong(hWnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+    }
+
+    /// <summary>
+    /// Reports whether the window still carries Explorer's desktop icon-view
+    /// class. IsWindow alone cannot rule out HWND reuse: after Explorer
+    /// restarts, a cached SHELLDLL_DefView handle can be reassigned to an
+    /// unrelated top-level window, and attaching to it would bind a resting
+    /// widget's owner to a random window. The class name is the cheap
+    /// discriminator.
+    /// </summary>
+    public static bool IsShellDefViewWindow(IntPtr hWnd)
+    {
+        if (hWnd == IntPtr.Zero || !IsWindow(hWnd))
+        {
+            return false;
+        }
+
+        return GetWindowClassName(hWnd) == "SHELLDLL_DefView";
     }
 
     public static IReadOnlyList<IntPtr> FindVisibleDialogWindowsForCurrentProcess(IntPtr excludeHwnd)
@@ -2592,6 +2666,18 @@ public static partial class Win32Helper
         public int dmPelsHeight;
         public int dmDisplayFlags;
         public int dmDisplayFrequency;
+        // R19-S7-10: the tail of DEVMODEW must be present. Without these eight
+        // members the marshalled struct is 188 bytes instead of the 220 the OS
+        // expects, and dmSize (Marshal.SizeOf) therefore under-reports the
+        // buffer EnumDisplaySettingsW writes into.
+        public int dmICMMethod;
+        public int dmICMIntent;
+        public int dmMediaType;
+        public int dmDitherType;
+        public int dmReserved1;
+        public int dmReserved2;
+        public int dmPanningWidth;
+        public int dmPanningHeight;
     }
 
     private const uint MonitorInfoPrimary = 0x00000001;
@@ -3414,7 +3500,33 @@ public static partial class Win32Helper
                 apartmentType = 2 // DQTAT_COM_STA
             };
 
-            CreateDispatcherQueueController(options, ref _dispatcherQueueController);
+            // Claim-then-create: two threads can pass the zero-check
+            // concurrently; only the winner creates the controller (a
+            // racing overwrite would leak the first controller's
+            // dispatcher thread). The native API writes the handle through
+            // a local; a failed creation re-arms the zero state.
+            if (Interlocked.CompareExchange(
+                    ref _dispatcherQueueController,
+                    (IntPtr)1,
+                    IntPtr.Zero) == IntPtr.Zero)
+            {
+                IntPtr controller = IntPtr.Zero;
+                try
+                {
+                    CreateDispatcherQueueController(options, ref controller);
+                }
+                finally
+                {
+                    _dispatcherQueueController = controller;
+                    if (controller == IntPtr.Zero)
+                    {
+                        // Failed: release the claim so a later call retries
+                        // instead of silently running without a dispatcher.
+                        Interlocked.Exchange(ref _dispatcherQueueController, IntPtr.Zero);
+                        App.Log("[Win32Helper] CreateDispatcherQueueController failed; system dispatcher unavailable");
+                    }
+                }
+            }
         }
     }
 

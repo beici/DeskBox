@@ -274,10 +274,25 @@ public static class ElevatedFileLauncher
         workingDirectory = ResolveWorkingDirectory(
             workingDirectory,
             candidate);
-        request = CreateLaunchRequest(
-            candidate,
-            arguments,
-            workingDirectory);
+        try
+        {
+            request = CreateLaunchRequest(
+                candidate,
+                arguments,
+                workingDirectory);
+        }
+        catch (InvalidOperationException)
+        {
+            // R1-053: cmd.exe targets that cannot be quoted safely are
+            // refused loudly here — the caller falls back to the normal
+            // (ShellExecute) launch path instead of a silently-wrong
+            // elevated command line.
+            App.Log(
+                "[ElevatedLaunch] refused unsafe cmd.exe quoting for " +
+                $"'{candidate}'");
+            request = default;
+            return false;
+        }
         return true;
     }
 
@@ -290,6 +305,24 @@ public static class ElevatedFileLauncher
         if (extension.Equals(".bat", StringComparison.OrdinalIgnoreCase) ||
             extension.Equals(".cmd", StringComparison.OrdinalIgnoreCase))
         {
+            // R1-053/R2-S1: cmd.exe has no complete quoting rules — inside
+            // double quotes it still expands %VAR%, and the CRT-style \"
+            // escape this helper emits (correct for msiexec) means nothing to
+            // cmd. R2-S1: the script target is wrapped in quotes, so cmd
+            // metacharacters stay literal there; the raw arguments are
+            // appended UNQUOTED, and after cmd strips the outer /c quotes
+            // those characters regain separator/control semantics. A quote
+            // or % in either part is unsafe for the same reason. Rather than
+            // build a silently-wrong command line, refuse to elevate.
+            if (!IsSafeForCmdQuoting(targetPath) ||
+                (!string.IsNullOrWhiteSpace(arguments) &&
+                 !IsSafeForRawCmdArgument(arguments)))
+            {
+                throw new InvalidOperationException(
+                    "cmd.exe cannot safely quote this script target or its " +
+                    "arguments; refusing to build an elevated command line");
+            }
+
             string commandInterpreter =
                 Environment.GetEnvironmentVariable("ComSpec") ??
                 Path.Combine(Environment.SystemDirectory, "cmd.exe");
@@ -337,6 +370,50 @@ public static class ElevatedFileLauncher
 
     internal static string QuoteCommandLineArgument(string value) =>
         "\"" + value.Replace("\"", "\\\"") + "\"";
+
+    /// <summary>
+    /// R1-053: characters cmd.exe cannot be protected against inside double
+    /// quotes. <c>%</c> always expands environment variables, a quote ends
+    /// the quoted span (re-arming separators), and control characters break
+    /// the line. Everything else — including &amp; | &lt; &gt; ^, which stay
+    /// literal inside a quoted span — is allowed ("Tom &amp; Jerry.bat").
+    /// Only valid for values this helper wraps in quotes (the script target).
+    /// </summary>
+    private static bool IsSafeForCmdQuoting(string value)
+    {
+        foreach (char character in value)
+        {
+            if (character == '"' || character == '%' || char.IsControl(character))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// R2-S1: strict set for values appended to the cmd command line RAW
+    /// (no surrounding quotes). After cmd strips the outer /c quotes, the
+    /// command operators &amp; | &lt; &gt; ^ ( ) chain or redirect commands,
+    /// a quote re-arms the whole separator family, % expands variables, and
+    /// @ is command-prefix syntax — so none of them may appear. Comma,
+    /// semicolon and equals are argument delimiters, not commands, and stay
+    /// allowed.
+    /// </summary>
+    private static bool IsSafeForRawCmdArgument(string value)
+    {
+        foreach (char character in value)
+        {
+            if (character is '&' or '|' or '<' or '>' or '^' or '(' or ')' or '"' or '%' or '@' ||
+                char.IsControl(character))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
 
     private static string ResolveWorkingDirectory(
         string configuredWorkingDirectory,

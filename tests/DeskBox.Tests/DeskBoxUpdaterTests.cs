@@ -20,7 +20,10 @@ public sealed class DeskBoxUpdaterTests
         Assert.Contains("/NORESTART", arguments);
         Assert.Contains("/FORCECLOSEAPPLICATIONS", arguments);
         Assert.DoesNotContain("/VERYSILENT", arguments);
-        Assert.DoesNotContain("/SUPPRESSMSGBOXES", arguments);
+        // Inno's /SILENT only hides the wizard; message boxes still block. The direct-install
+        // guards (multi-install, /DIR mismatch) show a modal error that nobody can dismiss in an
+        // unattended update, so silent installs must also suppress message boxes.
+        Assert.Contains("/SUPPRESSMSGBOXES", arguments);
         Assert.DoesNotContain(arguments, argument =>
             argument.StartsWith("/LANG=", StringComparison.OrdinalIgnoreCase));
     }

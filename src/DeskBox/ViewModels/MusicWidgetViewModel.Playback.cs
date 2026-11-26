@@ -346,4 +346,20 @@ public sealed partial class MusicWidgetViewModel
         await Task.Delay(260);
         await RefreshAsync();
     }
+
+    /// <summary>
+    /// Aborts an in-progress seek without committing it (pointer capture
+    /// lost mid-drag) and rolls the thumb back to the live position, using
+    /// the same clamp shape as the rejected-commit path above.
+    /// </summary>
+    public void CancelSeek()
+    {
+        if (_isDisposed || !_isSeeking)
+        {
+            return;
+        }
+
+        _isSeeking = false;
+        SeekValue = Math.Clamp(Position.TotalSeconds, 0, SeekMaximum);
+    }
 }

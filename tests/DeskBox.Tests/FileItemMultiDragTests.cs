@@ -3,6 +3,7 @@ using DeskBox.Controls.WidgetContents;
 using DeskBox.Models;
 using DeskBox.Services;
 using DeskBox.ViewModels;
+using System.Collections.ObjectModel;
 using Windows.ApplicationModel.DataTransfer;
 using Windows.Storage;
 
@@ -894,6 +895,42 @@ public sealed class FileItemMultiDragTests
 
         Assert.False(moved);
         Assert.Equal(0, insertionIndex);
+    }
+
+    [Fact]
+    public void ApplyBlockReorder_KeepsBlockContiguousWhenDraggedAheadOfTarget()
+    {
+        // R21-S4-01: dragging a block forward used to interleave it with the
+        // items it passed ([A,C,B] instead of [C,A,B]) and persist that order.
+        WidgetItem first = CreateItem("A");
+        WidgetItem second = CreateItem("B");
+        WidgetItem third = CreateItem("C");
+        WidgetItem fourth = CreateItem("D");
+        WidgetItem fifth = CreateItem("E");
+        ObservableCollection<WidgetItem> items = [first, second, third, fourth, fifth];
+
+        WidgetViewModel.ApplyBlockReorder(items, [first, second], insertionIndex: 1);
+
+        Assert.Equal(
+            new[] { "C", "A", "B", "D", "E" },
+            items.Select(item => item.Name));
+    }
+
+    [Fact]
+    public void ApplyBlockReorder_MovesBlockToFrontAndKeepsRelativeOrder()
+    {
+        WidgetItem first = CreateItem("A");
+        WidgetItem second = CreateItem("B");
+        WidgetItem third = CreateItem("C");
+        WidgetItem fourth = CreateItem("D");
+        WidgetItem fifth = CreateItem("E");
+        ObservableCollection<WidgetItem> items = [first, second, third, fourth, fifth];
+
+        WidgetViewModel.ApplyBlockReorder(items, [fourth, fifth], insertionIndex: 0);
+
+        Assert.Equal(
+            new[] { "D", "E", "A", "B", "C" },
+            items.Select(item => item.Name));
     }
 
     private static WidgetItem CreateItem(string path) => new()

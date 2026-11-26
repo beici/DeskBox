@@ -151,12 +151,12 @@ public sealed class StoreAppUpdateService : IAppUpdateService
         }
     }
 
-    public AppUpdateInstallResult StartInstallerHelper(
+    public Task<AppUpdateInstallResult> StartInstallerHelperAsync(
         string installerPath,
         bool silent = true,
         string? appCultureName = null)
     {
-        return AppUpdateInstallResult.Failed(StoreInstallFailedError);
+        return Task.FromResult(AppUpdateInstallResult.Failed(StoreInstallFailedError));
     }
 
     private AppUpdateCheckResult SetLastCheckResult(AppUpdateCheckResult result)

@@ -24,9 +24,14 @@ public sealed class ScreenshotHotkeyService : IDisposable
     private readonly Func<Task> _invokeAsync;
     private readonly Win32Helper.SubclassProc _subclassProc;
     private IntPtr _windowHandle;
-    private bool _isSubclassInstalled;
-    private bool _isRegistered;
-    private bool _isInvoking;
+    // Volatile: written on the RegisterHotkey/subclass callback threads,
+    // read on the UI thread.
+    private volatile bool _isSubclassInstalled;
+    private volatile bool _isRegistered;
+    private volatile bool _isInvoking;
+    private long _dispatchFailureSequence;
+
+    public long DispatchFailureCount => Interlocked.Read(ref _dispatchFailureSequence);
 
     public ScreenshotHotkeyService(ScreenshotSettingsStore settingsStore, Func<Task> invokeAsync)
     {
@@ -118,7 +123,14 @@ public sealed class ScreenshotHotkeyService : IDisposable
             wParam.ToUInt32() == ScreenshotHotkeyId)
         {
             Win32Helper.ReleaseAllModifiers();
-            App.UiDispatcherQueue.TryEnqueue(() => _ = InvokeAsync());
+            // Mirror the Search/Global hotkey services: a rejected enqueue is
+            // observable (counter + log) instead of silently dropping the
+            // screenshot hotkey press.
+            if (!App.UiDispatcherQueue.TryEnqueue(() => _ = InvokeAsync()))
+            {
+                Interlocked.Increment(ref _dispatchFailureSequence);
+                App.Log("[ScreenshotHotkey] UI dispatch rejected");
+            }
             return IntPtr.Zero;
         }
 

@@ -14,26 +14,43 @@ namespace DeskBox.Tests;
 /// (XAML paths, AOT bridge, window wiring, facade removal) so later batches
 /// can copy the shape instead of re-deriving it.
 /// </summary>
-public sealed class MusicSettingsEditorPilotTests : IDisposable
+public sealed class MusicSettingsEditorPilotTests : IAsyncLifetime
 {
     private readonly string _root = Path.Combine(
         Path.GetTempPath(), "DeskBox.Tests", Guid.NewGuid().ToString("N"));
 
     private static readonly Func<string, string> PassthroughLocalize = static key => key;
+    private readonly List<SettingsService> _settingsServices = [];
 
-    public void Dispose()
+    public Task InitializeAsync() => Task.CompletedTask;
+
+    public async Task DisposeAsync()
     {
+        foreach (SettingsService settings in _settingsServices)
+        {
+            Assert.True(await settings.FlushPendingSaveAsync());
+            Assert.True(new MusicSettingsStore(Path.Combine(settings.DataDirectory, "music"))
+                .WaitForPendingPersist());
+        }
+
         if (Directory.Exists(_root))
         {
             Directory.Delete(_root, recursive: true);
         }
     }
 
-    private static (SettingsService Settings, MusicSettingsViewModel Editor) CreateEditor(
+    private SettingsService CreateSettings(string root)
+    {
+        var settings = new SettingsService(root);
+        _settingsServices.Add(settings);
+        return settings;
+    }
+
+    private (SettingsService Settings, MusicSettingsViewModel Editor) CreateEditor(
         string root,
         Action<SettingsService>? arrange = null)
     {
-        var settings = new SettingsService(root);
+        SettingsService settings = CreateSettings(root);
         arrange?.Invoke(settings);
         var coordinator = new FeatureWidgetsSettingsCoordinator(settings);
         return (settings, new MusicSettingsViewModel(coordinator, PassthroughLocalize));
@@ -70,7 +87,7 @@ public sealed class MusicSettingsEditorPilotTests : IDisposable
     }
 
     [Fact]
-    public void UserEdits_WriteThroughTheCoordinatorAndPersist()
+    public async Task UserEdits_WriteThroughTheCoordinatorAndPersist()
     {
         (SettingsService settings, MusicSettingsViewModel editor) = CreateEditor(_root);
         int notified = 0;
@@ -87,6 +104,16 @@ public sealed class MusicSettingsEditorPilotTests : IDisposable
         Assert.False(music.MusicHideTimelineWhenUnavailable);
         Assert.Equal(MusicDisplayModes.RecordVertical, music.MusicDisplayMode);
         Assert.Equal(4, notified);
+
+        Assert.True(await settings.FlushPendingSaveAsync());
+        var store = new MusicSettingsStore(Path.Combine(_root, "music"));
+        Assert.True(store.WaitForPendingPersist());
+        using var document = System.Text.Json.JsonDocument.Parse(
+            await File.ReadAllTextAsync(store.StorePath));
+        Assert.Equal(MusicDisplayModes.RecordVertical,
+            document.RootElement.GetProperty("displayMode").GetString());
+        Assert.False(document.RootElement.GetProperty("useArtworkBackdrop").GetBoolean());
+        Assert.False(document.RootElement.GetProperty("enableCoverHoverMotion").GetBoolean());
     }
 
     [Fact]
@@ -148,7 +175,7 @@ public sealed class MusicSettingsEditorPilotTests : IDisposable
         // A later language switch localizes through the injected delegate.
         var relabeled = new MusicSettingsViewModel(
             new FeatureWidgetsSettingsCoordinator(
-                new SettingsService(Path.Combine(_root, "second"))),
+                CreateSettings(Path.Combine(_root, "second"))),
             static key => key == "Settings.Music.DisplayMode.Cover" ? "zh:Cover" : key);
         relabeled.RefreshLocalization();
         Assert.Equal("zh:Cover", relabeled.AvailableDisplayModeOptions[1].DisplayName);

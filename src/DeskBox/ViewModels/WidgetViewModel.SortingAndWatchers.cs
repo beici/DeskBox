@@ -55,6 +55,27 @@ public partial class WidgetViewModel
     }
 
     /// <summary>
+    /// R21-V8-05: restores the sort mode that a cancelled reorder gesture had
+    /// temporarily switched to Manual. Unlike <see cref="SetSortMode"/> this keeps
+    /// the caller's sort direction and does not re-sort the collection, because
+    /// the gesture is known to have moved nothing.
+    /// </summary>
+    internal void RestoreSortModeAfterCancelledReorder(
+        WidgetSortMode mode,
+        bool descending)
+    {
+        if (Config.SortMode == mode && Config.SortDescending == descending)
+        {
+            return;
+        }
+
+        Config.SortMode = mode;
+        Config.SortDescending = descending;
+        _settingsService.UpdateWidget(Config, notifySubscribers: false);
+        OnPropertyChanged(nameof(SortModeLabel));
+    }
+
+    /// <summary>
     /// Moves an item to a new position without persisting to config.
     /// Used for real-time reordering during drag-over for visual feedback.
     /// Switches to Manual mode if needed.  Call PersistManualOrder on drop.
@@ -72,13 +93,23 @@ public partial class WidgetViewModel
             return false;
         }
 
-        targetIndex = Math.Clamp(targetIndex, 0, Items.Count - 1);
-        if (currentIndex == targetIndex)
+        // R21-V9-01: targetIndex is an insertion index measured on the current
+        // collection (the drop indicator sits between targetIndex-1 and
+        // targetIndex), exactly like the block variant. Removing the dragged item
+        // first shifts every later slot down by one, so a forward drop lands on
+        // targetIndex - 1 — using targetIndex directly put the item one slot too
+        // far and contradicted the multi-selection path.
+        targetIndex = Math.Clamp(targetIndex, 0, Items.Count);
+        int finalIndex = targetIndex > currentIndex
+            ? targetIndex - 1
+            : targetIndex;
+        finalIndex = Math.Clamp(finalIndex, 0, Items.Count - 1);
+        if (currentIndex == finalIndex)
         {
             return false;
         }
 
-        Items.Move(currentIndex, targetIndex);
+        Items.Move(currentIndex, finalIndex);
         return true;
     }
 
@@ -118,20 +149,61 @@ public partial class WidgetViewModel
         HashSet<WidgetItem> draggedSet = new(
             draggedItems,
             ReferenceEqualityComparer.Instance);
-        foreach (WidgetItem item in Items
-                     .Where(draggedSet.Contains)
-                     .ToList())
+        // R21-S4-01: park the whole block at the tail first, then walk it into
+        // the landing slot. The previous single-pass `Items.Move(current, i)`
+        // pushed already-placed items down a slot whenever the block sat ahead
+        // of the drop target, splitting it ([A,B,C] drag A,B after C produced
+        // [A,C,B] instead of [C,A,B]) and persisting the broken order.
+        List<WidgetItem> block = Items
+            .Where(draggedSet.Contains)
+            .ToList();
+        if (block.Count == 0)
         {
-            int currentIndex = IndexOfReference(Items, item, 0);
-            if (currentIndex >= 0 && currentIndex != insertionIndex)
-            {
-                Items.Move(currentIndex, insertionIndex);
-            }
-
-            insertionIndex++;
+            return false;
         }
 
+        ApplyBlockReorder(Items, block, insertionIndex);
         return true;
+    }
+
+    /// <summary>
+    /// Moves <paramref name="block"/> into <paramref name="insertionIndex"/>
+    /// (measured on the collection with the block already lifted out) using
+    /// collection moves only, so the ListView keeps its selection.
+    /// </summary>
+    internal static void ApplyBlockReorder(
+        ObservableCollection<WidgetItem> items,
+        IReadOnlyList<WidgetItem> block,
+        int insertionIndex)
+    {
+        foreach (WidgetItem item in block)
+        {
+            int currentIndex = IndexOfReference(items, item, 0);
+            if (currentIndex >= 0)
+            {
+                items.Move(currentIndex, items.Count - 1);
+            }
+        }
+
+        int blockStart = items.Count - block.Count;
+        int insertAt = Math.Clamp(insertionIndex, 0, blockStart);
+        foreach (WidgetItem item in block)
+        {
+            int currentIndex = IndexOfReference(items, item, 0);
+            // R21-V9-04: a member that disappeared between the two phases must not
+            // turn into Items.Move(-1, …) — skip it instead of throwing.
+            if (currentIndex < 0)
+            {
+                continue;
+            }
+
+            if (currentIndex != insertAt)
+            {
+                items.Move(currentIndex, insertAt);
+            }
+
+            insertAt++;
+        }
     }
 
     // Computes where a contiguous block move lands: the insertion index

@@ -27,6 +27,12 @@ public sealed class HookHealthWatchdogTests
         }
 
         public void RecoverHook() => RecoverCalls++;
+
+        public Task RecoverHookAsync()
+        {
+            RecoverCalls++;
+            return Task.CompletedTask;
+        }
     }
 
     private sealed class FakeMaintenanceTarget : IHookRegistrationMaintenanceTarget

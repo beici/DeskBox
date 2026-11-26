@@ -11,6 +11,13 @@ param(
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
 
+# Single source of truth for the audit gates below: keep these in sync with
+# publish-aot-audit.ps1 ($auditProfileVersion, the summary schema version it
+# emits, and the current WMC1510 baseline in warningCodeCounts). Bump all of
+# them together when the audit profile changes.
+$requiredAuditProfileVersion = 65
+$requiredSummarySchemaVersion = 55
+$requiredWmc1510Count = 808
 $scenario = "NativeDropPersistenceRestart"
 $smokeEnvironmentVariable = "DESKBOX_AOT_MANAGED_UI_SMOKE"
 $phaseEnvironmentVariable = "DESKBOX_AOT_MANAGED_UI_NATIVE_DROP_PHASE"
@@ -364,18 +371,18 @@ if (-not (Test-Path -LiteralPath $auditSummaryPath -PathType Leaf)) {
 $auditSummary = Get-Content `
     -LiteralPath $auditSummaryPath `
     -Raw | ConvertFrom-Json
-if ([int]$auditSummary.auditProfileVersion -ne 59 -or
-    [int]$auditSummary.schemaVersion -ne 55 -or
+if ([int]$auditSummary.auditProfileVersion -ne $requiredAuditProfileVersion -or
+    [int]$auditSummary.schemaVersion -ne $requiredSummarySchemaVersion -or
     -not [bool]$auditSummary.sourceStableDuringAudit -or
     [string]$auditSummary.configuration -cne "Release" -or
     [string]$auditSummary.platform -cne "x64" -or
     [string]$auditSummary.runtimeIdentifier -cne "win-x64" -or
     @($auditSummary.warningCodes | Where-Object { $_ -ceq "WMC1506" }).Count -ne 0 -or
-    [int]$auditSummary.warningCodeCounts.WMC1510 -ne 790 -or
+    [int]$auditSummary.warningCodeCounts.WMC1510 -ne $requiredWmc1510Count -or
     @($auditSummary.alwaysThrowMessages).Count -ne 0 -or
     [int]$auditSummary.rustNative.abiVersion -ne 2 -or
     [int]$auditSummary.rustNative.capabilities -ne 511) {
-    throw "Native-drop smoke requires a successful profile 59 / schema 55 audit."
+    throw "Native-drop smoke requires a successful profile $requiredAuditProfileVersion / schema $requiredSummarySchemaVersion audit."
 }
 
 if ([string]::IsNullOrWhiteSpace($DataRoot)) {

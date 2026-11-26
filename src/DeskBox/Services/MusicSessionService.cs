@@ -67,6 +67,11 @@ public sealed class MusicSessionService : IDisposable
     private GlobalSystemMediaTransportControlsSession? _currentSession;
     private bool _isInitialized;
     private bool _isDisposed;
+    // 0 = idle, 1 = initialization claimed. Guards against two concurrent
+    // first callers both passing the async gap and subscribing to every SMTC
+    // event twice (the old flag recheck could observe the window between the
+    // winner's subscriptions and its flag store).
+    private int _initializeGate;
 
     public event EventHandler? SessionsChanged;
     public event EventHandler? CurrentSessionChanged;
@@ -81,12 +86,33 @@ public sealed class MusicSessionService : IDisposable
             return;
         }
 
-        var manager = await GlobalSystemMediaTransportControlsSessionManager.RequestAsync();
-        if (_isDisposed || _isInitialized)
+        // Exactly one caller claims the initialization; concurrent losers
+        // return instead of racing through the async gap below.
+        if (Interlocked.CompareExchange(ref _initializeGate, 1, 0) != 0)
         {
-            // A concurrent first caller finished initializing while this
-            // call was awaiting; subscribing again would double every SMTC
-            // event and leak the first manager's subscriptions.
+            return;
+        }
+
+        GlobalSystemMediaTransportControlsSessionManager manager;
+        try
+        {
+            manager = await GlobalSystemMediaTransportControlsSessionManager.RequestAsync();
+        }
+        catch
+        {
+            // A transient SMTC failure must release the claim like the
+            // early-dispose path below, or the gate stays held while
+            // _isInitialized stays false and no later call can ever
+            // initialize again in this process.
+            Interlocked.Exchange(ref _initializeGate, 0);
+            throw;
+        }
+
+        if (_isDisposed)
+        {
+            // Release the claim so a re-created/re-used instance could still
+            // initialize after an early dispose.
+            Interlocked.Exchange(ref _initializeGate, 0);
             return;
         }
 

@@ -709,12 +709,24 @@ public sealed partial class WeatherWidgetViewModel : ObservableObject, IDisposab
 
     private string _refreshStatusText = string.Empty;
     private bool _showRefreshStatus;
+    private bool _lastRefreshStatusSucceeded;
     private Microsoft.UI.Dispatching.DispatcherQueueTimer? _refreshStatusTimer;
 
     public string RefreshStatusText
     {
         get => _refreshStatusText;
         private set => SetProperty(ref _refreshStatusText, value);
+    }
+
+    /// <summary>
+    /// Whether the toast currently surfaced by <see cref="ShowRefreshStatus"/>
+    /// describes a successful refresh. The outcome travels as a value so
+    /// listeners never have to compare the localized status text.
+    /// </summary>
+    public bool LastRefreshStatusSucceeded
+    {
+        get => _lastRefreshStatusSucceeded;
+        private set => SetProperty(ref _lastRefreshStatusSucceeded, value);
     }
 
     public bool ShowRefreshStatus
@@ -735,6 +747,7 @@ public sealed partial class WeatherWidgetViewModel : ObservableObject, IDisposab
 
     private void ShowRefreshStatusToast(bool success)
     {
+        LastRefreshStatusSucceeded = success;
         RefreshStatusText = success
             ? _localizationService.T("Weather.RefreshSuccess")
             : _localizationService.T("Weather.RefreshFailed");
@@ -963,6 +976,10 @@ public sealed partial class WeatherWidgetViewModel : ObservableObject, IDisposab
         OnPropertyChanged(nameof(DisplayName));
         OnPropertyChanged(nameof(LoadingText));
         OnPropertyChanged(nameof(RefreshTooltip));
+        OnPropertyChanged(nameof(LocationFallbackTooltip));
+        OnPropertyChanged(nameof(ErrorTitle));
+        OnPropertyChanged(nameof(ErrorBody));
+        OnPropertyChanged(nameof(ErrorRetryText));
         OnPropertyChanged(nameof(HumidityLabel));
         OnPropertyChanged(nameof(WindLabel));
         OnPropertyChanged(nameof(PrecipitationLabel));

@@ -291,6 +291,31 @@ public sealed class StartupResilienceContractTests
         Assert.Contains("App.MarkStartupProgress();", manager, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public void UpdateHelperWaitsPastTheAppShutdownBackstop()
+    {
+        string updater = Read("src/DeskBox.Updater/Program.cs");
+        string app = Read("src/DeskBox/App.xaml.cs");
+
+        // R01-S7-02: the updater used to give up waiting for the parent after
+        // 120s while the app arms a 150s hard-exit backstop, so a slow but
+        // healthy shutdown could still be running when the installer started
+        // and raced its file locks (or FORCECLOSEAPPLICATIONS).
+        Assert.Contains(
+            "ArmShutdownExitBackstop(TimeSpan.FromSeconds(150))",
+            app,
+            StringComparison.Ordinal);
+        Assert.Contains("milliseconds: 180_000", updater, StringComparison.Ordinal);
+        Assert.DoesNotContain("milliseconds: 120_000", updater, StringComparison.Ordinal);
+
+        // R01-S7-R2-01: /SILENT keeps message boxes, and the installer's
+        // direct-install guards only suppress theirs when /SUPPRESSMSGBOXES is
+        // present — otherwise an unattended update blocks on a modal box.
+        Assert.Contains("arguments.Add(\"/SUPPRESSMSGBOXES\");", updater, StringComparison.Ordinal);
+        string installer = Read("installer/DeskBox.Installation.iss");
+        Assert.Contains("(Parameter = '/VERYSILENT') or (Parameter = '/SUPPRESSMSGBOXES')", installer, StringComparison.Ordinal);
+    }
+
     private static string OnLaunched() =>
         Slice(
             Read("src/DeskBox/App.xaml.cs"),

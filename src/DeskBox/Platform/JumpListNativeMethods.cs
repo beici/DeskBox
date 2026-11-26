@@ -9,10 +9,16 @@ namespace DeskBox.Platform;
 /// </summary>
 internal static partial class JumpListNativeMethods
 {
+    // R19-S9-01: the entry point returns an HRESULT. Marshalling it as a bool
+    // read S_OK (0) as false and every failure code (negative HRESULTs) as
+    // true, so callers could never tell success from failure; keep the raw
+    // HRESULT and let the caller check it.
+    // R20-S9-10: this entry point reports through its HRESULT only — it never
+    // sets the thread's last error, so `SetLastError = true` promised a value
+    // that does not exist (and invited a future caller to read stale state).
     [DllImport("shell32.dll", EntryPoint = "SetCurrentProcessExplicitAppUserModelID",
-        CharSet = CharSet.Unicode, SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    internal static extern bool SetCurrentProcessExplicitAppUserModelID(string appId);
+        CharSet = CharSet.Unicode)]
+    internal static extern int SetCurrentProcessExplicitAppUserModelID(string appId);
 
     [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
     internal static extern int SHGetPropertyStoreFromParsingName(

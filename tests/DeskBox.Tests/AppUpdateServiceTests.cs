@@ -330,6 +330,135 @@ public sealed class AppUpdateServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task TryVerifyInstallerHashAsync_MatchesBytesAndDetectsTampering()
+    {
+        // R1-059: the launch-time re-verification is the only thing between a
+        // swapped on-disk installer and an elevated run.
+        byte[] payload = Encoding.UTF8.GetBytes("deskbox-installer");
+        string installerPath = Path.Combine(_tempRoot, "installer.exe");
+        Directory.CreateDirectory(_tempRoot);
+        await File.WriteAllBytesAsync(installerPath, payload);
+        string sha256 = Convert.ToHexString(SHA256.HashData(payload));
+
+        Assert.True(await AppUpdateService.TryVerifyInstallerHashAsync(installerPath, sha256));
+        Assert.True(await AppUpdateService.TryVerifyInstallerHashAsync(installerPath, sha256.ToLowerInvariant()));
+
+        await File.WriteAllBytesAsync(installerPath, Encoding.UTF8.GetBytes("tampered"));
+        Assert.False(await AppUpdateService.TryVerifyInstallerHashAsync(installerPath, sha256));
+
+        // Unreadable/missing files verify as false — never as a pass.
+        Assert.False(await AppUpdateService.TryVerifyInstallerHashAsync(
+            Path.Combine(_tempRoot, "missing.exe"), sha256));
+    }
+
+    [Fact]
+    public async Task CheckLoop_RetiresInstallerForDifferentVersion()
+    {
+        // Control side of the R1-060 gate: without a launch in flight, a
+        // check offering another version deletes the retired directory and
+        // clears the bookkeeping.
+        byte[] payload = Encoding.UTF8.GetBytes("deskbox-installer");
+        string sha256 = Convert.ToHexString(SHA256.HashData(payload));
+        using var httpClient = CreateHttpClient(request =>
+        {
+            if (request.RequestUri!.ToString().Contains("stable.json", StringComparison.OrdinalIgnoreCase))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(
+                        """
+                        {
+                          "schemaVersion": "1",
+                          "version": "9.9.9",
+                          "downloadUrl": "https://deskbox.fun/DeskBox_Setup_9.9.9_x64.exe",
+                          "sha256": "abc",
+                          "size": "1234"
+                        }
+                        """,
+                        Encoding.UTF8,
+                        "application/json")
+                };
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new ByteArrayContent(payload)
+            };
+        });
+        var service = new AppUpdateService(httpClient, "https://deskbox.fun/update/stable.json", _tempRoot);
+
+        var download = await service.DownloadUpdateAsync(new AppUpdateManifest
+        {
+            Version = "1.2.2",
+            DownloadUrl = "https://deskbox.fun/DeskBox_Setup_1.2.2_x64.exe",
+            Sha256 = sha256,
+            Size = payload.Length
+        });
+        Assert.True(download.Success, $"{download.FailureKind}: {download.ErrorMessage}");
+        string downloadedDirectory = Path.GetDirectoryName(download.FilePath!)!;
+
+        var check = await service.CheckForUpdatesAsync("1.2.1");
+
+        Assert.Equal(AppUpdateCheckStatus.UpdateAvailable, check.Status);
+        Assert.False(Directory.Exists(downloadedDirectory));
+        Assert.Null(service.LastDownloadedInstallerPath);
+    }
+
+    [Fact]
+    public async Task CheckLoop_KeepsInstallerWhileLaunchIsInProgress()
+    {
+        // R1-060: with a helper launch in flight the same check must not
+        // delete the directory the updater is about to run from, and must
+        // keep the path bookkeeping (otherwise the files would strand).
+        byte[] payload = Encoding.UTF8.GetBytes("deskbox-installer");
+        string sha256 = Convert.ToHexString(SHA256.HashData(payload));
+        using var httpClient = CreateHttpClient(request =>
+        {
+            if (request.RequestUri!.ToString().Contains("stable.json", StringComparison.OrdinalIgnoreCase))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(
+                        """
+                        {
+                          "schemaVersion": "1",
+                          "version": "9.9.9",
+                          "downloadUrl": "https://deskbox.fun/DeskBox_Setup_9.9.9_x64.exe",
+                          "sha256": "abc",
+                          "size": "1234"
+                        }
+                        """,
+                        Encoding.UTF8,
+                        "application/json")
+                };
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new ByteArrayContent(payload)
+            };
+        });
+        var service = new AppUpdateService(httpClient, "https://deskbox.fun/update/stable.json", _tempRoot);
+
+        var download = await service.DownloadUpdateAsync(new AppUpdateManifest
+        {
+            Version = "1.2.2",
+            DownloadUrl = "https://deskbox.fun/DeskBox_Setup_1.2.2_x64.exe",
+            Sha256 = sha256,
+            Size = payload.Length
+        });
+        Assert.True(download.Success, $"{download.FailureKind}: {download.ErrorMessage}");
+        string downloadedDirectory = Path.GetDirectoryName(download.FilePath!)!;
+        service.MarkInstallerLaunchInProgressForTests();
+
+        var check = await service.CheckForUpdatesAsync("1.2.1");
+
+        Assert.Equal(AppUpdateCheckStatus.UpdateAvailable, check.Status);
+        Assert.True(Directory.Exists(downloadedDirectory));
+        Assert.Equal(download.FilePath, service.LastDownloadedInstallerPath);
+    }
+
+    [Fact]
     public async Task DownloadUpdateAsync_RejectsInstallerForAnotherArchitecture()
     {
         byte[] payload = Encoding.UTF8.GetBytes("deskbox-installer");

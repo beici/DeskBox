@@ -17,46 +17,49 @@ public sealed partial class SettingsWindow
 
     private async void ResyncRuntimeStateButton_Click(object sender, RoutedEventArgs e)
     {
-        await ViewModel.ResyncRuntimeStateAsync();
+        await RunGuardedAsync("resync-runtime-state", () => ViewModel.ResyncRuntimeStateAsync());
     }
 
     private async void ExportDiagnosticsButton_Click(object sender, RoutedEventArgs e)
     {
-        if (SettingsRoot.XamlRoot is null)
+        await RunGuardedAsync("export-diagnostics", async () =>
         {
-            return;
-        }
+            if (SettingsRoot.XamlRoot is null)
+            {
+                return;
+            }
 
-        string? folderPath = await FolderPickerService.PickFolderAsync(_hWnd);
-        if (string.IsNullOrWhiteSpace(folderPath))
-        {
-            return;
-        }
+            string? folderPath = await FolderPickerService.PickFolderAsync(_hWnd);
+            if (string.IsNullOrWhiteSpace(folderPath))
+            {
+                return;
+            }
 
-        ExportDiagnosticsButton.IsEnabled = false;
-        try
-        {
-            DeskBoxDiagnosticSnapshot snapshot = App.Current.CreateDiagnosticSnapshot();
-            string archivePath = await App.Current.DiagnosticsBundleService.ExportAsync(
-                folderPath,
-                snapshot,
-                DeskBoxDataPathService.Current.LogFilePath);
-            await ShowInfoDialogAsync(
-                _localizationService.T("Settings.Diagnostics.SuccessTitle"),
-                _localizationService.Format("Settings.Diagnostics.SuccessBody", archivePath));
-            Win32Helper.ShowInExplorer(archivePath);
-        }
-        catch (Exception ex)
-        {
-            App.Log($"[DiagnosticsBundle] Export failed: {ex}");
-            await ShowInfoDialogAsync(
-                _localizationService.T("Settings.Diagnostics.FailedTitle"),
-                _localizationService.Format("Settings.Diagnostics.FailedBody", ex.Message));
-        }
-        finally
-        {
-            ExportDiagnosticsButton.IsEnabled = true;
-        }
+            ExportDiagnosticsButton.IsEnabled = false;
+            try
+            {
+                DeskBoxDiagnosticSnapshot snapshot = App.Current.CreateDiagnosticSnapshot();
+                string archivePath = await App.Current.DiagnosticsBundleService.ExportAsync(
+                    folderPath,
+                    snapshot,
+                    DeskBoxDataPathService.Current.LogFilePath);
+                await ShowInfoDialogAsync(
+                    _localizationService.T("Settings.Diagnostics.SuccessTitle"),
+                    _localizationService.Format("Settings.Diagnostics.SuccessBody", archivePath));
+                Win32Helper.ShowInExplorer(archivePath);
+            }
+            catch (Exception ex)
+            {
+                App.Log($"[DiagnosticsBundle] Export failed: {ex}");
+                await ShowInfoDialogAsync(
+                    _localizationService.T("Settings.Diagnostics.FailedTitle"),
+                    _localizationService.Format("Settings.Diagnostics.FailedBody", ex.Message));
+            }
+            finally
+            {
+                ExportDiagnosticsButton.IsEnabled = true;
+            }
+        });
     }
 
     private async void RepairDragDropPermissionButton_Click(object sender, RoutedEventArgs e)
@@ -222,6 +225,14 @@ public sealed partial class SettingsWindow
             return;
         }
 
+        // R20-S3-03: the guard, not the button state, is what makes this
+        // single-entry — snapshot rows call the same method directly.
+        if (_isRestoring)
+        {
+            return;
+        }
+
+        _isRestoring = true;
         RestoreDataBackupButton.IsEnabled = false;
         ExportDataBackupButton.IsEnabled = false;
         bool restartScheduled = false;
@@ -267,7 +278,14 @@ public sealed partial class SettingsWindow
             // persist the confirmation now so a crash, hidden window, or
             // exit between here and the relaunch discards the restore at
             // the next launch instead of applying it unconfirmed.
-            if (!await App.Current.DataBackupService.ConfirmPendingFullRestoreAsync())
+            //
+            // R20-S3-03: bind the confirmation to the archive this dialog
+            // described. Without the identity the marker could have been
+            // rewritten by another prepare in between, and "confirm A" would
+            // apply B irreversibly.
+            if (!await App.Current.DataBackupService.ConfirmPendingFullRestoreAsync(
+                    preparation.ArchivePath,
+                    preparation.PreparedAtUtc))
             {
                 await App.Current.DataBackupService.CancelPendingRestoreAsync();
                 await ShowInfoDialogAsync(
@@ -304,6 +322,7 @@ public sealed partial class SettingsWindow
         }
         finally
         {
+            _isRestoring = false;
             if (!restartScheduled && !_isClosed)
             {
                 RestoreDataBackupButton.IsEnabled = true;
@@ -356,50 +375,69 @@ public sealed partial class SettingsWindow
 
     private async void ChangeAutomaticBackupDirectoryButton_Click(object sender, RoutedEventArgs e)
     {
-        if (SettingsRoot.XamlRoot is null)
+        await RunGuardedAsync("change-automatic-backup-directory", async () =>
         {
-            return;
-        }
+            if (SettingsRoot.XamlRoot is null)
+            {
+                return;
+            }
 
-        string? folderPath = await FolderPickerService.PickFolderAsync(_hWnd);
-        if (string.IsNullOrWhiteSpace(folderPath))
-        {
-            return;
-        }
+            string? folderPath = await FolderPickerService.PickFolderAsync(_hWnd);
+            if (string.IsNullOrWhiteSpace(folderPath))
+            {
+                return;
+            }
 
-        if (!_backupSettingsViewModel.IsValidLocalDirectory(
-                folderPath,
-                out string? rejectionReasonKey))
-        {
-            await ShowInfoDialogAsync(
-                _localizationService.T("Settings.DataBackup.AutomaticBackupDirectory.InvalidTitle"),
-                _localizationService.T(rejectionReasonKey ?? "Settings.DataBackup.AutomaticBackupDirectory.InvalidPath"));
-            return;
-        }
+            if (!_backupSettingsViewModel.IsValidLocalDirectory(
+                    folderPath,
+                    out string? rejectionReasonKey))
+            {
+                await ShowInfoDialogAsync(
+                    _localizationService.T("Settings.DataBackup.AutomaticBackupDirectory.InvalidTitle"),
+                    _localizationService.T(rejectionReasonKey ?? "Settings.DataBackup.AutomaticBackupDirectory.InvalidPath"));
+                return;
+            }
 
-        _backupSettingsViewModel.UpdateLocalDirectory(folderPath);
-        await RefreshBackupSnapshotInventoryAsync();
+            _backupSettingsViewModel.UpdateLocalDirectory(folderPath);
+            await RefreshBackupSnapshotInventoryAsync();
+        });
     }
 
     private async void ResetAutomaticBackupDirectoryButton_Click(object sender, RoutedEventArgs e)
     {
-        _backupSettingsViewModel.UpdateLocalDirectory(string.Empty);
-        await RefreshBackupSnapshotInventoryAsync();
+        await RunGuardedAsync("reset-automatic-backup-directory", async () =>
+        {
+            _backupSettingsViewModel.UpdateLocalDirectory(string.Empty);
+            await RefreshBackupSnapshotInventoryAsync();
+        });
     }
 
     private void OpenBackupFolderButton_Click(object sender, RoutedEventArgs e)
     {
-        // With a custom folder configured, open it directly; otherwise keep the
-        // pre-existing behavior of opening the recovery root that contains the
-        // default "automatic" snapshot folder.
-        string directory = _backupSettingsViewModel.State.LocalOpenDirectory;
-        Directory.CreateDirectory(directory);
-        Win32Helper.ShowInExplorer(directory);
+        _ = RunGuardedAsync("open-backup-folder", async () =>
+        {
+            // With a custom folder configured, open it directly; otherwise keep the
+            // pre-existing behavior of opening the recovery root that contains the
+            // default "automatic" snapshot folder.
+            try
+            {
+                string directory = _backupSettingsViewModel.State.LocalOpenDirectory;
+                Directory.CreateDirectory(directory);
+                Win32Helper.ShowInExplorer(directory);
+            }
+            catch (Exception ex)
+            {
+                App.Log($"[DataBackup] Open backup folder failed: {ex}");
+                await ShowInfoDialogAsync(
+                    _localizationService.T("Settings.DataBackup.FailedTitle"),
+                    _localizationService.Format("Settings.DataBackup.FailedBody", ex.Message));
+            }
+        });
     }
 
     private async void RefreshBackupSnapshotsButton_Click(object sender, RoutedEventArgs e)
     {
-        await RefreshBackupSnapshotInventoryAsync();
+        await RunGuardedAsync("refresh-backup-snapshots", () => RefreshBackupSnapshotInventoryAsync());
     }
 
     private async Task RefreshBackupSnapshotInventoryAsync()
@@ -457,7 +495,9 @@ public sealed partial class SettingsWindow
     {
         if (sender is Button { DataContext: BackupSnapshotListItem item } && item.CanRestore)
         {
-            await RestoreDataBackupFromPathAsync(item.Path);
+            await RunGuardedAsync(
+                "restore-snapshot",
+                () => RestoreDataBackupFromPathAsync(item.Path));
         }
     }
 
@@ -562,7 +602,26 @@ public sealed partial class SettingsWindow
             return;
         }
 
-        await ViewModel.RestoreDefaultPreferencesAsync();
+        // R21-S3-02: this used to be a bare await - an exception here escaped
+        // into the app-wide handler (which marks it handled) and a failed save
+        // was invisible, so the window kept showing defaults that were never
+        // written to disk.
+        try
+        {
+            if (!await ViewModel.RestoreDefaultPreferencesAsync())
+            {
+                await ShowInfoDialogAsync(
+                    _localizationService.T("Settings.Persistence.SaveFailedTitle"),
+                    _localizationService.T("Settings.Persistence.SaveFailedBody"));
+            }
+        }
+        catch (Exception ex)
+        {
+            App.Log($"[Settings] Restore default preferences failed: {ex}");
+            await ShowInfoDialogAsync(
+                _localizationService.T("Settings.Persistence.SaveFailedTitle"),
+                _localizationService.T("Settings.Persistence.SaveFailedBody"));
+        }
     }
 
 }

@@ -35,6 +35,11 @@
         <StaticResource x:Key="CheckBoxCheckGlyphForegroundCheckedDisabled" ResourceKey="TextFillColorDisabledBrush" />
 
         <Style x:Key="TodoNativeCompletionCheckBoxStyle" TargetType="CheckBox" BasedOn="{StaticResource DefaultCheckBoxStyle}">
+            <!-- The row itself is the keyboard stop: Space toggles completion through
+                 TodoListView_KeyDown, and GetFocusedTodoItem() only resolves a focused
+                 ListViewItem. A tab-stop CheckBox would swallow focus and silently
+                 disable arrow/Space navigation until the user clicked somewhere else. -->
+            <Setter Property="IsTabStop" Value="False" />
             <Setter Property="Width" Value="20" />
             <Setter Property="Height" Value="20" />
             <Setter Property="MinWidth" Value="20" />
@@ -217,6 +222,7 @@
                 ItemsSource="{Binding VisibleItemsSource}"
                 KeyDown="TodoListView_KeyDown"
                 PointerCaptureLost="TodoListView_PointerCaptureLost"
+                PointerExited="TodoListView_PointerExited"
                 PointerMoved="TodoListView_PointerMoved"
                 PointerPressed="TodoListView_PointerPressed"
                 PointerReleased="TodoListView_PointerReleased"
@@ -270,8 +276,10 @@
                         <Setter Property="Padding" Value="0" />
                         <Setter Property="Margin" Value="0" />
                         <Setter Property="MinHeight" Value="0" />
-                        <Setter Property="IsTabStop" Value="False" />
-                        <Setter Property="UseSystemFocusVisuals" Value="False" />
+                        <!-- Rows must stay focusable: the list already occupies a single Tab
+                             stop through the default TabNavigation=Once, so IsTabStop=False
+                             only made ListViewItem un-focusable and killed keyboard nav. -->
+                        <Setter Property="UseSystemFocusVisuals" Value="True" />
                         <Setter Property="HorizontalContentAlignment" Value="Stretch" />
                         <Setter Property="VerticalContentAlignment" Value="Stretch" />
                         <Setter Property="Transitions">

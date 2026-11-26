@@ -97,11 +97,11 @@ public sealed class RenderWindowContractTests
             "src/DeskBox/Controls/WidgetContents/FileSurfaceContent.RenderWindow.cs"));
 
         Assert.Contains(
-            "ItemsGrid.LayoutUpdated += ItemsView_LayoutUpdatedForRenderWindow",
+            "FileItemsViewport.LayoutUpdated += ItemsView_LayoutUpdatedForRenderWindow",
             renderWindow,
             StringComparison.Ordinal);
-        Assert.Contains(
-            "ItemsList.LayoutUpdated += ItemsView_LayoutUpdatedForRenderWindow",
+        Assert.DoesNotContain(
+            "sender is not ListViewBase itemsView",
             renderWindow,
             StringComparison.Ordinal);
         Assert.Contains(

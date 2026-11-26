@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using System.Runtime.InteropServices;
 using DeskBox.Helpers;
 
 namespace DeskBox.Tests;
@@ -296,40 +295,6 @@ public sealed class WicBuiltInThumbnailDecoderContractTests
         return pixels;
     }
 
-    private static string GetBuiltProxyPath()
-    {
-        string configuration =
-#if DEBUG
-            "Debug";
-#else
-            "Release";
-#endif
-        string platform = RuntimeInformation.ProcessArchitecture == Architecture.Arm64
-            ? "ARM64"
-            : "x64";
-        // CI builds pass -p:RuntimeIdentifier=win-x64, which moves outputs
-        // into a RID-suffixed subfolder; local canonical builds use the plain
-        // output root. Prefer whichever copy exists.
-        string outputRoot = Path.Combine(
-            "src",
-            "DeskBox",
-            "bin",
-            platform,
-            configuration,
-            "net10.0-windows10.0.22621.0");
-        string canonicalPath = TestPaths.FromRepository(Path.Combine(
-            outputRoot,
-            ShellThumbnailProxy.ExecutableName));
-        if (File.Exists(canonicalPath))
-        {
-            return canonicalPath;
-        }
-
-        return TestPaths.FromRepository(Path.Combine(
-            outputRoot,
-            RuntimeInformation.ProcessArchitecture == Architecture.Arm64
-                ? "win-arm64"
-                : "win-x64",
-            ShellThumbnailProxy.ExecutableName));
-    }
+    private static string GetBuiltProxyPath() =>
+        TestPaths.BuiltAppFile(ShellThumbnailProxy.ExecutableName);
 }

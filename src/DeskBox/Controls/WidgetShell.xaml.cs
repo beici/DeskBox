@@ -976,6 +976,12 @@ public sealed partial class WidgetShell : UserControl
         }
 
         bool shellWasActive = _isPointerOverShell;
+        App.Log(
+            $"[HoverDiag] transient-reset title='{CompactTitleText.Text}' " +
+            $"shell={_isPointerOverShell} identity={_isPointerOverCompactIdentity} " +
+            $"expansion={_isPointerOverCompactExpansionZone} actions={IsPointerOverCompactActionRegion()} " +
+            $"actionHighlightOpacity={CompactActionRegionHighlight.Opacity:F2} " +
+            $"textHoverOpacity={CompactTextHoverBackground.Opacity:F2}");
         if (_isPointerOverDragHandle)
         {
             App.LogVerbose("[DragCue] Cleared by transient-state reset (host visibility).");
@@ -5144,6 +5150,7 @@ public sealed partial class WidgetShell : UserControl
             return;
         }
 
+        App.Log($"[HoverDiag] title-overlay {(show ? "show" : "hide")} title='{CompactTitleText.Text}'");
         if (!SystemAnimationsEnabled())
         {
             _compactTextHoverStoryboard.StopAndClear();
@@ -5814,6 +5821,13 @@ public sealed partial class WidgetShell : UserControl
     {
         // When pointer capture is lost mid-drag (e.g., alt-tab, UAC),
         // notify the parent window so it can call EndWindowDragCore.
+        // The pressed-state highlight must be restored here too, exactly as
+        // the normal release path does, or the handle stays rendered as
+        // pressed until the next interaction.
+        if (_isCollapsed)
+        {
+            UpdateCompactInteractionRegionHighlights();
+        }
         DragHandlePointerReleased?.Invoke(this, e);
         EndDragHandlePress(e.Pointer);
     }

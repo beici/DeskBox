@@ -136,14 +136,16 @@ public sealed class MusicWidgetContentAdapter :
 
     protected override void Dispose(bool disposing)
     {
-        // Detach the View's PropertyChanged subscription by clearing the
-        // ViewModel reference. The setter removes the event handler.
+        // Dispose order follows the frozen File-adapter template: the content
+        // view first (its Dispose detaches the View's PropertyChanged
+        // subscription), then the ViewModel (stops timers, detaches service
+        // events). MusicWidgetContent.Dispose is safe before ViewModel.Dispose
+        // because the view only observes the VM.
         if (MaterializedView is MusicWidgetContent musicContent)
         {
             musicContent.Dispose();
         }
 
-        // Dispose the ViewModel first (stops timers, detaches service events).
         ViewModel.Dispose();
     }
 }

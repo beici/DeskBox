@@ -130,6 +130,7 @@ internal interface IDesktopWidgetWindow
     WidgetTrayBatchAnimationEntry? BeginSharedTrayHideAnimation();
     void SimplifyBackdropForInteraction();
     void RestoreBackdropAfterInteraction();
+    void ReconcileStaleCompactHoverFromPhysicalCursor();
     void ActivateRaisedFromTrayBatch();
     void EnsureRaisedFromTrayTopMost();
     void RaiseTemporarilyFromManager();
@@ -284,6 +285,60 @@ public sealed partial class WidgetManager
             nativeVisibleCount);
     }
 
+    /// <summary>
+    /// Re-derives the compact hover state of every loaded capsule from the
+    /// physical cursor after a bounds morph settles. A capsule that was
+    /// covered by the morph while its hover visuals were armed loses the
+    /// routed PointerExited (WinUI does not guarantee enter/exit pairing
+    /// across bounds changes), which leaves the dimming hover overlay stuck
+    /// on the revealed capsule; only Smart behavior has its own recovery
+    /// probe, so this sweep covers Click/Expanded capsules too.
+    /// </summary>
+    internal void ReconcileStaleCompactHoverAfterBoundsTransition()
+    {
+        if (!HasUiThreadAccess())
+        {
+            UiDispatch.RunOrDefer(ReconcileStaleCompactHoverAfterBoundsTransition);
+            return;
+        }
+
+        foreach (IDesktopWidgetWindow window in GetLoadedDesktopWindows())
+        {
+            window.ReconcileStaleCompactHoverFromPhysicalCursor();
+        }
+    }
+
+    /// <summary>
+    /// Refreshes visible backdrops after Explorer changes their desktop owner
+    /// layer. Capsule morphs and peer reordering retain native invalidation and
+    /// must not rebuild unrelated nonclient frames through this fallback.
+    /// </summary>
+    internal void RefreshBackdropsAfterDesktopLayerChange()
+    {
+        if (!HasUiThreadAccess())
+        {
+            UiDispatch.RunOrDefer(RefreshBackdropsAfterDesktopLayerChange);
+            return;
+        }
+
+        int nudged = 0;
+        foreach (IDesktopWidgetWindow window in GetLoadedDesktopWindows())
+        {
+            if (!window.Visible || window.IsCompactAnimationRendering)
+            {
+                continue;
+            }
+
+            if (Win32Helper.TryNudgeDwmBackdropComposition(window.WindowHandle))
+            {
+                nudged++;
+            }
+        }
+
+        App.LogVerbose(
+            $"[Backdrop.Freeze] settle composition nudge windows={nudged}");
+    }
+
     internal void ReconcileBackgroundMemoryCleanupForWidgetVisibility(
         string reason,
         bool forceScheduleWhenHidden = false,
@@ -375,7 +430,7 @@ public sealed partial class WidgetManager
     public void BeginWidgetInteraction(string reason)
     {
         App.NotifyMemoryCleanupActivity();
-        _idlePeerOrderGeneration++;
+        _idlePeerOrderRequest.Invalidate();
 
         // A user interaction ends any open removal grace immediately (spec
         // 5.6): the user is actively working with the widgets right now.
@@ -581,6 +636,11 @@ public sealed partial class WidgetManager
         _desktopPathProvider = desktopPathProvider;
         _recycleManagedFolderDeletes = recycleManagedFolderDeletes;
         _widgetRegistry = WidgetRegistry.Default;
+        // The layer owns the Win32 funnels that really move widget windows but
+        // cannot see the windows themselves; hand it the backdrop refresh so a
+        // Show Desktop restore does not come back with a frozen acrylic sample.
+        WidgetLayerService.BackdropSampleInvalidationRequested =
+            RefreshBackdropsAfterDesktopLayerChange;
         _sessionManager = new WidgetSessionManager(App.LogVerbose, App.Log);
         _sessionManager.InteractionActiveChanged += OnSessionInteractionActiveChanged;
         _fileWidgetHostDiagnostics = new FileWidgetHostDiagnostics();
@@ -1652,17 +1712,30 @@ public sealed partial class WidgetManager
         _trayRaiseBatchGeneration++;
         StopTrayLayerRestoreMonitor();
         SaveBatchVisibilityState();
-        await _trayBatchAnimationDriver.WaitForIdleAsync();
-        // Guests are demoted only after the hide animations settle: doing it
-        // at the flag flip would sink them below widgets that are still
-        // fading out in the topmost band. The generation guard keeps guests
-        // re-held by a fast reraise during the await.
-        SweepRaisedBandGuests("set-all-hidden", endedRaiseGeneration);
-        App.LogVerbose($"[TrayBatch] SetAllVisible completed visible=false prepared={windowsToHide.Count}");
+        try
+        {
+            await _trayBatchAnimationDriver.WaitForIdleAsync();
+        }
+        catch (Exception ex)
+        {
+            // A failed final-frame commit completes the idle task with an
+            // exception; the raised-band sweep and memory reconciliation
+            // below must still run, so the failure is only logged.
+            App.Log($"[TrayBatch] Hide idle wait failed: {ex}");
+        }
+        finally
+        {
+            // Guests are demoted only after the hide animations settle: doing it
+            // at the flag flip would sink them below widgets that are still
+            // fading out in the topmost band. The generation guard keeps guests
+            // re-held by a fast reraise during the await.
+            SweepRaisedBandGuests("set-all-hidden", endedRaiseGeneration);
+            ReconcileBackgroundMemoryCleanupForWidgetVisibility(
+                "tray-batch-hidden",
+                forceScheduleWhenHidden: true);
+        }
 
-        ReconcileBackgroundMemoryCleanupForWidgetVisibility(
-            "tray-batch-hidden",
-            forceScheduleWhenHidden: true);
+        App.LogVerbose($"[TrayBatch] SetAllVisible completed visible=false prepared={windowsToHide.Count}");
 
         return;
     }
@@ -1688,13 +1761,17 @@ public sealed partial class WidgetManager
 
         bool allRestored = true;
         IReadOnlyList<IDesktopWidgetWindow> windows = GetLoadedDesktopWindows();
-        foreach (IDesktopWidgetWindow window in windows)
-        {
-            window.BeginDisplayTopologyTransition(generation);
-        }
-
+        // Begin inside the try: if window k's Begin throws, windows 1..k-1
+        // must still be released from the transition by the finally.
+        var begunWindows = new List<IDesktopWidgetWindow>(windows.Count);
         try
         {
+            foreach (IDesktopWidgetWindow window in windows)
+            {
+                window.BeginDisplayTopologyTransition(generation);
+                begunWindows.Add(window);
+            }
+
             if (_topologyLayoutService.ActivateCurrentTopology(_settingsService.Settings))
             {
                 _settingsService.SaveDebounced(notifySubscribers: false);
@@ -1715,7 +1792,7 @@ public sealed partial class WidgetManager
         }
         finally
         {
-            foreach (IDesktopWidgetWindow window in windows)
+            foreach (IDesktopWidgetWindow window in begunWindows)
             {
                 window.EndDisplayTopologyTransition(generation);
             }
@@ -1924,13 +2001,17 @@ public sealed partial class WidgetManager
 
         long generation = DateTimeOffset.UtcNow.UtcTicks;
         IReadOnlyList<IDesktopWidgetWindow> windows = GetLoadedDesktopWindows();
-        foreach (IDesktopWidgetWindow window in windows)
-        {
-            window.BeginDisplayTopologyTransition(generation);
-        }
-
+        // Begin inside the try so a throwing Begin cannot strand windows that
+        // already entered the transition (same pattern as topology restore).
+        var begunWindows = new List<IDesktopWidgetWindow>(windows.Count);
         try
         {
+            foreach (IDesktopWidgetWindow window in windows)
+            {
+                window.BeginDisplayTopologyTransition(generation);
+                begunWindows.Add(window);
+            }
+
             foreach (IDesktopWidgetWindow window in windows)
             {
                 try
@@ -1947,7 +2028,7 @@ public sealed partial class WidgetManager
         }
         finally
         {
-            foreach (IDesktopWidgetWindow window in windows)
+            foreach (IDesktopWidgetWindow window in begunWindows)
             {
                 window.EndDisplayTopologyTransition(generation);
             }
@@ -2088,7 +2169,11 @@ public sealed partial class WidgetManager
     /// <summary>
     /// Remove a widget and close its window.
     /// </summary>
-    public async Task RemoveWidgetAsync(
+    // R20-V5-01: reports whether the removal was persisted. The caller surfaces
+    // a failure instead of letting the widget silently reappear on the next
+    // launch; the in-memory removal already happened, so this is a result
+    // channel rather than an exception.
+    public async Task<bool> RemoveWidgetAsync(
         string widgetId,
         WidgetRemovalAction removalAction = WidgetRemovalAction.RemoveWidgetOnly,
         IntPtr ownerWindowHandle = default)
@@ -2141,52 +2226,100 @@ public sealed partial class WidgetManager
             try { contentWindow.Close(); } catch (Exception ex) { App.Log($"[WidgetManager] Close failed during delete: {ex.Message}"); }
         }
 
-        if (config is not null)
-        {
-            RemoveMappedWidgetShortcut(config);
-            // Per-widget custom icon/background assets follow the widget out:
-            // nothing under data/widget-assets may outlive its config.
-            WidgetTitleIconAssetStore.Current.DeleteWidgetAssets(config.Id);
-        }
+        // R20-S2-02: the mapped shortcut and the per-widget icon/background
+        // assets are deleted only after the removal is persisted (see below).
+        // Deleting them up front left a persisted widget with no icon and no
+        // shortcut whenever the settings write failed - the widget came back on
+        // the next launch as an empty frame.
 
-        _settingsService.RemoveWidgetImmediate(widgetId);
-        _topologyLayoutService.RemoveSurface(_settingsService.Settings, widgetId);
-        ClearWidgetGroupTransientState(widgetId);
-        if (config is not null && FeatureWidgetSettings.IsFeatureWidget(config.WidgetKind))
+        bool persistFailed = false;
+        try
         {
-            if (config.WidgetKind == WidgetKind.Glance)
+            _settingsService.RemoveWidgetImmediate(widgetId);
+            _topologyLayoutService.RemoveSurface(_settingsService.Settings, widgetId);
+            ClearWidgetGroupTransientState(widgetId);
+            bool removeGlanceStore = false;
+            bool removeTodoStore = false;
+            if (config is not null && FeatureWidgetSettings.IsFeatureWidget(config.WidgetKind))
+            {
+                if (config.WidgetKind == WidgetKind.Glance)
+                {
+                    removeGlanceStore = true;
+                    bool hasRemainingGlanceWidget = _settingsService.Settings.Widgets.Any(widget =>
+                        widget.WidgetKind == WidgetKind.Glance &&
+                        !IsDeleted(widget.Id));
+                    if (!hasRemainingGlanceWidget)
+                    {
+                        SetFeatureWidgetEnabledState(WidgetKind.Glance, false);
+                    }
+                }
+                else if (config.WidgetKind == WidgetKind.Todo)
+                {
+                    // Todo widgets can coexist; deleting one removes its store and
+                    // attachments, and only disables the feature when the last
+                    // instance goes away (mirroring the Glance branch above).
+                    removeTodoStore = true;
+                    bool hasRemainingTodoWidget = _settingsService.Settings.Widgets.Any(widget =>
+                        widget.WidgetKind == WidgetKind.Todo &&
+                        !IsDeleted(widget.Id));
+                    if (!hasRemainingTodoWidget)
+                    {
+                        SetFeatureWidgetEnabledState(WidgetKind.Todo, false);
+                    }
+                }
+                else
+                {
+                    await CommitFeatureWidgetStateAsync(config.WidgetKind, false);
+                }
+            }
+
+            // R19-S2-01: persist the removal before retiring the per-widget
+            // stores. When the settings write fails the widget still exists on
+            // disk, so deleting its notes/attachments/cache here would leave the
+            // persisted config pointing at data that no longer exists (the
+            // widget comes back empty on the next launch).
+            if (!await _settingsService.SaveCheckedAsync())
+            {
+                App.Log(
+                    $"[WidgetManager] Widget delete could not be persisted (settings write failed); keeping per-widget data: {widgetId}");
+                persistFailed = true;
+                return false;
+            }
+
+            if (config is not null && removeGlanceStore)
             {
                 await GlanceWidgetStore.DeleteForWidgetAsync(config.Id);
-                bool hasRemainingGlanceWidget = _settingsService.Settings.Widgets.Any(widget =>
-                    widget.WidgetKind == WidgetKind.Glance &&
-                    !IsDeleted(widget.Id));
-                if (!hasRemainingGlanceWidget)
-                {
-                    SetFeatureWidgetEnabledState(WidgetKind.Glance, false);
-                }
             }
-            else if (config.WidgetKind == WidgetKind.Todo)
+            else if (config is not null && removeTodoStore)
             {
-                // Todo widgets can coexist; deleting one removes its store and
-                // attachments, and only disables the feature when the last
-                // instance goes away (mirroring the Glance branch above).
                 await TodoWidgetStore.DeleteForWidgetAsync(config.Id);
-                bool hasRemainingTodoWidget = _settingsService.Settings.Widgets.Any(widget =>
-                    widget.WidgetKind == WidgetKind.Todo &&
-                    !IsDeleted(widget.Id));
-                if (!hasRemainingTodoWidget)
-                {
-                    SetFeatureWidgetEnabledState(WidgetKind.Todo, false);
-                }
             }
-            else
+
+            // R20-S2-02: only now that the removal is on disk may the widget's
+            // shortcut mapping and custom assets follow it out - nothing under
+            // data/widget-assets may outlive its config, and nothing may be
+            // deleted while the config still exists.
+            if (config is not null)
             {
-                await CommitFeatureWidgetStateAsync(config.WidgetKind, false);
+                RemoveMappedWidgetShortcut(config);
+                WidgetTitleIconAssetStore.Current.DeleteWidgetAssets(config.Id);
+            }
+
+            App.Log($"[WidgetManager] Widget delete persisted: {widgetId} kind={config?.WidgetKind} featureEnabled={GetFeatureWidgetEnabledState(config?.WidgetKind)}");
+            return true;
+        }
+        finally
+        {
+            // R19-S2-01: a failed settings write leaves the widget on disk, so
+            // releasing the tombstone here would let the next launch resurrect
+            // a widget the user just deleted. Keep it while the persist is
+            // outstanding; successful runs and thrown exceptions still release
+            // it, matching the import/undo-delete flows that reuse ids.
+            if (!persistFailed)
+            {
+                _deletedWidgetIds.Remove(widgetId);
             }
         }
-        await _settingsService.SaveAsync();
-        _deletedWidgetIds.Remove(widgetId);
-        App.Log($"[WidgetManager] Widget delete persisted: {widgetId} kind={config?.WidgetKind} featureEnabled={GetFeatureWidgetEnabledState(config?.WidgetKind)}");
     }
 
     public async Task RenameWidgetAsync(string widgetId, string newName)
@@ -2554,7 +2687,7 @@ public sealed partial class WidgetManager
 
         // Invalidate the defensive delayed normalizations queued by individual
         // hosts, then establish one shared external boundary for the group.
-        _idlePeerOrderGeneration++;
+        _idlePeerOrderRequest.Invalidate();
         bool applied = WidgetLayerService.RestoreGroupPreservingForeground(
             windows.Select(window => window.WindowHandle).ToList(),
             "raised-session-restored");
@@ -2644,6 +2777,11 @@ public sealed partial class WidgetManager
         StopTrayLayerRestoreMonitor();
         StopDesktopPinnedBeddingWatchdog();
         StopInteractionLeakWatchdog();
+        // R18-S3-12: the group-drag dwell timer is a single lazily created,
+        // reused instance (never one per drag), so it cannot accumulate; stop
+        // and drop it here so teardown leaves no dispatcher timer armed.
+        _groupDragDwellTimer?.Stop();
+        _groupDragDwellTimer = null;
         _sessionManager.InteractionActiveChanged -= OnSessionInteractionActiveChanged;
         DisposeWidgetDetachPlacementPreview();
         _settingsService.SettingsChanged -= OnSettingsChanged;
@@ -2960,6 +3098,17 @@ public sealed partial class WidgetManager
 
             window.Closed += (_, _) =>
             {
+                // R1-030: a coordinated-move session still holding this
+                // window can never complete through the normal drag path —
+                // abort it before the bookkeeping below runs.
+                AbortCoordinatedMoveForRemovedWindow(window);
+
+                // The group-drag candidate cache keys by source widget and is
+                // otherwise only invalidated when the drag ends; a candidate
+                // closed mid-drag would keep a strong reference to a dead
+                // window and feed stale Visible/bounds reads every frame.
+                ClearWidgetGroupDragCandidateCache();
+
                 IReadOnlyList<string> registeredIds = _contentWindowRegistration.Unregister(window);
 
                 RemoveFileWidgetSessionsForHost(window);

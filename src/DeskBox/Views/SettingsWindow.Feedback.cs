@@ -417,7 +417,18 @@ public sealed partial class SettingsWindow
                 },
             };
 
-            DeskBoxFeedbackMineResult result = await FeedbackService.GetMyFeedbackAsync();
+            DeskBoxFeedbackMineResult result;
+            try
+            {
+                result = await FeedbackService.GetMyFeedbackAsync();
+            }
+            catch (Exception ex)
+            {
+                // R8 B9: a thrown network failure must reach the retry view,
+                // not leave the ProgressRing up for the dialog's lifetime.
+                App.Log($"[Feedback] Load my feedback failed: {ex.Message}");
+                result = new DeskBoxFeedbackMineResult(Ok: false, Items: []);
+            }
             if (!result.Ok)
             {
                 var retryButton = new Button { Content = T("Feedback.My.Retry") };

@@ -35,7 +35,9 @@ public sealed class GlobalHotkeyService : IDisposable, IHookHealthProbeTarget, I
     // watchdog/diagnostics threads (IsRegistered, HookProbeWanted).
     private volatile bool _isRegistered;
     private volatile bool _usesReservedHook;
-    private bool _suspendedForRecording;
+    // FTHR-09 sibling: the recording suspension flag is also read by
+    // probe/diagnostics paths off the UI thread.
+    private volatile bool _suspendedForRecording;
     private long _receivedSequence;
     private long _invocationSequence;
     private long _dispatchFailureSequence;
@@ -228,6 +230,10 @@ public sealed class GlobalHotkeyService : IDisposable, IHookHealthProbeTarget, I
             {
                 hookStarted = false;
                 hookError = Marshal.GetHRForException(ex);
+                // A throw from the handshake can leave the hook thread alive
+                // with the hook installed while we report "unavailable", so
+                // tear it down before giving up.
+                _reservedHotkeyHook.Stop();
                 App.Log($"[GlobalHotkey] Reserved hook startup threw: {ex}");
             }
 
@@ -375,14 +381,40 @@ public sealed class GlobalHotkeyService : IDisposable, IHookHealthProbeTarget, I
 
     public void SetEnabled(bool enabled)
     {
-        if (_settingsService.Settings.GlobalHotkeyEnabled == enabled)
+        if (!ApplyEnabledSetting(enabled))
         {
             return;
         }
 
+        RefreshRegistration();
+    }
+
+    /// <summary>
+    /// Async twin of <see cref="SetEnabled"/> for UI event handlers: awaits
+    /// <see cref="RefreshRegistrationAsync"/> so the reserved-hook handshake
+    /// (up to ~1.5 s) cannot freeze the UI thread. Callers that need the
+    /// registration outcome synchronously keep the blocking twin.
+    /// </summary>
+    public async Task SetEnabledAsync(bool enabled)
+    {
+        if (!ApplyEnabledSetting(enabled))
+        {
+            return;
+        }
+
+        await RefreshRegistrationAsync().ConfigureAwait(true);
+    }
+
+    private bool ApplyEnabledSetting(bool enabled)
+    {
+        if (_settingsService.Settings.GlobalHotkeyEnabled == enabled)
+        {
+            return false;
+        }
+
         _settingsService.Settings.GlobalHotkeyEnabled = enabled;
         _settingsService.SaveDebounced();
-        RefreshRegistration();
+        return true;
     }
 
     /// <summary>
@@ -401,6 +433,17 @@ public sealed class GlobalHotkeyService : IDisposable, IHookHealthProbeTarget, I
     {
         _suspendedForRecording = false;
         RefreshRegistration();
+    }
+
+    /// <summary>
+    /// Async twin of <see cref="ResumeAfterRecording"/>: awaits
+    /// <see cref="RefreshRegistrationAsync"/> so closing the recorder dialog
+    /// cannot freeze the UI thread on the reserved-hook handshake.
+    /// </summary>
+    public async Task ResumeAfterRecordingAsync()
+    {
+        _suspendedForRecording = false;
+        await RefreshRegistrationAsync().ConfigureAwait(true);
     }
 
     string IHookHealthProbeTarget.ProbeName => "global-hotkey";
@@ -422,6 +465,12 @@ public sealed class GlobalHotkeyService : IDisposable, IHookHealthProbeTarget, I
         _reservedHotkeyHook.ProbeAliveAsync(echoWaitMilliseconds);
 
     void IHookHealthProbeTarget.RecoverHook() => RefreshRegistration();
+
+    // The watchdog enqueues recovery onto the UI dispatcher; the async twin
+    // keeps that path off the blocking reserved-hook handshake so a hooked
+    // recovery can never freeze the UI thread.
+    async Task IHookHealthProbeTarget.RecoverHookAsync()
+        => await RefreshRegistrationAsync().ConfigureAwait(true);
 
     string IHookRegistrationMaintenanceTarget.MaintenanceName => "global-hotkey-registration";
 

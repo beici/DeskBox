@@ -199,10 +199,13 @@ public sealed class OrganizerService
                 partial.CompletedResults;
             if (completedResults.Count > 0)
             {
-                bool canUndoCompletedMove = move && completedResults.All(
-                    result =>
-                        !File.Exists(result.SourcePath) &&
-                        !Directory.Exists(result.SourcePath));
+                // Source-gone probing touches the filesystem per item; keep it
+                // off the dispatcher.
+                bool canUndoCompletedMove = await Task.Run(() =>
+                    move && completedResults.All(
+                        result =>
+                            !File.Exists(result.SourcePath) &&
+                            !Directory.Exists(result.SourcePath)));
                 var partialReceipts = canUndoCompletedMove
                     ? await CaptureUndoReceiptsAsync(completedResults)
                     : UndoReceiptBatch.Empty;
@@ -324,12 +327,14 @@ public sealed class OrganizerService
             throw new InvalidOperationException("This widget does not have a folder path.");
         }
 
-        var normalizedSourcePaths = sourcePaths
+        // Existence filtering is filesystem I/O; run it off the dispatcher so
+        // unreachable paths (offline shares) cannot stall the caller.
+        var normalizedSourcePaths = await Task.Run(() => sourcePaths
             .Where(path => !string.IsNullOrWhiteSpace(path))
             .Select(Path.GetFullPath)
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .Where(path => File.Exists(path) || Directory.Exists(path))
-            .ToList();
+            .ToList());
         if (normalizedSourcePaths.Count == 0)
         {
             throw new FileNotFoundException("No items to restore could be found.");
@@ -391,9 +396,17 @@ public sealed class OrganizerService
             // Explorer semantics: items that physically completed before the
             // failure ride the exception — record them as an undoable entry
             // instead of folding them into the failure record.
+            // R21-V6-02: the receipt set is the shell's bookkeeping, not proof
+            // that each entry left its source. An unfiltered set made the undo
+            // history claim "moved" for entries the view still shows, so filter
+            // to moves that are confirmed on disk, like the view consumers do.
             IReadOnlyList<FileService.FileTransferResult> completed =
                 ex is FileService.IFileTransferWithCompletedResults partial
                     ? partial.CompletedResults
+                        .Where(result => FileService.IsCompletedShellMove(
+                            result.SourcePath,
+                            result.DestinationPath))
+                        .ToList()
                     : [];
             if (completed.Count > 0)
             {
@@ -491,32 +504,40 @@ public sealed class OrganizerService
         // failure must never move an already-restored item again (its undo
         // target is gone, and re-running it against whatever reappeared at
         // that path would relocate an unrelated object).
+        // The whole build phase is filesystem probing (existence, receipt
+        // revalidation, available-path reservation); keep it off the caller's
+        // dispatcher so a slow network drive cannot freeze the UI.
         var reservedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var pending = new List<(OrganizationHistoryItem Item, FileService.FileTransferPlan Plan)>(
-            historyEntry.Items.Count);
-        foreach (var item in historyEntry.Items.Where(item => !item.IsRestored))
+        var pending = await Task.Run(() =>
         {
-            if (!File.Exists(item.DestinationPath) && !Directory.Exists(item.DestinationPath))
+            var built = new List<(OrganizationHistoryItem Item, FileService.FileTransferPlan Plan)>(
+                historyEntry.Items.Count);
+            foreach (var item in historyEntry.Items.Where(item => !item.IsRestored))
             {
-                throw new InvalidOperationException($"Could not find undo target: {item.Name}");
+                if (!File.Exists(item.DestinationPath) && !Directory.Exists(item.DestinationPath))
+                {
+                    throw new InvalidOperationException($"Could not find undo target: {item.Name}");
+                }
+
+                // Undo authority comes from the receipt recorded at move time.
+                // A replacement that later occupies the destination path fails
+                // this check; legacy entries without a receipt have no automatic
+                // undo at all rather than a freshly captured identity.
+                if (!FileService.UndoReceiptStillMatches(
+                        item.DestinationPath,
+                        item.DestinationIdentity))
+                {
+                    throw new InvalidOperationException(
+                        $"The undo target changed on disk and can no longer be " +
+                        $"undone safely: {item.Name}");
+                }
+
+                string restorePath = FileService.GetAvailablePath(item.SourcePath, reservedPaths);
+                built.Add((item, new FileService.FileTransferPlan(item.DestinationPath, restorePath)));
             }
 
-            // Undo authority comes from the receipt recorded at move time.
-            // A replacement that later occupies the destination path fails
-            // this check; legacy entries without a receipt have no automatic
-            // undo at all rather than a freshly captured identity.
-            if (!FileService.UndoReceiptStillMatches(
-                    item.DestinationPath,
-                    item.DestinationIdentity))
-            {
-                throw new InvalidOperationException(
-                    $"The undo target changed on disk and can no longer be " +
-                    $"undone safely: {item.Name}");
-            }
-
-            string restorePath = FileService.GetAvailablePath(item.SourcePath, reservedPaths);
-            pending.Add((item, new FileService.FileTransferPlan(item.DestinationPath, restorePath)));
-        }
+            return built;
+        });
 
         var plans = pending.Select(pair => pair.Plan).ToList();
         string operationId = Guid.NewGuid().ToString("N");

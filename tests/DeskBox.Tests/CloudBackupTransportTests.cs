@@ -254,28 +254,38 @@ public sealed class CloudBackupTransportTests : IDisposable
     {
         SeedTodoData();
         var transport = new FakeCloudBackupTransport();
+        string deviceSuffix = DeviceIdentity.Id[..8];
         for (int i = 1; i <= 6; i++)
         {
-            transport.Files[$"DeskBox/backups/DeskBox-CloudBackup-2026010{i}-000000-deadbeef.zip"] =
+            transport.Files[
+                $"DeskBox/backups/DeskBox-CloudBackup-2026010{i}-000000-{deviceSuffix}.zip"] =
                 [0x50, 0x4B];
         }
+
+        // Another device's snapshot must survive this device's retention run.
+        transport.Files["DeskBox/backups/DeskBox-CloudBackup-20260101-000000-cafebabe.zip"] =
+            [0x50, 0x4B];
 
         (CloudBackupService service, _) = CreateService(transport);
         service.UpdateOptions(ConfiguredOptions(retention: 3));
 
         await service.RunBackupNowAsync();
 
-        Assert.Equal(3, transport.Files.Count);
+        // Own snapshots collapse to the retention budget; the foreign one is
+        // never counted and never deleted.
+        Assert.Equal(4, transport.Files.Count);
         Assert.All(transport.Files.Keys,
             k => Assert.StartsWith("DeskBox/backups/DeskBox-CloudBackup-", k));
-        // Newest three survive: the fresh upload plus the two most recent
+        // Newest three owned survive: the fresh upload plus the two most recent
         // preexisting snapshots by name order.
         Assert.Contains(transport.Files.Keys,
-            k => k.Contains("20260106"));
+            k => k.Contains($"20260106-000000-{deviceSuffix}"));
         Assert.Contains(transport.Files.Keys,
-            k => k.Contains("20260105"));
+            k => k.Contains($"20260105-000000-{deviceSuffix}"));
         Assert.DoesNotContain(transport.Files.Keys,
-            k => k.Contains("20260101"));
+            k => k.Contains($"20260101-000000-{deviceSuffix}"));
+        Assert.Contains(transport.Files.Keys,
+            k => k.Contains("20260101-000000-cafebabe"));
     }
 
     [Fact]

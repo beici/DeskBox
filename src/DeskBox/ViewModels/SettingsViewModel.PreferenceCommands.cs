@@ -1,4 +1,4 @@
-﻿using System.Globalization;
+using System.Globalization;
 using System.Collections.ObjectModel;
 using System.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
@@ -59,7 +59,13 @@ public partial class SettingsViewModel
         _ = RefreshQuickAccessStateAsync(showBusy: true);
     }
 
-    public async Task RestoreDefaultPreferencesAsync()
+    /// <summary>
+    /// Restores every preference to its default. Returns <see langword="false"/>
+    /// when the restored defaults could not be written to disk (R21-S3-02: the
+    /// caller used to have no way to tell, so a failed save left the UI showing
+    /// defaults that would be gone after a restart).
+    /// </summary>
+    public async Task<bool> RestoreDefaultPreferencesAsync()
     {
         _isRestoringDefaults = true;
         SuppressAppearanceNotifications = true;
@@ -78,14 +84,21 @@ public partial class SettingsViewModel
                 app.ResizeGuideOverlay.IsSnapEnabled = _interactionSettings.SnapEnabled;
             }
 
-            App.Current?.GlobalHotkeyService?.RefreshRegistration();
+            if (App.Current?.GlobalHotkeyService is { } globalHotkeyService)
+            {
+                // Await the async twin: the reserved-hook handshake blocks
+                // up to ~1.5 s on the synchronous path.
+                await globalHotkeyService.RefreshRegistrationAsync();
+            }
+
             App.Current?.UpdateTrayIcon();
             RefreshGlobalHotkeyState();
             _themeService.RefreshAppearance();
             RefreshAccentPreview();
-            await _settingsService.SaveAsync();
+            bool saved = await _settingsService.SaveCheckedAsync();
             _quickCaptureSettings.RefreshFromSettings();
             _settingsService.NotifyAppearancePreviewNow();
+            return saved;
         }
         finally
         {

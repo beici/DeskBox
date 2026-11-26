@@ -11,6 +11,13 @@ param(
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
 
+# Single source of truth for the audit gates below: keep these in sync with
+# publish-aot-audit.ps1 ($auditProfileVersion, the summary schema version it
+# emits, and the current WMC1510 baseline in warningCodeCounts). Bump all of
+# them together when the audit profile changes.
+$requiredAuditProfileVersion = 65
+$requiredSummarySchemaVersion = 55
+$requiredWmc1510Count = 808
 $scenario = "FilePropertiesReadOnly"
 $smokeEnvironmentVariable = "DESKBOX_AOT_MANAGED_UI_SMOKE"
 $runIdEnvironmentVariable =
@@ -218,10 +225,10 @@ if (-not (Test-Path -LiteralPath $SummaryPath -PathType Leaf)) {
     throw "Native AOT audit summary was not found: '$SummaryPath'."
 }
 $auditSummary = Get-Content -LiteralPath $SummaryPath -Raw | ConvertFrom-Json
-if ([int]$auditSummary.schemaVersion -ne 55 -or
-    [int]$auditSummary.auditProfileVersion -ne 59 -or
+if ([int]$auditSummary.schemaVersion -ne $requiredSummarySchemaVersion -or
+    [int]$auditSummary.auditProfileVersion -ne $requiredAuditProfileVersion -or
     -not [bool]$auditSummary.sourceStableDuringAudit) {
-    throw "File Properties smoke requires stable AOT audit profile 59 / schema 55."
+    throw "File Properties smoke requires stable AOT audit profile $requiredAuditProfileVersion / schema $requiredSummarySchemaVersion."
 }
 
 New-Item -ItemType Directory -Path $evidenceRoot -Force | Out-Null

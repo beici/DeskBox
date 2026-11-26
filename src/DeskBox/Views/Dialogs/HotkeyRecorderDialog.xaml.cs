@@ -155,8 +155,30 @@ public sealed partial class HotkeyRecorderDialog : ContentDialog
 
         _hook.KeyCaptured -= OnKeyCaptured;
         _hook.Stop();
-        App.Current.SearchHotkeyService?.ResumeAfterRecording();
-        App.Current.GlobalHotkeyService?.ResumeAfterRecording();
+
+        // Fire-and-forget: the async resumes await the reserved-hook
+        // handshake instead of blocking the dialog close path.
+        _ = ResumeHotkeyServicesAfterRecordingAsync();
+    }
+
+    private static async Task ResumeHotkeyServicesAfterRecordingAsync()
+    {
+        try
+        {
+            if (App.Current.SearchHotkeyService is { } searchService)
+            {
+                await searchService.ResumeAfterRecordingAsync();
+            }
+
+            if (App.Current.GlobalHotkeyService is { } globalService)
+            {
+                await globalService.ResumeAfterRecordingAsync();
+            }
+        }
+        catch (Exception ex)
+        {
+            App.Log($"[HotkeyRecorder] Hotkey resume after recording failed: {ex.Message}");
+        }
     }
 
     /// <summary>

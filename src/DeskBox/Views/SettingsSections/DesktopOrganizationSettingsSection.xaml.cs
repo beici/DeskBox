@@ -140,29 +140,66 @@ public sealed partial class DesktopOrganizationSettingsSection : UserControl
         }
     }
 
+    // Same crash guard as the Glance settings section: event handlers
+    // must never let an exception escape (the global handler swallows it as
+    // Handled, leaving the UI silently mid-operation).
+    private static async Task RunGuardedAsync(string operationName, Func<Task> action)
+    {
+        try
+        {
+            await action();
+        }
+        catch (Exception ex)
+        {
+            global::DeskBox.App.Log(
+                $"[DesktopOrganizationSettings] {operationName} failed: {ex.Message}");
+        }
+    }
+
     private async void AutoOrganizationToggle_Toggled(object sender, RoutedEventArgs e)
     {
-        if (_isRefreshing)
+        await RunGuardedAsync("auto-organization-toggle", async () =>
         {
-            return;
-        }
+            if (_isRefreshing)
+            {
+                return;
+            }
 
-        var service = global::DeskBox.App.Current.SettingsService;
-        service.Settings.DesktopAutoOrganizationEnabled = AutoOrganizationToggle.IsOn;
-        service.Settings.DesktopAutoOrganizationBaselineUtc = AutoOrganizationToggle.IsOn
-            ? DateTimeOffset.UtcNow
-            : null;
-        await service.SaveAsync();
-        RuleStatusInfo.ActionButton = null;
-        RuleStatusInfo.Severity = InfoBarSeverity.Informational;
-        RuleStatusInfo.Title = AutoOrganizationToggle.IsOn
-            ? T("DesktopOrganization.Auto.EnabledTitle")
-            : T("DesktopOrganization.Auto.DisabledTitle");
-        RuleStatusInfo.Message = AutoOrganizationToggle.IsOn
-            ? T("DesktopOrganization.Auto.EnabledBody")
-            : string.Empty;
-        RuleStatusInfo.IsOpen = true;
-        Refresh();
+            var service = global::DeskBox.App.Current.SettingsService;
+            // Slice-path access: the facade-passthrough budget pinned by
+            // SettingsSliceOwnershipContractTests must not grow.
+            var organization = service.Settings.DesktopOrganization;
+            bool requestedState = AutoOrganizationToggle.IsOn;
+            DateTimeOffset? previousBaselineUtc = organization.DesktopAutoOrganizationBaselineUtc;
+            organization.DesktopAutoOrganizationEnabled = requestedState;
+            organization.DesktopAutoOrganizationBaselineUtc = requestedState
+                ? DateTimeOffset.UtcNow
+                : null;
+            // SaveCheckedAsync reports disk failure by return value (SaveAsync
+            // swallows it behind the app-level notification); a failed save
+            // rolls the toggle and the in-memory state back so the UI never
+            // promises a state the next launch silently loses.
+            if (!await service.SaveCheckedAsync())
+            {
+                organization.DesktopAutoOrganizationEnabled = !requestedState;
+                organization.DesktopAutoOrganizationBaselineUtc = previousBaselineUtc;
+                _isRefreshing = true;
+                AutoOrganizationToggle.IsOn = !requestedState;
+                _isRefreshing = false;
+                ShowSettingsSaveFailedStatus();
+                return;
+            }
+            RuleStatusInfo.ActionButton = null;
+            RuleStatusInfo.Severity = InfoBarSeverity.Informational;
+            RuleStatusInfo.Title = requestedState
+                ? T("DesktopOrganization.Auto.EnabledTitle")
+                : T("DesktopOrganization.Auto.DisabledTitle");
+            RuleStatusInfo.Message = requestedState
+                ? T("DesktopOrganization.Auto.EnabledBody")
+                : string.Empty;
+            RuleStatusInfo.IsOpen = true;
+            Refresh();
+        });
     }
 
     private void RefreshAutoIntervalOptions(SettingsService settingsService)
@@ -204,16 +241,42 @@ public sealed partial class DesktopOrganizationSettingsSection : UserControl
         object sender,
         SelectionChangedEventArgs e)
     {
-        if (_isRefreshing ||
-            AutoIntervalComboBox.SelectedItem is not ComboBoxItem { Tag: int seconds })
+        await RunGuardedAsync("auto-interval-changed", async () =>
         {
-            return;
-        }
+            if (_isRefreshing ||
+                AutoIntervalComboBox.SelectedItem is not ComboBoxItem { Tag: int seconds })
+            {
+                return;
+            }
 
-        var service = global::DeskBox.App.Current.SettingsService;
-        service.Settings.DesktopOrganization.DesktopAutoOrganizationDelaySeconds =
-            DesktopAutoOrganizationPolicy.NormalizeDelaySeconds(seconds);
-        await service.SaveAsync();
+            var service = global::DeskBox.App.Current.SettingsService;
+            int previousDelaySeconds =
+                service.Settings.DesktopOrganization.DesktopAutoOrganizationDelaySeconds;
+            service.Settings.DesktopOrganization.DesktopAutoOrganizationDelaySeconds =
+                DesktopAutoOrganizationPolicy.NormalizeDelaySeconds(seconds);
+            if (!await service.SaveCheckedAsync())
+            {
+                service.Settings.DesktopOrganization.DesktopAutoOrganizationDelaySeconds =
+                    previousDelaySeconds;
+                ShowSettingsSaveFailedStatus();
+                _isRefreshing = true;
+                RefreshAutoIntervalOptions(service);
+                _isRefreshing = false;
+                return;
+            }
+        });
+    }
+
+    // The app-level save-failure notification is rate-limited and lands on
+    // the Maintenance page; this inline InfoBar is the local cue that the
+    // toggle/combo just rolled back.
+    private void ShowSettingsSaveFailedStatus()
+    {
+        RuleStatusInfo.ActionButton = null;
+        RuleStatusInfo.Severity = InfoBarSeverity.Error;
+        RuleStatusInfo.Title = T("Settings.Persistence.SaveFailedTitle");
+        RuleStatusInfo.Message = string.Empty;
+        RuleStatusInfo.IsOpen = true;
     }
 
     private void OrganizeNowButton_Click(object sender, RoutedEventArgs e)
@@ -463,11 +526,13 @@ public sealed partial class DesktopOrganizationSettingsSection : UserControl
 
     private async void SubtypeCheckBox_Click(object sender, RoutedEventArgs e)
     {
-        if (_selectedRule is null ||
-            sender is not CheckBox { Tag: string subtypeId } checkBox)
+        await RunGuardedAsync("subtype-check", async () =>
         {
-            return;
-        }
+            if (_selectedRule is null ||
+                sender is not CheckBox { Tag: string subtypeId } checkBox)
+            {
+                return;
+            }
 
         var settingsService = global::DeskBox.App.Current.SettingsService;
         if (checkBox.IsChecked == true)
@@ -520,6 +585,7 @@ public sealed partial class DesktopOrganizationSettingsSection : UserControl
         await settingsService.SaveAsync();
         BuildRuleTokens();
         RefreshStatusOnly();
+        });
     }
 
     private void BuildCategoryChecks()
@@ -550,11 +616,13 @@ public sealed partial class DesktopOrganizationSettingsSection : UserControl
 
     private async void CategoryCheckBox_Click(object sender, RoutedEventArgs e)
     {
-        if (_selectedRule is null ||
-            sender is not CheckBox { Tag: string categoryId } checkBox)
+        await RunGuardedAsync("category-check", async () =>
         {
-            return;
-        }
+            if (_selectedRule is null ||
+                sender is not CheckBox { Tag: string categoryId } checkBox)
+            {
+                return;
+            }
 
         var settingsService = global::DeskBox.App.Current.SettingsService;
         if (checkBox.IsChecked == true)
@@ -607,6 +675,7 @@ public sealed partial class DesktopOrganizationSettingsSection : UserControl
         await settingsService.SaveAsync();
         BuildRuleTokens();
         RefreshStatusOnly();
+        });
     }
 
     private FrameworkElement CreateFileTypeOptionContent(
@@ -639,37 +708,47 @@ public sealed partial class DesktopOrganizationSettingsSection : UserControl
 
     private async void RuleEnabledToggle_Toggled(object sender, RoutedEventArgs e)
     {
-        if (_isRefreshing || _selectedRule is null)
+        await RunGuardedAsync("rule-enabled-toggle", async () =>
         {
-            return;
-        }
+            if (_isRefreshing || _selectedRule is null)
+            {
+                return;
+            }
 
-        if (RuleEnabledToggle.IsOn && !HasAssignments(_selectedRule))
-        {
-            _isRefreshing = true;
-            RuleEnabledToggle.IsOn = false;
-            _isRefreshing = false;
-            FileTypeExpander.IsExpanded = true;
-            return;
-        }
+            if (RuleEnabledToggle.IsOn && !HasAssignments(_selectedRule))
+            {
+                _isRefreshing = true;
+                RuleEnabledToggle.IsOn = false;
+                _isRefreshing = false;
+                FileTypeExpander.IsExpanded = true;
+                return;
+            }
 
-        EnsureSelectedRuleRegistered();
-        _selectedRule.IsEnabled = RuleEnabledToggle.IsOn;
-        await global::DeskBox.App.Current.SettingsService.SaveAsync();
-        RefreshStatusOnly();
+            EnsureSelectedRuleRegistered();
+            _selectedRule.IsEnabled = RuleEnabledToggle.IsOn;
+            await global::DeskBox.App.Current.SettingsService.SaveAsync();
+            RefreshStatusOnly();
+        });
     }
 
     private void AddExtensionButton_Click(object sender, RoutedEventArgs e)
     {
-        _ = AddExtensionAsync();
+        _ = RunGuardedAsync("add-extension", AddExtensionAsync);
     }
 
     private void ExtensionInput_KeyDown(object sender, KeyRoutedEventArgs e)
     {
         if (e.Key == VirtualKey.Enter)
         {
+            // Enter confirms an IME candidate before it reaches us; adding here would
+            // register the raw composition buffer as a file extension.
+            if (TextCompositionTracker.IsComposing(sender as TextBox))
+            {
+                return;
+            }
+
             e.Handled = true;
-            _ = AddExtensionAsync();
+            _ = RunGuardedAsync("add-extension", AddExtensionAsync);
         }
     }
 
@@ -748,7 +827,7 @@ public sealed partial class DesktopOrganizationSettingsSection : UserControl
 
     private void AddExcludedExtensionButton_Click(object sender, RoutedEventArgs e)
     {
-        _ = AddExcludedExtensionAsync();
+        _ = RunGuardedAsync("add-excluded-extension", AddExcludedExtensionAsync);
     }
 
     private void ExcludedExtensionInput_KeyDown(object sender, KeyRoutedEventArgs e)
@@ -756,7 +835,7 @@ public sealed partial class DesktopOrganizationSettingsSection : UserControl
         if (e.Key == VirtualKey.Enter)
         {
             e.Handled = true;
-            _ = AddExcludedExtensionAsync();
+            _ = RunGuardedAsync("add-excluded-extension", AddExcludedExtensionAsync);
         }
     }
 
@@ -812,32 +891,38 @@ public sealed partial class DesktopOrganizationSettingsSection : UserControl
         object sender,
         RoutedEventArgs e)
     {
-        if (_selectedRule is null || sender is not Button { Tag: string extension })
+        await RunGuardedAsync("remove-excluded-extension", async () =>
         {
-            return;
-        }
+            if (_selectedRule is null || sender is not Button { Tag: string extension })
+            {
+                return;
+            }
 
-        _selectedRule.ExcludedExtensions.RemoveAll(value =>
-            string.Equals(value, extension, StringComparison.OrdinalIgnoreCase));
-        await global::DeskBox.App.Current.SettingsService.SaveAsync();
-        BuildExcludedExtensionChips();
-        BuildRuleTokens();
+            _selectedRule.ExcludedExtensions.RemoveAll(value =>
+                string.Equals(value, extension, StringComparison.OrdinalIgnoreCase));
+            await global::DeskBox.App.Current.SettingsService.SaveAsync();
+            BuildExcludedExtensionChips();
+            BuildRuleTokens();
+        });
     }
 
     private async void RemoveExtensionButton_Click(object sender, RoutedEventArgs e)
     {
-        if (_selectedRule is null || sender is not Button { Tag: string extension })
+        await RunGuardedAsync("remove-extension", async () =>
         {
-            return;
-        }
+            if (_selectedRule is null || sender is not Button { Tag: string extension })
+            {
+                return;
+            }
 
-        _selectedRule.Extensions.RemoveAll(value =>
-            string.Equals(value, extension, StringComparison.OrdinalIgnoreCase));
-        DisableEmptySelectedRule();
-        await global::DeskBox.App.Current.SettingsService.SaveAsync();
-        BuildExtensionChips();
-        BuildRuleTokens();
-        RefreshStatusOnly();
+            _selectedRule.Extensions.RemoveAll(value =>
+                string.Equals(value, extension, StringComparison.OrdinalIgnoreCase));
+            DisableEmptySelectedRule();
+            await global::DeskBox.App.Current.SettingsService.SaveAsync();
+            BuildExtensionChips();
+            BuildRuleTokens();
+            RefreshStatusOnly();
+        });
     }
 
     private void CloseRuleDetailButton_Click(object sender, RoutedEventArgs e)

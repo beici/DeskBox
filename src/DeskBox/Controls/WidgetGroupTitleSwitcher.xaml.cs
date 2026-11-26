@@ -616,7 +616,7 @@ public sealed partial class WidgetGroupTitleSwitcher : UserControl
         }
 
         _hoveredTabMemberId = memberId;
-        _tabHoverSwitchCancellation?.Cancel();
+        CancelAndDisposeHoverSwitch();
         var cancellation = new CancellationTokenSource();
         _tabHoverSwitchCancellation = cancellation;
         long generation = ++_tabHoverSwitchGeneration;
@@ -668,17 +668,34 @@ public sealed partial class WidgetGroupTitleSwitcher : UserControl
         }
 
         _hoveredTabMemberId = null;
-        _tabHoverSwitchCancellation?.Cancel();
-        _tabHoverSwitchCancellation = null;
+        CancelAndDisposeHoverSwitch();
         _tabHoverSwitchGeneration++;
     }
 
     private void CancelAllHoverSwitches()
     {
-        _tabHoverSwitchCancellation?.Cancel();
-        _tabHoverSwitchCancellation = null;
+        CancelAndDisposeHoverSwitch();
         _hoveredTabMemberId = null;
         _tabHoverSwitchGeneration++;
+    }
+
+    /// <summary>
+    /// Cancels and disposes the in-flight hover-switch source. Cancel must run
+    /// before Dispose (the awaiting <c>Task.Delay</c> still holds the token),
+    /// and the field must be cleared before disposal so a concurrent caller can
+    /// never observe — or dispose — the replacement instance.
+    /// </summary>
+    private void CancelAndDisposeHoverSwitch()
+    {
+        CancellationTokenSource? cancellation = _tabHoverSwitchCancellation;
+        _tabHoverSwitchCancellation = null;
+        if (cancellation is null)
+        {
+            return;
+        }
+
+        cancellation.Cancel();
+        cancellation.Dispose();
     }
 
     private void GroupTitle_DragStarting(

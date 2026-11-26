@@ -26,6 +26,18 @@ public sealed partial class WidgetManager
     private bool _showDesktopSteadyStateLogged;
 
     /// <summary>
+    /// Last observed value of "the shell desktop layer is raised", used to turn
+    /// the 1.5 s watchdog's steady state into an edge. Every raise and release
+    /// of the desktop root moves the windows that are owner-attached to it, and
+    /// a window inside a move/size transaction has its acrylic backdrop sample
+    /// frozen by DWM — the capsules come back from Show Desktop dimmed and stay
+    /// dimmed until something forces a frame (a hover). The bounds-transition
+    /// nudge already exists for exactly this failure mode; this edge is where it
+    /// has to fire for the Show Desktop family.
+    /// </summary>
+    private bool _showDesktopLayerObservedRaised;
+
+    /// <summary>
     /// FWIN-01: DWMWA_CLOAK is a bit mask rather than a boolean — 0 visible,
     /// 1 cloaked by its owner app, 2 cloaked by the shell, 4 cloak inherited
     /// from the owner. "Cloaked in any way" is therefore any value above
@@ -68,14 +80,27 @@ public sealed partial class WidgetManager
         // Show Desktop raises the desktop layer WITHOUT taking the foreground,
         // so the foreground comparison alone is a hint at best; the raised
         // layer check is what actually observes it.
-        bool desktopRaised =
-            WidgetLayerService.IsShellDesktopForeground() ||
-            WidgetLayerService.IsDesktopLayerRaised();
+        bool shellDesktopForeground = WidgetLayerService.IsShellDesktopForeground();
+        bool desktopLayerRaised = WidgetLayerService.IsDesktopLayerRaised();
+        bool desktopRaised = shellDesktopForeground || desktopLayerRaised;
+        bool desktopLayerToggled = desktopRaised != _showDesktopLayerObservedRaised;
+        _showDesktopLayerObservedRaised = desktopRaised;
         if (!desktopRaised && !_showDesktopRaisedWidgets)
         {
             // Nothing to heal and nothing to hand back. The watchdog runs this
             // on a fixed cadence, so the desktop-idle case must stay free.
-            App.LogVerbose($"[ShowDesktop] Self-heal idle reason={reason}");
+            App.LogVerbose(
+                $"[ShowDesktop] Self-heal idle reason={reason} " +
+                $"foreground={shellDesktopForeground} layerRaised={desktopLayerRaised}");
+            if (desktopLayerToggled)
+            {
+                // The desktop layer just dropped back below the widgets. The
+                // release moves the owner-attached windows even though this pass
+                // has nothing to restore, so the acrylic sample needs the same
+                // rebuild a bounds transition gets.
+                NudgeBackdropAfterShowDesktopLayerChange(reason, desktopRaised);
+            }
+
             return;
         }
 
@@ -102,11 +127,21 @@ public sealed partial class WidgetManager
                     $"keepVisible={WidgetLayerService.ShouldKeepWidgetsVisibleOnShowDesktop()}");
             }
 
+            // A skipped heal still observed the desktop layer change, and that
+            // change is what froze the backdrop sample — repairing it does not
+            // depend on whether this pass was allowed to move windows.
+            if (desktopLayerToggled)
+            {
+                NudgeBackdropAfterShowDesktopLayerChange(reason, desktopRaised);
+            }
+
             return;
         }
+
         int restored = 0;
         int uncloaked = 0;
         int raised = 0;
+        int returned = 0;
         List<(IntPtr Hwnd, WidgetKind Kind)>? pendingRaises = null;
         foreach (IDesktopWidgetWindow window in GetLoadedDesktopWindows())
         {
@@ -237,10 +272,24 @@ public sealed partial class WidgetManager
                 }
 
                 WidgetLayerService.MoveToDesktopBottom(hwnd);
+                returned++;
             }
 
             _showDesktopRaisedWidgets = false;
-            App.Log($"[ShowDesktop] Returned widgets to the resting band reason={reason}");
+            App.Log($"[ShowDesktop] Returned widgets to the resting band reason={reason} count={returned}");
+        }
+
+        // Every branch above that touched a widget issued SetWindowPos, and the
+        // shell's own raise/release moves the owner-attached windows even when
+        // this pass had nothing to do. A window inside that transaction has its
+        // acrylic backdrop sample frozen by DWM, which is the "capsules come
+        // back from Show Desktop dimmed and stay dimmed until hover" symptom —
+        // the same failure mode the bounds-transition settle point already
+        // repairs. Do it here, once per episode edge or per pass that moved a
+        // window, instead of on every 1.5 s watchdog tick.
+        if (restored > 0 || uncloaked > 0 || raised > 0 || returned > 0 || desktopLayerToggled)
+        {
+            NudgeBackdropAfterShowDesktopLayerChange(reason, desktopRaised);
         }
 
         if (restored > 0 || uncloaked > 0 || raised > 0)
@@ -267,4 +316,51 @@ public sealed partial class WidgetManager
             App.LogVerbose($"[ShowDesktop] Self-heal verified, nothing to restore reason={reason}");
         }
     }
+
+    /// <summary>
+    /// Rebuilds the DWM composition of every loaded widget window after a Show
+    /// Desktop layer change.
+    ///
+    /// The capsules come back from Show Desktop with a darker acrylic backdrop
+    /// and stay that way until a hover forces a frame. That is the same frozen
+    /// sample the bounds-transition settle point already repairs: DWM freezes
+    /// the backdrop sample of a window that is inside a move/size transaction,
+    /// and the shell's desktop raise and release move the windows that are
+    /// owner-attached to the desktop root exactly that way. The widget windows
+    /// are not resized here, so nothing else would ever invalidate them.
+    ///
+    /// The call is deliberately unconditional per transition and per pass that
+    /// moved a window: the nudge is a single no-z-order SetWindowPos per window,
+    /// and the alternative is leaving the sample frozen until the user's first
+    /// hover.
+    /// </summary>
+    private void NudgeBackdropAfterShowDesktopLayerChange(string reason, bool desktopRaised)
+    {
+        App.Log(
+            $"[ShowDesktop] Backdrop nudge reason={reason} desktopRaised={desktopRaised}");
+        RefreshBackdropsAfterDesktopLayerChange();
+
+        // The shell animates the desktop raise and the desktop release for well
+        // over a second, and every step of that animation moves the windows that
+        // are owner-attached to the desktop root again, which freezes the
+        // backdrop sample again. A single nudge at the edge would therefore be
+        // re-frozen before the animation ends, so the sample is invalidated once
+        // more after the animation has settled.
+        _ = Task.Run(async () =>
+        {
+            foreach (int delayMs in ShowDesktopBackdropNudgeFollowUpDelaysMs)
+            {
+                await Task.Delay(delayMs).ConfigureAwait(false);
+                RefreshBackdropsAfterDesktopLayerChange();
+            }
+        });
+    }
+
+    /// <summary>
+    /// Follow-up delays, measured from the desktop-layer edge, after which the
+    /// frozen backdrop sample is invalidated again. They sit past the shell's
+    /// own raise and release animations so the last word belongs to a settled
+    /// window rather than to an animation frame.
+    /// </summary>
+    private static readonly int[] ShowDesktopBackdropNudgeFollowUpDelaysMs = [350, 1100];
 }

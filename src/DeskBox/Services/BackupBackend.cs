@@ -36,12 +36,23 @@ internal sealed class BackupBackend(
         RefreshOptions();
     }
 
+    // The local snapshot chain (recursive enumeration, staging copies, JSON
+    // validation, zip + SHA256) and the cloud upload chain contain no
+    // ConfigureAwait(false); started from the UI thread they pinned every
+    // continuation to the dispatcher and froze it for seconds on large data
+    // directories. Offloading in this production adapter keeps BackupRuntime's
+    // scheduling semantics intact (the lane is still entered synchronously) and
+    // leaves test backends untouched.
     public Task<LocalBackupResult> CreateSnapshotAsync(bool force, CancellationToken cancellationToken) =>
-        local.CreateAutomaticSnapshotResultAsync(force, cancellationToken);
+        Task.Run(() => local.CreateAutomaticSnapshotResultAsync(force, cancellationToken), cancellationToken);
 
     public Task<string> ExportAsync(string destinationDirectory, CancellationToken cancellationToken) =>
-        local.ExportBackupAsync(destinationDirectory, cancellationToken);
+        Task.Run(() => local.ExportBackupAsync(destinationDirectory, cancellationToken), cancellationToken);
 
     public Task<CloudBackupRunResult> UploadAsync(bool scheduled, CancellationToken cancellationToken) =>
-        scheduled ? cloud.RunScheduledIfDueAsync(cancellationToken) : cloud.RunBackupNowAsync(cancellationToken);
+        Task.Run(
+            () => scheduled
+                ? cloud.RunScheduledIfDueAsync(cancellationToken)
+                : cloud.RunBackupNowAsync(cancellationToken),
+            cancellationToken);
 }

@@ -251,20 +251,19 @@ public sealed partial class TodoWidgetViewModel
         item.Item.Notes = normalizedNotes;
         item.UpdatedAt = DateTimeOffset.UtcNow;
         item.RefreshDetailProperties();
-        try
-        {
-            await SaveAsync();
-            return true;
-        }
-        catch
+        // SaveAsync reports failure instead of throwing (its other callers
+        // are fire-and-forget), so the rollback keys off its return value.
+        if (!await SaveAsync())
         {
             // Keep persistence transactional from the editor's point of view.
             // The source editor retains the draft and can safely retry.
             item.Item.Notes = previousNotes;
             item.UpdatedAt = previousUpdatedAt;
             item.RefreshDetailProperties();
-            throw;
+            return false;
         }
+
+        return true;
     }
 
     public async Task<TodoAttachmentViewModel?> AddAttachmentAsync(
@@ -377,11 +376,18 @@ public sealed partial class TodoWidgetViewModel
             // with the source occurrence (same FilePath, different Id). Only
             // delete it when no other item in this widget still references
             // the same path, otherwise the other side is left dangling.
+            // Retained tombstones count as references too: their attachment
+            // lists survive in the store, and an undo/merge restore would
+            // resurrect an item pointing at a file this path just deleted.
             bool stillReferenced = Items.Any(other =>
                 !ReferenceEquals(other, item) &&
                 other.Item.Attachments.Any(shared =>
                     shared is not null &&
-                    string.Equals(shared.FilePath, attachment.FilePath, StringComparison.OrdinalIgnoreCase)));
+                    string.Equals(shared.FilePath, attachment.FilePath, StringComparison.OrdinalIgnoreCase)))
+                || _tombstones.Any(tombstone =>
+                    tombstone.Attachments.Any(shared =>
+                        shared is not null &&
+                        string.Equals(shared.FilePath, attachment.FilePath, StringComparison.OrdinalIgnoreCase)));
             if (!stillReferenced)
             {
                 // Only files inside the managed attachment tree are eligible

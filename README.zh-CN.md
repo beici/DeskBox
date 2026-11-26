@@ -6,18 +6,32 @@
 
 > 目前暂不接受外部 PR 合并——欢迎通过 Issue / Discussion 提交 Bug、功能建议与技术讨论，详见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
-[![CI](https://github.com/Tianyu199509/DeskBox/actions/workflows/ci.yml/badge.svg)](https://github.com/Tianyu199509/DeskBox/actions/workflows/ci.yml)
-[![1.5.9 版本](https://img.shields.io/badge/release-1.5.9-2563EB.svg)](https://github.com/Tianyu199509/DeskBox/releases/tag/v1.5.9)
+[![CI](https://github.com/beici/DeskBox/actions/workflows/ci.yml/badge.svg)](https://github.com/beici/DeskBox/actions/workflows/ci.yml)
+[![1.5.9 版本](https://img.shields.io/badge/release-1.5.9-2563EB.svg)](https://github.com/beici/DeskBox/releases/tag/v1.5.9)
 [![Windows 10/11](https://img.shields.io/badge/Windows-10%2F11-0078D4.svg)](#环境要求)
 [![x64 and ARM64](https://img.shields.io/badge/architecture-x64%20%7C%20ARM64-5C2D91.svg)](#下载)
 [![License: GPL v3](https://img.shields.io/badge/license-GPLv3-blue.svg)](LICENSE)
-[![GitHub stars](https://img.shields.io/github/stars/Tianyu199509/DeskBox?style=flat&color=yellow)](https://github.com/Tianyu199509/DeskBox/stargazers)
-[![Downloads](https://img.shields.io/github/downloads/Tianyu199509/DeskBox/total?style=flat&color=brightgreen)](https://github.com/Tianyu199509/DeskBox/releases)
-<a href="https://hellogithub.com/repository/Tianyu199509/DeskBox" target="_blank"><img src="https://api.hellogithub.com/v1/widgets/recommend.svg?rid=f0cae3cb81f3496b9b6ead91194dc6f8&claim_uid=x4er8iQsXYT3aMN&theme=small" alt="Featured｜HelloGitHub" /></a>
+[![GitHub stars](https://img.shields.io/github/stars/beici/DeskBox?style=flat&color=yellow)](https://github.com/beici/DeskBox/stargazers)
+[![Downloads](https://img.shields.io/github/downloads/beici/DeskBox/total?style=flat&color=brightgreen)](https://github.com/beici/DeskBox/releases)
 
 ![DeskBox Windows 桌面整理工具，包含文件、待办、搜索、天气和音乐格子](docs/images/brand/readme-hero-1-3-7-dark-zh-cn.png)
 
 DeskBox 基于 C#、WinUI 3 和 Windows App SDK 构建，在原生 Windows 桌面上增加一层轻量格子，但不会替换资源管理器，也不会改变文件原本的使用方式。其以真实文件夹支撑的文件格子，使它成为 Stardock Fences 等工具的开源现代替代；时光、待办、随记、搜索、天气与音乐则是有用的附加能力，而非产品的核心承诺。你可以创建文件格子、映射已有文件夹、用时光格子保留日期与农历、记录待办与随记、搜索电脑内容、查看天气或控制当前音乐。格子既能保持展开，也能收起成胶囊，并可通过托盘或全局快捷键临时唤起。
+
+## 本分支相对上游的增强
+
+本仓库为 [Tianyu199509/DeskBox](https://github.com/Tianyu199509/DeskBox) 的增强分支，版本号沿用上游 **1.5.9**。以下项目以**上游 v1.5.9 标签**为对照，说明本地代码的新增与优化；上游原有的文件整理、随记、待办、天气和音乐等能力继续保留。
+
+| 类型 | 功能与变化 |
+| --- | --- |
+| 新增 | **番茄钟格子**：专注、短休息与长休息，开始/暂停/重置/跳过，轮次设置与提醒；浅深主题和高对比显示；隐藏时暂停高频视觉刷新，恢复后按真实时间同步。 |
+| 新增 | **截图与标注**：默认 `Ctrl+Alt+S`，支持区域、窗口、工作区和全屏选择；矩形、椭圆、线条、箭头、画笔、荧光笔、文字、马赛克、模糊与擦除；复制、PNG 保存、取色、撤销/重做及贴图。窗口表面捕获失败时回退到冻结屏幕裁剪。 |
+| 优化 | **胶囊与窗口层级**：修复原生激活或收起后标题/图标被相邻窗口阴影压暗、普通窗口意外置顶，以及背景短暂闪亮；恢复同类顺序时尊重第三方窗口和交互状态。 |
+| 优化 | **动画与大文件夹**：按显示时序调节动画帧率，减少重复布局和背景刷新；文件列表采用增量同步，按视口扩展渲染范围，降低滚动和频繁文件变更时的界面开销。 |
+| 优化 | **图像与组件体验**：缩略图磁盘缓存、背景和标题图标缓存更新；调整 Fluent 天气图标、截图选区与快捷键交互、番茄钟外观；减少隐藏组件的无效刷新。 |
+| 修复 | **数据与系统交互**：强化备份取消、恢复路径与设置持久化一致性，改进拖放/快捷方式/压缩文件处理、托盘菜单兼容，以及升级与卸载的路径边界检查。 |
+
+新增界面资源覆盖现有 13 种语言。更完整的改动及验证边界见[本分支发布说明](docs/releases/v1.5.9.md)；胶囊问题的复现、根因、代码位置和回归步骤见[排障手册](docs/quality/capsule-title-shadow-20261109.md)。
 
 ## 桌面上的 Mica 与 Acrylic
 
@@ -41,16 +55,16 @@ DeskBox 使用贴近 Windows 原生体验的材质，同时保留普通桌面文
 
 ## 下载
 
-DeskBox 1.5.9 已进入发版准备阶段。下方 [GitHub Releases](https://github.com/Tianyu199509/DeskBox/releases/tag/v1.5.9) 下载链接会在正式发布后生效。
+应用内更新器按维护者选择继续关注上游发布；本分支安装包请从本仓库 Releases 页面获取。
 
-- [DeskBox 1.5.9 x64 安装包](https://github.com/Tianyu199509/DeskBox/releases/download/v1.5.9/DeskBox_Setup_1.5.9_x64.exe)，推荐大多数 Intel 和 AMD 电脑使用。
-- [DeskBox 1.5.9 ARM64 安装包](https://github.com/Tianyu199509/DeskBox/releases/download/v1.5.9/DeskBox_Setup_1.5.9_arm64.exe)，推荐骁龙、Surface Pro X 等 Windows on ARM 电脑使用。
+本分支 **1.5.9 x64** 安装包发布在 [beici/DeskBox Releases](https://github.com/beici/DeskBox/releases/tag/v1.5.9)。
 
-两个安装包都是 Full Native AOT 构建，并内置对应架构的私有 Windows App Runtime 2.5.1，可离线安装，不需要另外下载 .NET 10 或 Windows App Runtime。
+- [x64 安装包（Intel / AMD 64 位电脑）](https://github.com/beici/DeskBox/releases/download/v1.5.9/DeskBox_Setup_1.5.9_x64.exe)
+- [SHA-256 校验文件](https://github.com/beici/DeskBox/releases/download/v1.5.9/DeskBox_Setup_1.5.9_x64.exe.sha256)
 
-每个安装包都提供同名的 `.sha256` 校验文件。代码签名已接入 SignPath：自生产证书签发后的首个发布版本起，安装包由 SignPath Foundation 签发；在此之前介意者请在运行前核对哈希。详见[代码签名策略](docs/code-signing.md)。
+安装包包含 Native AOT 程序及私有 Windows App Runtime，可离线安装。源码保留 ARM64 支持，本次分支发布仅提供 x64 安装包。本包未签名，上游的签名安排不适用于本分支；下载后可使用配套 SHA-256 文件核对完整性。
 
-> DeskBox 本体默认安装到当前用户目录。
+全新安装推荐 Program Files，也支持仅当前用户安装；升级沿用已有安装范围和位置。
 
 ## 核心功能
 
@@ -294,7 +308,7 @@ docs\releases               版本发布文案和测试清单
 
 ## 反馈与本地化
 
-DeskBox 目前由个人独立开发和维护。为了保持架构一致性与后续版权边界，现阶段暂不接受外部 Pull Request；欢迎通过 [GitHub Issues](https://github.com/Tianyu199509/DeskBox/issues) 提交问题、功能建议、翻译和 UI/UX 反馈。
+DeskBox 目前由个人独立开发和维护。为了保持架构一致性与后续版权边界，现阶段暂不接受外部 Pull Request；欢迎通过 [GitHub Issues](https://github.com/beici/DeskBox/issues) 提交问题、功能建议、翻译和 UI/UX 反馈。
 
 特别感谢 [@magisph](https://github.com/magisph) 提供巴西葡萄牙语本地化支持。
 
@@ -303,7 +317,7 @@ DeskBox 目前由个人独立开发和维护。为了保持架构一致性与后
 ## 作者与协议
 
 - 开发者：朱天雨
-- 项目地址：<https://github.com/Tianyu199509/DeskBox>
+- 项目地址：<https://github.com/beici/DeskBox>
 - 开源协议：[GPL-3.0-only](LICENSE)
 
 早期已按 MIT 协议发布的 DeskBox 版本继续保持原许可，协议变更不追溯历史版本。

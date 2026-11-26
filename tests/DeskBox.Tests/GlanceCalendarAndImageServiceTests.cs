@@ -818,7 +818,7 @@ public sealed class GlanceCalendarAndImageServiceTests : IDisposable
         RemoteImageFixture fixture = new("first.jpg", "https://images.test/first.jpg");
         using HttpClient httpClient = CreateOnlineClient(
             [fixture],
-            _ => CreateBytesResponse([1, 2, 3, 4]));
+            _ => CreateBytesResponse([0xFF, 0xD8, 0xFF, 0x04]));
         var service = new GlanceImageService(cacheDirectory, httpClient, () => true);
 
         IReadOnlyList<GlanceImageInfo> images = await service.RefreshOnlineImagesAsync();
@@ -827,7 +827,7 @@ public sealed class GlanceCalendarAndImageServiceTests : IDisposable
         Assert.True(File.Exists(image.LocalPath));
         string catalogPath = Path.Combine(cacheDirectory, "catalog.json");
         Assert.True(File.Exists(catalogPath));
-        Assert.Equal([1, 2, 3, 4], await File.ReadAllBytesAsync(image.LocalPath!));
+        Assert.Equal([0xFF, 0xD8, 0xFF, 0x04], await File.ReadAllBytesAsync(image.LocalPath!));
         Assert.Empty(Directory.EnumerateFiles(cacheDirectory, "*.tmp", SearchOption.AllDirectories));
         using (JsonDocument catalog = JsonDocument.Parse(await File.ReadAllTextAsync(catalogPath)))
         {
@@ -858,14 +858,14 @@ public sealed class GlanceCalendarAndImageServiceTests : IDisposable
             [first, second],
             request => request.RequestUri == new Uri(first.ImageUrl)
                 ? new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)
-                : CreateBytesResponse([9, 8, 7]));
+                : CreateBytesResponse([0xFF, 0xD8, 0xFF, 0x07]));
         var service = new GlanceImageService(cacheDirectory, httpClient, () => true);
 
         IReadOnlyList<GlanceImageInfo> images = await service.RefreshOnlineImagesAsync();
 
         GlanceImageInfo image = Assert.Single(images);
         Assert.Equal(second.ImageUrl, image.RemoteImageUrl);
-        Assert.Equal([9, 8, 7], await File.ReadAllBytesAsync(image.LocalPath!));
+        Assert.Equal([0xFF, 0xD8, 0xFF, 0x07], await File.ReadAllBytesAsync(image.LocalPath!));
         Assert.Empty(Directory.EnumerateFiles(cacheDirectory, "*.tmp", SearchOption.AllDirectories));
     }
 
@@ -907,7 +907,7 @@ public sealed class GlanceCalendarAndImageServiceTests : IDisposable
                 }));
             }
 
-            return Task.FromResult(CreateBytesResponse([4, 5, 6]));
+            return Task.FromResult(CreateBytesResponse([0xFF, 0xD8, 0xFF, 0x06]));
         }));
         var service = new GlanceImageService(cacheDirectory, httpClient, () => true);
 
@@ -978,7 +978,7 @@ public sealed class GlanceCalendarAndImageServiceTests : IDisposable
                 }));
             }
 
-            return Task.FromResult(CreateBytesResponse([7, 8, 9]));
+            return Task.FromResult(CreateBytesResponse([0xFF, 0xD8, 0xFF, 0x09]));
         }));
         var service = new GlanceImageService(cacheDirectory, httpClient, () => true);
 
@@ -1050,7 +1050,7 @@ public sealed class GlanceCalendarAndImageServiceTests : IDisposable
             }
 
             downloadRequests++;
-            return Task.FromResult(CreateBytesResponse([1, 2, 3]));
+            return Task.FromResult(CreateBytesResponse([0xFF, 0xD8, 0xFF, 0x03]));
         }));
         var service = new GlanceImageService(cacheDirectory, httpClient, () => true);
 
@@ -1070,7 +1070,7 @@ public sealed class GlanceCalendarAndImageServiceTests : IDisposable
         RemoteImageFixture fixture = new("cached.jpg", "https://images.test/cached.jpg");
         using (HttpClient populateClient = CreateOnlineClient(
                    [fixture],
-                   _ => CreateBytesResponse([5, 4, 3])))
+                   _ => CreateBytesResponse([0xFF, 0xD8, 0xFF, 0x33])))
         {
             var populateService = new GlanceImageService(cacheDirectory, populateClient, () => true);
             Assert.Single(await populateService.RefreshOnlineImagesAsync());
@@ -1083,7 +1083,7 @@ public sealed class GlanceCalendarAndImageServiceTests : IDisposable
         IReadOnlyList<GlanceImageInfo> images = await service.RefreshOnlineImagesAsync();
 
         GlanceImageInfo cached = Assert.Single(images);
-        Assert.Equal([5, 4, 3], await File.ReadAllBytesAsync(cached.LocalPath!));
+        Assert.Equal([0xFF, 0xD8, 0xFF, 0x33], await File.ReadAllBytesAsync(cached.LocalPath!));
     }
 
     [Fact]

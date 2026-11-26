@@ -1,4 +1,4 @@
-﻿using System.Collections.ObjectModel;
+using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Numerics;
 using DeskBox.Controls;
@@ -1518,6 +1518,13 @@ public sealed partial class FileSurfaceContent
     {
         if (e.Key == Windows.System.VirtualKey.Enter)
         {
+            // Enter confirms an IME candidate before it reaches us; committing here would
+            // rename the stack title to the raw composition buffer.
+            if (TextCompositionTracker.IsComposing(sender as TextBox))
+            {
+                return;
+            }
+
             e.Handled = true;
             App.Log("[DiagRename] KeyDown Enter");
             CommitStackPopoverTitleRename();

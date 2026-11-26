@@ -32,8 +32,19 @@ internal interface IHookHealthProbeTarget
     /// </summary>
     Task<bool> ProbeHookAliveAsync(int echoWaitMilliseconds);
 
-    /// <summary>Re-registers the hook. Always invoked on the UI dispatcher.</summary>
+    /// <summary>
+    /// Re-registers the hook. Always invoked on the UI dispatcher. Blocking
+    /// variant kept for callers that need synchronous completion.
+    /// </summary>
     void RecoverHook();
+
+    /// <summary>
+    /// Async twin of <see cref="RecoverHook"/>. The watchdog invokes this on
+    /// its UI-dispatcher recovery path: several implementations reach the
+    /// reserved-hook handshake, which blocks up to ~1.5 s on the synchronous
+    /// twin and would freeze the UI thread mid-recovery.
+    /// </summary>
+    Task RecoverHookAsync();
 }
 
 /// <summary>
@@ -390,7 +401,7 @@ internal sealed class HookHealthWatchdog : IDisposable
         // run the recovery inline on the watchdog thread.
         if (_dispatcherQueue is null)
         {
-            InvokeRecovery(target);
+            _ = InvokeRecoveryAsync(target);
             return;
         }
 
@@ -398,7 +409,7 @@ internal sealed class HookHealthWatchdog : IDisposable
         {
             if (!_disposed)
             {
-                InvokeRecovery(target);
+                _ = InvokeRecoveryAsync(target);
             }
         }))
         {
@@ -554,11 +565,11 @@ internal sealed class HookHealthWatchdog : IDisposable
         return interval;
     }
 
-    private void InvokeRecovery(IHookHealthProbeTarget target)
+    private async Task InvokeRecoveryAsync(IHookHealthProbeTarget target)
     {
         try
         {
-            target.RecoverHook();
+            await target.RecoverHookAsync();
         }
         catch (Exception ex)
         {

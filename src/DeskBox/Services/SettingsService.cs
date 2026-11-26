@@ -442,12 +442,24 @@ public const int DefaultSearchMaxResults = 100;
     /// rule-deletion decisions.
     /// </summary>
     private bool _widgetLayoutMerged = true;
+
+    // False only while LoadAsync is running (see the guard in
+    // SaveToFileOnlyAsync). Defaults to true so a service that never loads
+    // keeps saving as before.
+    private volatile bool _loadCompleted = true;
     // Set at load when the on-disk settings.json carries a schema version
     // from a newer build; the load-time log names the condition once, and
     // SaveToFileOnlyAsync reports every refused save through
     // LastPersistenceFailure / PersistenceFailed using the schema version it
     // captured in _loadedDiskSchemaVersion.
     private bool _settingsSchemaNewerThanBuild;
+
+    // Set at load when settings.json is still on disk but could not be read
+    // (a scanner, the indexer or a sync client held it past the loader's
+    // retries). The session runs on defaults, but those defaults must never be
+    // written back over a document this build never saw: that turned a
+    // momentary lock into a full profile reset.
+    private bool _settingsProfileUnreadable;
     private readonly object _lock = new();
 
     // The settings.json / widget-layout.json commit pair is protected by a
@@ -788,20 +800,100 @@ settings.FocusClickedWidgetOnRaise = false;
     }
 
     /// <summary>
+    /// Copies the settings document that was on disk when the load failed to a
+    /// sibling <c>settings.recovered-&lt;timestamp&gt;.json</c>. The recovery
+    /// profile is written back over <c>settings.json</c> on the next save, so
+    /// without this copy a transient load failure (a locked file, a failed
+    /// legacy migration) would silently replace a healthy profile with
+    /// defaults. Copy, not move: the retry path still needs the original name.
+    /// </summary>
+    private void PreserveSettingsFileBeforeDefaults()
+    {
+        try
+        {
+            if (!File.Exists(_settingsPath))
+            {
+                return;
+            }
+
+            string preservedPath = string.Create(
+                System.Globalization.CultureInfo.InvariantCulture,
+                $"{Path.Combine(Path.GetDirectoryName(_settingsPath)!, "settings.recovered")}-{DateTime.Now:yyyyMMdd-HHmmss}.json");
+            if (File.Exists(preservedPath))
+            {
+                return;
+            }
+
+            File.Copy(_settingsPath, preservedPath, overwrite: false);
+            App.Log(
+                $"[SettingsService] Preserved the pre-recovery settings file as '{preservedPath}'.");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            App.Log($"[SettingsService] Could not preserve the pre-recovery settings file: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// Loads the settings document, re-reading once when the profile exists but
+    /// could not be read. The resilient loader only retries for ~120 ms, while
+    /// a scanner or the indexer routinely holds settings.json for longer right
+    /// after boot. Falling straight through to a defaults session is far worse
+    /// than waiting once: this build never saw the document, so it must not
+    /// write over it (see <see cref="_settingsProfileUnreadable"/>).
+    /// </summary>
+    private async Task<ResilientJsonLoadResult<AppSettings>> LoadSettingsDocumentAsync()
+    {
+        ResilientJsonLoadResult<AppSettings> result = await ResilientJsonStore.LoadWithResultAsync(
+            _settingsPath,
+            DeserializeSettingsDocument,
+            () => new AppSettings(),
+            "SettingsService");
+        if (result.Source != ResilientJsonLoadSource.DefaultAfterFailure ||
+            !File.Exists(_settingsPath))
+        {
+            // Either the load succeeded, or the primary was quarantined / never
+            // existed — a second read cannot change that outcome.
+            return result;
+        }
+
+        App.Log(
+            "[SettingsService] settings.json exists but could not be read; retrying once " +
+            "before falling back to defaults.");
+        await Task.Delay(TimeSpan.FromMilliseconds(400));
+        return await ResilientJsonStore.LoadWithResultAsync(
+            _settingsPath,
+            DeserializeSettingsDocument,
+            () => new AppSettings(),
+            "SettingsService");
+    }
+
+    /// <summary>
     /// Load settings from disk. Creates default settings if file doesn't exist.
     /// </summary>
     public async Task LoadAsync()
     {
+        // Closes the write path for the duration of the load: _settings holds a
+        // freshly constructed AppSettings() until the document deserializes
+        // (and keeps it when the file is unreadable), so a saver that ran in
+        // this window would commit the empty default profile over the real
+        // file — stamped with the current schemaVersion, leaving the .bak as
+        // the only copy. Defaults to true so a service that never loads keeps
+        // its previous behaviour; only an in-flight load is protected.
+        _loadCompleted = false;
         try
         {
             await MigrateLegacySettingsIfNeededAsync();
 
-            ResilientJsonLoadResult<AppSettings> loadResult =
-                await ResilientJsonStore.LoadWithResultAsync(
-                    _settingsPath,
-                    DeserializeSettingsDocument,
-                    () => new AppSettings(),
-                    "SettingsService");
+            // R21-S8-01: read the raw schema version before the resilient loader
+            // runs — a document it cannot deserialize is moved aside, so reading
+            // afterwards would see no file and the "newer profile is read-only"
+            // invariant would collapse back to 0.
+            int? rawDiskSchemaVersion = File.Exists(_settingsPath)
+                ? TryReadRawSchemaVersion(_settingsPath)
+                : null;
+
+            ResilientJsonLoadResult<AppSettings> loadResult = await LoadSettingsDocumentAsync();
             bool loadedFromDisk = loadResult.Source is
                 ResilientJsonLoadSource.Primary or
                 ResilientJsonLoadSource.Backup;
@@ -818,9 +910,30 @@ settings.FocusClickedWidgetOnRaise = false;
             // schema than this build understands must stay read-only for the
             // whole session (see SaveToFileOnlyAsync); missing-file and
             // recovery-default profiles record 0 and stay writable.
+            // R21-S8-01: when the typed load fails (a newer build's document),
+            // the resilient loader substitutes defaults and the version above
+            // would collapse to 0, so the raw number read before the load keeps
+            // the newer-profile-is-read-only invariant reachable.
             Volatile.Write(
                 ref _loadedDiskSchemaVersion,
-                loadedFromDisk ? loadResult.Value.SchemaVersion : 0);
+                loadedFromDisk
+                    ? loadResult.Value.SchemaVersion
+                    : rawDiskSchemaVersion ?? 0);
+
+            // The document is still there and this build never read it. A
+            // defaults profile must not be persisted over it: the loader leaves
+            // an unreadable primary in place on purpose (its bytes may be newer
+            // than any backup), so the writer stays closed for this session and
+            // the next launch — without the lock — recovers the real profile.
+            // R12-A1-01: the same stance applies when the primary was
+            // unreadable but a backup answered the load. The backup's schema
+            // stamp describes the backup, not the file lying next to it, so
+            // this session cannot prove the profile is not newer than the
+            // build; writing would strip a newer file's unknown fields.
+            _settingsProfileUnreadable =
+                loadResult.PrimaryUnreadable ||
+                (loadResult.Source == ResilientJsonLoadSource.DefaultAfterFailure &&
+                 File.Exists(_settingsPath));
 
             lock (_lock)
             {
@@ -830,16 +943,25 @@ settings.FocusClickedWidgetOnRaise = false;
                 // unknown fields, so a save would strip them irreversibly
                 // (and the stripped file would never re-migrate). Same stance
                 // the widget-layout store takes via Layout.CanWrite.
-                _settingsSchemaNewerThanBuild = loadedFromDisk &&
-                    _settings.SchemaVersion > SettingsMigrationPipeline.CurrentSchemaVersion;
+                _settingsSchemaNewerThanBuild =
+                    _settings.SchemaVersion > SettingsMigrationPipeline.CurrentSchemaVersion ||
+                    rawDiskSchemaVersion > SettingsMigrationPipeline.CurrentSchemaVersion;
                 if (_settingsSchemaNewerThanBuild)
                 {
                     App.Log(
-                        $"[SettingsService] settings.json schema {_settings.SchemaVersion} is newer " +
+                        $"[SettingsService] settings.json schema " +
+                        $"{Math.Max(_settings.SchemaVersion, rawDiskSchemaVersion ?? 0)} is newer " +
                         $"than this build ({SettingsMigrationPipeline.CurrentSchemaVersion}); " +
                         "this session's changes cannot persist");
                 }
             }
+
+            // The in-memory graph now holds the loaded document (or the
+            // documented recovery defaults), so a commit is no longer the
+            // placeholder the load started with. Migrations below run under
+            // _lock, which the save path also takes, so reopening the write
+            // path here cannot interleave with a half-migrated graph.
+            _loadCompleted = true;
 
             bool changed;
             lock (_lock)
@@ -968,7 +1090,7 @@ settings.FocusClickedWidgetOnRaise = false;
                 changed = true;
             }
 
-            if (changed)
+            if (changed && !_settingsProfileUnreadable)
             {
                 await SaveToFileOnlyAsync();
             }
@@ -976,8 +1098,23 @@ settings.FocusClickedWidgetOnRaise = false;
         catch (Exception ex)
         {
             App.Log($"[SettingsService] Failed to load settings: {ex}");
+            // R19-S8-01: ResilientJsonStore already moves a document it could
+            // not deserialize aside, but failures raised outside it (legacy
+            // migration, layout/history adoption) leave a perfectly valid
+            // settings.json on disk that the recovery profile is about to
+            // overwrite on the next save. Keep a copy of the bytes that were
+            // actually there before any default profile can be persisted.
+            PreserveSettingsFileBeforeDefaults();
             LastLoadRecoveryState = SettingsLoadRecoveryState.DefaultsAfterFailure;
-            Volatile.Write(ref _loadedDiskSchemaVersion, 0);
+            // R21-V7-03: a recovery profile must never overwrite a document
+            // written by a newer build. Clearing the recorded version here used
+            // to drop that guard for the rest of the session, so keep it while
+            // it is still ahead of this build.
+            if (Volatile.Read(ref _loadedDiskSchemaVersion) <=
+                SettingsMigrationPipeline.CurrentSchemaVersion)
+            {
+                Volatile.Write(ref _loadedDiskSchemaVersion, 0);
+            }
             lock (_lock) _settings = new AppSettings();
             ApplyDefaultPreferences(_settings);
             // DEF-075 (residual): a recovery-default profile already contains
@@ -1013,6 +1150,8 @@ settings.FocusClickedWidgetOnRaise = false;
                     layoutEx.Message);
             }
         }
+
+        _loadCompleted = true;
     }
 
     /// <summary>
@@ -1025,9 +1164,123 @@ settings.FocusClickedWidgetOnRaise = false;
     /// are untouched, and a newly constructed <c>AppSettings()</c> keeps its
     /// current default version.
     /// </summary>
-    private static AppSettings DeserializeSettingsDocument(string json)
+    /// <summary>
+    /// Reads only the top-level <c>schemaVersion</c> from a settings document
+    /// (R21-S8-01). The typed load can fail — a newer build writes fields this
+    /// build's model cannot bind — and in that case the resilient loader hands
+    /// back defaults, so the read-only "never overwrite a newer profile"
+    /// invariant used to be unreachable and the old build wrote defaults over
+    /// the newer file. Reading the number straight from the raw JSON keeps the
+    /// invariant alive without touching the frozen serializer inventory.
+    /// </summary>
+    private const int RawSchemaVersionProbeBytes = 64 * 1024;
+
+    private static int? TryReadRawSchemaVersion(string path)
     {
-        AppSettings? settings = JsonSerializer.Deserialize(
+        try
+        {
+            using var stream = new FileStream(
+                path,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete,
+                bufferSize: 4096,
+                FileOptions.SequentialScan);
+
+            int probeLength = (int)Math.Min(stream.Length, RawSchemaVersionProbeBytes);
+            byte[] probe = new byte[probeLength];
+            int filled = 0;
+            while (filled < probeLength)
+            {
+                int read = stream.Read(probe, filled, probeLength - filled);
+                if (read <= 0)
+                {
+                    break;
+                }
+
+                filled += read;
+            }
+
+            if (filled < probeLength)
+            {
+                Array.Resize(ref probe, filled);
+            }
+
+            int? version;
+            try
+            {
+                version = ReadSchemaVersionToken(probe);
+            }
+            catch (JsonException)
+            {
+                // A window that ends mid-token is a truncation artefact, not a
+                // corrupt profile: the bounded read is allowed to stop in the
+                // middle of a string or number. Treat it as "not found here"
+                // and let the whole-document fallback below answer instead of
+                // letting this throw reach the outer catch and quietly turn
+                // the version into "unknown".
+                version = null;
+            }
+
+            if (version is not null || stream.Length <= probe.Length)
+            {
+                return version;
+            }
+
+            // The property sits past the probe window. Only then pay for the
+            // whole document: this gate runs on every save, and materializing a
+            // multi-megabyte settings file to read one number was the hot path
+            // (R18-Q2-03).
+            return ReadSchemaVersionToken(File.ReadAllBytes(path));
+        }
+        catch (Exception ex)
+        {
+            App.Log($"[SettingsService] Could not read the raw schema version: {ex.Message}");
+        }
+
+        return null;
+    }
+
+    private static int? ReadSchemaVersionToken(byte[] utf8Json)
+    {
+        var reader = new Utf8JsonReader(
+            utf8Json,
+            new JsonReaderOptions
+            {
+                CommentHandling = JsonCommentHandling.Skip,
+                AllowTrailingCommas = true
+            });
+
+        int depth = 0;
+        while (reader.Read())
+        {
+            switch (reader.TokenType)
+            {
+                case JsonTokenType.StartObject:
+                    depth++;
+                    break;
+                case JsonTokenType.EndObject:
+                    depth--;
+                    break;
+                case JsonTokenType.PropertyName
+                    when depth == 1 && reader.ValueTextEquals("schemaVersion"):
+                    if (!reader.Read())
+                    {
+                        return null;
+                    }
+
+                    return reader.TokenType == JsonTokenType.Number &&
+                        reader.TryGetInt32(out int rawVersion)
+                            ? rawVersion
+                            : null;
+            }
+        }
+
+        return null;
+    }
+
+    private static AppSettings DeserializeSettingsDocument(string json)
+    {        AppSettings? settings = JsonSerializer.Deserialize(
             json,
             SettingsJsonContext.Default.AppSettings) ??
             throw new InvalidDataException("DeskBox settings JSON is empty.");
@@ -1067,11 +1320,34 @@ settings.FocusClickedWidgetOnRaise = false;
         try
         {
             var json = await File.ReadAllTextAsync(legacyPath);
-            await File.WriteAllTextAsync(_settingsPath, json);
+            // Write through a temporary and rename, so a crash midway can
+            // never leave a half-written settings.json behind; the legacy
+            // source stays intact until the rename commits.
+            string temporary = $"{_settingsPath}.{Guid.NewGuid():N}.tmp";
+            try
+            {
+                await File.WriteAllTextAsync(temporary, json);
+                File.Move(temporary, _settingsPath);
+            }
+            finally
+            {
+                try
+                {
+                    if (File.Exists(temporary))
+                    {
+                        File.Delete(temporary);
+                    }
+                }
+                catch (IOException)
+                {
+                    // Best-effort cleanup only: the temporary file is a staging
+                    // copy, and the caller already reported the save outcome.
+                }
+            }
         }
         catch (Exception ex)
         {
-            System.Diagnostics.Debug.WriteLine($"[SettingsService] Failed to migrate legacy settings: {ex.Message}");
+            App.Log($"[SettingsService] Failed to migrate legacy settings: {ex.Message}");
         }
     }
 
@@ -1122,6 +1398,59 @@ settings.FocusClickedWidgetOnRaise = false;
         return SaveCheckedAsync(notifySubscribers);
     }
 
+    /// <summary>
+    /// Reports a refused write through <see cref="LastPersistenceFailure"/> and
+    /// <see cref="PersistenceFailed"/>, then returns false — the same "nothing
+    /// persisted" contract every caller of <see cref="SaveToFileOnlyAsync"/>
+    /// already handles.
+    /// </summary>
+    private bool RefuseSave(string reason)
+    {
+        App.Log($"[SettingsService] Save refused: {reason}");
+        var failure = new SettingsPersistenceFailure("save", reason, DateTimeOffset.UtcNow);
+        LastPersistenceFailure = failure;
+        try
+        {
+            PersistenceFailed?.Invoke(failure);
+        }
+        catch (Exception notificationException)
+        {
+            App.Log(
+                $"[SettingsService] Persistence failure observer threw: " +
+                notificationException);
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Reads the schemaVersion stamp currently on disk, or 0 when the file is
+    /// missing or unparsable. Deliberately local: the settings save path must
+    /// not reach into the sync store, and corruption recovery — not the schema
+    /// gate — owns an unreadable profile.
+    /// </summary>
+    private static async Task<int> ReadOnDiskSchemaVersionAsync(string storePath)
+    {
+        if (!File.Exists(storePath))
+        {
+            return 0;
+        }
+
+        try
+        {
+            string json = await File.ReadAllTextAsync(storePath);
+            using var document = JsonDocument.Parse(json);
+            return document.RootElement.TryGetProperty("schemaVersion", out JsonElement element) &&
+                   element.TryGetInt32(out int version)
+                ? version
+                : 0;
+        }
+        catch
+        {
+            return 0;
+        }
+    }
+
     private async Task<bool> SaveToFileOnlyAsync()
     {
         await FileWriteLock.WaitAsync();
@@ -1134,29 +1463,39 @@ settings.FocusClickedWidgetOnRaise = false;
             // mutations made this session cannot persist anywhere, so the
             // save reports failure (and keeps the on-disk profile) instead
             // of a false success that silently discards the changes.
-            int loadedSchemaVersion = Volatile.Read(ref _loadedDiskSchemaVersion);
+            // R12-A1-01: the cached stamp only describes what THIS instance
+            // loaded. A sync client or a second instance can replace the file
+            // after that load, so re-read the stamp at write time — the same
+            // stance the sync state store takes when it saves. A missing or
+            // unparsable file yields 0 and falls through to the normal save
+            // path; corruption recovery owns that case, not the schema gate.
+            int loadedSchemaVersion = Math.Max(
+                Volatile.Read(ref _loadedDiskSchemaVersion),
+                await ReadOnDiskSchemaVersionAsync(_settingsPath));
             if (loadedSchemaVersion > SettingsMigrationPipeline.CurrentSchemaVersion)
             {
-                string settingsFailureReason =
+                return RefuseSave(
                     $"settings.json schema {loadedSchemaVersion} is newer " +
-                    "than this build understands; settings changes cannot persist";
-                App.Log($"[SettingsService] Save refused: {settingsFailureReason}");
-                var readOnlyFailure = new SettingsPersistenceFailure(
-                    "save",
-                    settingsFailureReason,
-                    DateTimeOffset.UtcNow);
-                LastPersistenceFailure = readOnlyFailure;
-                try
-                {
-                    PersistenceFailed?.Invoke(readOnlyFailure);
-                }
-                catch (Exception notificationException)
-                {
-                    App.Log(
-                        $"[SettingsService] Persistence failure observer threw: " +
-                        notificationException);
-                }
-                return false;
+                    "than this build understands; settings changes cannot persist");
+            }
+
+            if (!_loadCompleted)
+            {
+                // R14-D2-01: the layout side guards this same window with
+                // _widgetLayoutMerged; the settings commit had no equivalent,
+                // so a startup writer would have replaced the profile with the
+                // empty default graph the load holds before it deserializes.
+                return RefuseSave(
+                    "settings load has not completed; refusing to commit the default profile");
+            }
+
+            if (_settingsProfileUnreadable)
+            {
+                // The document survived the load untouched; a defaults profile
+                // replacing it would turn one locked read into a full reset.
+                return RefuseSave(
+                    "settings.json could not be read at startup; refusing to replace it " +
+                    "with the default profile");
             }
 
             // Layout first when the device store is authoritative: it owns the
@@ -1357,7 +1696,10 @@ settings.FocusClickedWidgetOnRaise = false;
             }
         }
 
-        stream.Flush();
+        // R21-S7-03: a plain Flush() only pushes to the OS cache; a power loss
+        // could leave a zero-length settings.json. WidgetLayoutStore already
+        // flushes to disk - do the same here.
+        stream.Flush(flushToDisk: true);
     });
 
     /// <summary>
@@ -1382,7 +1724,8 @@ settings.FocusClickedWidgetOnRaise = false;
                 WidgetLayoutJsonContext.Default.WidgetLayoutDocument);
         }
 
-        stream.Flush();
+        // R21-S7-03: same flush-to-disk requirement as the settings writer.
+        stream.Flush(flushToDisk: true);
     });
 
     /// <summary>
@@ -1399,6 +1742,7 @@ settings.FocusClickedWidgetOnRaise = false;
         }
 
         CancellationTokenSource debounceCts;
+        CancellationToken token;
         long generation;
         lock (_debounceLock)
         {
@@ -1414,10 +1758,12 @@ settings.FocusClickedWidgetOnRaise = false;
             debounceCts = new CancellationTokenSource();
             _debounceCts = debounceCts;
             generation = ++_debounceGeneration;
+            // Capture the token while the lock is still held: a concurrent call
+            // cancels and disposes this source, and reading Token afterwards would
+            // throw ObjectDisposedException out of the public API on the caller's thread.
+            token = debounceCts.Token;
             Volatile.Write(ref _hasPendingSave, 1);
         }
-
-        CancellationToken token = debounceCts.Token;
 
         Task.Run(async () =>
         {
@@ -1431,6 +1777,12 @@ settings.FocusClickedWidgetOnRaise = false;
                 }
             }
             catch (TaskCanceledException) { }
+            catch (ObjectDisposedException)
+            {
+                // A concurrent SaveDebounced replaced and disposed this source between
+                // the token capture above and the delay registration; the newer call
+                // owns the pending save, so this superseded one just stops here.
+            }
             finally
             {
                 lock (_debounceLock)
@@ -2752,6 +3104,10 @@ settings.FocusClickedWidgetOnRaise = false;
             settings.WidgetGroupsEnabled = true;
             changed = true;
         }
+
+        // R20-S8-01 / V2-02: the null-element filter lives in
+        // WidgetGroupSettings.Normalize (the single ownership point for both the
+        // settings document and widget-layout.json), so no duplicate guard here.
 
         int removedProductivityWidgets = settings.Widgets.RemoveAll(widget => widget.WidgetKind == WidgetKind.Productivity);
         if (removedProductivityWidgets > 0)

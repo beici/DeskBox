@@ -109,7 +109,7 @@ public sealed partial class DesktopOrganizationWindow : Window
             _hWnd,
             "desktop-organization-shown");
         Activate();
-        _ = Win32Helper.SetForegroundWindow(_hWnd);
+        _ = Win32Helper.TrySetForegroundWindow(_hWnd, "desktop-organization-show");
     }
 
     public void CloseForShutdown()

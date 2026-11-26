@@ -266,6 +266,23 @@ public partial class WidgetViewModel
                 }
             }
         }
+        catch (Exception ex)
+        {
+            // R01-S6-05: a throw out of the upsert loop used to skip the
+            // sort-mode restore below, so a failed import pinned the widget to
+            // Manual sort forever. Revert the config here; the batch-scope
+            // finalization in `finally` then persists the restored mode.
+            if (originalSortMode.HasValue)
+            {
+                Config.SortMode = originalSortMode.Value;
+                Config.SortDescending = originalSortDescending;
+                SortItems();
+                OnPropertyChanged(nameof(SortModeLabel));
+            }
+
+            App.Log($"[WidgetViewModel] Import batch failed, sort mode restored: {ex}");
+            throw;
+        }
         finally
         {
             upsertStopwatch.Stop();
@@ -350,23 +367,43 @@ public partial class WidgetViewModel
         int insertedCount = 0;
         var importedDestinationPaths = new List<string>();
         int nextManualIndex = Math.Max(0, preferredManualIndex);
-        using (EnterItemMutationScope())
+        try
         {
-            foreach (string path in paths)
+            using (EnterItemMutationScope())
             {
-                if (!File.Exists(path) && !Directory.Exists(path))
+                foreach (string path in paths)
                 {
-                    continue;
-                }
+                    if (!File.Exists(path) && !Directory.Exists(path))
+                    {
+                        continue;
+                    }
 
-                RecordFileAddedAt(path, DateTimeOffset.Now);
-                if (await UpsertFolderItemAsync(path, nextManualIndex))
-                {
-                    insertedCount++;
-                    nextManualIndex++;
-                    importedDestinationPaths.Add(path);
+                    RecordFileAddedAt(path, DateTimeOffset.Now);
+                    if (await UpsertFolderItemAsync(path, nextManualIndex))
+                    {
+                        insertedCount++;
+                        nextManualIndex++;
+                        importedDestinationPaths.Add(path);
+                    }
                 }
             }
+        }
+        catch (Exception ex)
+        {
+            // R01-S6-05: the same failure mode as the import batch above — a
+            // throw out of the upsert loop skipped the restore below and left
+            // the widget pinned to Manual sort.
+            if (originalSortMode.HasValue)
+            {
+                Config.SortMode = originalSortMode.Value;
+                Config.SortDescending = originalSortDescending;
+                SortItems();
+                OnPropertyChanged(nameof(SortModeLabel));
+            }
+
+            App.Log(
+                $"[WidgetViewModel] Manual insertion batch failed, sort mode restored: {ex}");
+            throw;
         }
 
         if (insertedCount > 0 &&
@@ -539,7 +576,14 @@ public partial class WidgetViewModel
             // the view and return the count — the surface turns it into the
             // same moved-N/none-moved feedback the retired legacy bridge's
             // silent partial return used to produce.
+            // R21-S1-01: only reconcile items whose move is confirmed on disk.
+            // The receipt set the exception carries is the shell's bookkeeping,
+            // not proof that the entry left the source; removing a still-present
+            // item desynchronizes the surface from the folder.
             var canceledMovedPaths = ex.CompletedResults
+                .Where(result => FileService.IsCompletedShellMove(
+                    result.SourcePath,
+                    result.DestinationPath))
                 .Select(result => result.SourcePath)
                 .ToHashSet(StringComparer.OrdinalIgnoreCase);
             foreach (var item in targets.Where(item => canceledMovedPaths.Contains(item.Path)))
@@ -893,6 +937,10 @@ public partial class WidgetViewModel
             }
 
             NormalizeSortOrder();
+            // Deletion changes the persisted manual-order snapshot too (the
+            // same sync the single-item rename path performs); without it a
+            // reload resurrects deleted entries from Config.Items.
+            PersistManualOrderSnapshotIfChanged();
             RemoveStackMemberOverridePaths(
                 targets
                     .Where(item => successfulPaths.Contains(Path.GetFullPath(item.Path)))
@@ -939,6 +987,9 @@ public partial class WidgetViewModel
         }
 
         NormalizeSortOrder();
+        // Mirror the shell branch: the manual-order snapshot must drop the
+        // deleted entries or a reload resurrects them from Config.Items.
+        PersistManualOrderSnapshotIfChanged();
         RemoveStackMemberOverridePaths(
             targets
                 .Where(item => successfulPaths.Contains(Path.GetFullPath(item.Path)))

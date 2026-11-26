@@ -138,6 +138,12 @@ public sealed class DesktopDoubleClickActivationService : IDisposable, IHookHeal
 
     void IHookHealthProbeTarget.RecoverHook() => RefreshRegistration();
 
+    // Async twin for the watchdog's UI-dispatcher recovery path: the hook
+    // handshake blocks up to 1.5 s synchronously (DEF-087), which would
+    // freeze the UI thread during recovery.
+    async Task IHookHealthProbeTarget.RecoverHookAsync()
+        => await RefreshRegistrationAsync().ConfigureAwait(true);
+
     public bool TrySetEnabled(bool enabled, out int errorCode)
     {
         errorCode = 0;
@@ -326,7 +332,16 @@ public sealed class DesktopDoubleClickActivationService : IDisposable, IHookHeal
         }
 
         thread.Start();
-        if (!await ready.Task.WaitAsync(TimeSpan.FromMilliseconds(StartupTimeoutMilliseconds)).ConfigureAwait(false))
+        try
+        {
+            // WaitAsync(TimeSpan) throws on timeout instead of returning
+            // false, so the timeout branch below is only reachable when the
+            // hook thread actually completes with a negative result.
+            await ready.Task
+                .WaitAsync(TimeSpan.FromMilliseconds(StartupTimeoutMilliseconds))
+                .ConfigureAwait(false);
+        }
+        catch (TimeoutException)
         {
             LastErrorCode = 1460;
             Stop();

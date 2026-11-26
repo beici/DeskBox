@@ -44,6 +44,7 @@ public sealed partial class FileSurfaceContent
         }
 
         Canvas.SetZIndex(editor, 40);
+        TextCompositionTracker.Attach(editor);
         editor.KeyDown += StackPopoverItemRenameEditor_KeyDown;
         editor.LostFocus += StackPopoverItemRenameEditor_LostFocus;
         AutomationProperties.SetName(editor, T("Common.Rename"));
@@ -276,6 +277,11 @@ public sealed partial class FileSurfaceContent
     {
         if (e.Key == Windows.System.VirtualKey.Enter)
         {
+            if (TextCompositionTracker.IsComposing(sender as TextBox))
+            {
+                return;
+            }
+
             e.Handled = true;
             await CommitStackPopoverItemRenameAsync();
         }

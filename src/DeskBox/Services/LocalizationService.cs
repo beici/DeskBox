@@ -1,4 +1,4 @@
-﻿using System.Globalization;
+using System.Globalization;
 using System.Reflection;
 using Microsoft.Win32;
 using System.Text.Json;
@@ -321,19 +321,22 @@ public sealed class LocalizationService
         return ResolveSystemLanguage();
     }
 
-    private static Dictionary<string, string>? _zhCn;
-    private static Dictionary<string, string>? _zhTw;
-    private static Dictionary<string, string>? _enUs;
-    private static Dictionary<string, string>? _jaJp;
-    private static Dictionary<string, string>? _deDe;
-    private static Dictionary<string, string>? _ptBr;
-    private static Dictionary<string, string>? _hiIn;
-    private static Dictionary<string, string>? _esEs;
-    private static Dictionary<string, string>? _frFr;
-    private static Dictionary<string, string>? _arSa;
-    private static Dictionary<string, string>? _bnBd;
-    private static Dictionary<string, string>? _ruRu;
-    private static Dictionary<string, string>? _koKr;
+    // Volatile: the fast-path getters read these outside s_loadLock; without
+    // volatile publication a reader could observe the reference before the
+    // dictionary's contents are visible (populated under the lock).
+    private static volatile Dictionary<string, string>? _zhCn;
+    private static volatile Dictionary<string, string>? _zhTw;
+    private static volatile Dictionary<string, string>? _enUs;
+    private static volatile Dictionary<string, string>? _jaJp;
+    private static volatile Dictionary<string, string>? _deDe;
+    private static volatile Dictionary<string, string>? _ptBr;
+    private static volatile Dictionary<string, string>? _hiIn;
+    private static volatile Dictionary<string, string>? _esEs;
+    private static volatile Dictionary<string, string>? _frFr;
+    private static volatile Dictionary<string, string>? _arSa;
+    private static volatile Dictionary<string, string>? _bnBd;
+    private static volatile Dictionary<string, string>? _ruRu;
+    private static volatile Dictionary<string, string>? _koKr;
     private static readonly object s_loadLock = new();
 
     private static Dictionary<string, string> ZhCn

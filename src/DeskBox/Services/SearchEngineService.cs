@@ -580,6 +580,14 @@ public sealed class SearchEngineService : IDisposable
 
             foreach (TodoItem item in data.Items)
             {
+                // Tombstoned todos stay in todo.json (undo window, capped at
+                // 500 entries); without this guard they resurface as ghost
+                // hits. The QuickCapture loop below applies the same filter.
+                if (item.IsDeleted)
+                {
+                    continue;
+                }
+
                 cancellationToken.ThrowIfCancellationRequested();
                 documents.Add(new DeskBoxSearchDocument(
                     SearchResultKind.Todo,

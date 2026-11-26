@@ -55,6 +55,12 @@ public sealed partial class FileSurfaceContent :
     private long _lastDoubleTapTick;
     private const double SlowClickRenameGraceMs = 150;
     private bool _isSurfaceReorderDragActive;
+    // R21-S4-02: switching to Manual at drag start persists immediately, so a
+    // cancelled drag used to leave auto-sort disabled forever. Remember the
+    // mode the gesture replaced and put it back when nothing was moved.
+    private WidgetSortMode? _surfaceReorderPreviousSortMode;
+    private bool _surfaceReorderPreviousSortDescending;
+    private bool _surfaceReorderMovedItems;
     private string[] _surfaceReorderPaths = [];
     private string? _surfaceReorderStackKey;
     private int _surfaceReorderInsertionIndex = -1;
@@ -471,7 +477,10 @@ public sealed partial class FileSurfaceContent :
         //
         // Selection, however, is an interaction-scoped state: leaving DeskBox
         // (another app or the desktop takes the foreground) ends the selection
-        // gesture, so stale highlights do not survive a round trip.
+        // gesture, so stale highlights do not survive a round trip. That
+        // includes a below-threshold marquee press, whose missing capture
+        // means no pointer event will ever arrive to clear it.
+        AbandonPendingBoxSelectionPress();
         ClearItemSelectionIfInteractionIdle();
     }
 
@@ -656,7 +665,6 @@ public sealed partial class FileSurfaceContent :
 
     private void OnLoaded(object sender, RoutedEventArgs e)
     {
-        HideInactiveScrollBars();
         ApplySelectionRectangleAppearance();
         UpdateEmptyState();
     }
@@ -665,7 +673,6 @@ public sealed partial class FileSurfaceContent :
     {
         StopFolderNavigationVisuals();
         CloseStackPopover(releaseImmediately: true);
-        StopScrollBarHideTimer();
         ResetStackInteractionVisuals();
         PersistSurfaceReorder();
         ResetDragPayloadCache();
@@ -1150,14 +1157,17 @@ public sealed partial class FileSurfaceContent :
         WidgetItem item,
         Func<FrameworkElement, Windows.Foundation.Point> getPosition)
     {
-        if (Win32Helper.GetCursorPos(out Win32Helper.POINT contextPoint))
-        {
-            _lastItemContextScreenPoint = (contextPoint.X, contextPoint.Y);
-        }
-        else
-        {
-            _lastItemContextScreenPoint = null;
-        }
+        // Anchor the native menu at the gesture, not at the shared mouse cursor: a
+        // touch or pen long-press never moves the cursor, so GetCursorPos would pin
+        // the Shell menu to wherever the mouse was last seen.
+        FrameworkElement placementTarget =
+            sender as FrameworkElement ?? Root;
+        Windows.Foundation.Point menuPosition = getPosition(placementTarget);
+        _lastItemContextScreenPoint =
+            TryGetElementScreenPoint(placementTarget, menuPosition) ??
+            (Win32Helper.GetCursorPos(out Win32Helper.POINT contextPoint)
+                ? (contextPoint.X, contextPoint.Y)
+                : null);
 
         ListViewBase activeView = GetActiveItemsView();
         if (!activeView.SelectedItems.Contains(item))
@@ -1221,9 +1231,7 @@ public sealed partial class FileSurfaceContent :
             // against this surface's Root (in the widget window's tree)
             // produces a cross-tree point that lands the menu far from the
             // clicked icon.
-            FrameworkElement placementTarget =
-                sender as FrameworkElement ?? Root;
-            flyout.ShowAt(placementTarget, getPosition(placementTarget));
+            flyout.ShowAt(placementTarget, menuPosition);
         }
         catch
         {
@@ -2045,6 +2053,7 @@ public sealed partial class FileSurfaceContent :
         }
 
         PositionItemRenameTextBox(target, contentHost);
+        TextCompositionTracker.Attach(ItemRenameTextBox);
         ItemRenameTextBox.Visibility = Visibility.Visible;
         ItemRenameTextBox.IsHitTestVisible = true;
         _itemRenameOpenedAtTick = Environment.TickCount64;
@@ -2065,11 +2074,25 @@ public sealed partial class FileSurfaceContent :
     {
         if (e.Key == VirtualKey.Enter)
         {
+            if (TextCompositionTracker.IsComposing(ItemRenameTextBox))
+            {
+                // The Enter confirms an IME candidate; committing now would save the
+                // raw pinyin/romaji buffer as the file name.
+                return;
+            }
+
             e.Handled = true;
             await CommitItemRenameAsync();
         }
         else if (e.Key == VirtualKey.Escape)
         {
+            if (TextCompositionTracker.IsComposing(ItemRenameTextBox))
+            {
+                // Escape closes the IME candidate window; cancelling the rename here
+                // would discard the name the user is still composing.
+                return;
+            }
+
             e.Handled = true;
             CancelItemRename();
         }
@@ -3184,7 +3207,7 @@ public sealed partial class FileSurfaceContent :
         // spend seconds materializing a large payload before paths are
         // available; that preparation time is part of the import operation.
         NoteImportStartedForProtocol("routed");
-        BeginTrackedImport();
+        CancellationTokenSource importSession = BeginTrackedImport();
         try
         {
             using DroppedFileBatch batch = await GetSurfaceDropFilesAsync(e.DataView);
@@ -3365,11 +3388,9 @@ public sealed partial class FileSurfaceContent :
         finally
         {
             // Empty/unsupported payloads return before ImportDroppedFilesAsync
-            // owns completion. Never leave their preparation session busy.
-            if (_activeImportCancellation is not null)
-            {
-                CancelAndResetTrackedImport();
-            }
+            // owns completion. Never leave their preparation session busy, and
+            // never tear down an import that replaced this one mid-flight.
+            CancelAndResetTrackedImport(importSession);
             ApplyDropVisual(FileDropVisualState.None);
             ResetExternalDropPreview();
             ResetDragPayloadCache();
@@ -4469,14 +4490,24 @@ public sealed partial class FileSurfaceContent :
             // the retired legacy bridge returned exactly this completed set
             // and its callers reported it as a short success.
             await CompleteTrackedImportAsync(ImportCompletionState.Canceled);
-            importedItemCount += ex.CompletedResults.Count;
-            if (moveWhenMapped == true)
+
+            // R21-S1-01: the exception carries the shell's receipt set, which is
+            // not a guarantee that every entry landed. Count and report only the
+            // entries confirmed on disk; otherwise a cancelled transfer inflates
+            // the "moved N" feedback.
+            // R21-V6-05: a cancelled copy keeps its sources, so the move rule
+            // would discard every copy that did land.
+            bool movedSource = moveWhenMapped == true;
+            var confirmedResults = ex.CompletedResults
+                .Where(result => FileService.IsCompletedShellTransfer(
+                    result.SourcePath,
+                    result.DestinationPath,
+                    movedSource))
+                .ToArray();
+            importedItemCount += confirmedResults.Length;
+            if (movedSource)
             {
-                movedSourcePaths.AddRange(ex.CompletedResults
-                    .Where(result =>
-                        !File.Exists(result.SourcePath) &&
-                        !Directory.Exists(result.SourcePath))
-                    .Select(result => result.SourcePath));
+                movedSourcePaths.AddRange(confirmedResults.Select(result => result.SourcePath));
             }
 
             return movedSourcePaths;
@@ -4898,6 +4929,12 @@ public sealed partial class FileSurfaceContent :
             }
             else if (ViewModel.Config.SortMode != WidgetSortMode.Manual)
             {
+                if (_surfaceReorderPreviousSortMode is null)
+                {
+                    _surfaceReorderPreviousSortMode = ViewModel.Config.SortMode;
+                    _surfaceReorderPreviousSortDescending = ViewModel.Config.SortDescending;
+                }
+
                 ViewModel.SetSortMode(WidgetSortMode.Manual);
             }
 
@@ -5155,10 +5192,10 @@ public sealed partial class FileSurfaceContent :
 
         if (!string.IsNullOrWhiteSpace(_surfaceReorderStackKey))
         {
-            if (ViewModel.Config.SortMode != WidgetSortMode.Manual)
-            {
-                ViewModel.SetSortMode(WidgetSortMode.Manual);
-            }
+            // R21-V8-01: a stack drag only reorders _stackOrder and persists it
+            // through PersistStackDisplayOrder; it never consults Config.SortMode.
+            // Switching the surface to Manual here used to pin automatic sorting
+            // off for good when the stack was dropped back in place.
             ViewModel.MoveStackForReorder(
                 _surfaceReorderStackKey,
                 targetIndex);
@@ -5186,6 +5223,12 @@ public sealed partial class FileSurfaceContent :
             if (draggedItems.Any(item => !item.IsStackChild) &&
                 ViewModel.Config.SortMode != WidgetSortMode.Manual)
             {
+                if (_surfaceReorderPreviousSortMode is null)
+                {
+                    _surfaceReorderPreviousSortMode = ViewModel.Config.SortMode;
+                    _surfaceReorderPreviousSortDescending = ViewModel.Config.SortDescending;
+                }
+
                 ViewModel.SetSortMode(WidgetSortMode.Manual);
             }
 
@@ -5194,19 +5237,43 @@ public sealed partial class FileSurfaceContent :
                 targetIndex);
             if (moved)
             {
+                _surfaceReorderMovedItems = true;
                 ScheduleSurfaceReorderSelectionRestore(draggedItems);
             }
             return;
         }
 
-        ViewModel.MoveItemsForReorder(
+        if (ViewModel.MoveItemsForReorder(
             draggedItems,
-            targetIndex);
+            targetIndex))
+        {
+            _surfaceReorderMovedItems = true;
+        }
     }
 
     private void PersistSurfaceReorder()
     {
         HideSurfaceReorderInsertionIndicator();
+
+        // R21-S4-02: a gesture that never moved anything must not leave the
+        // surface pinned to Manual, otherwise cancelling a drag silently turns
+        // automatic sorting off for good.
+        if (!_surfaceReorderMovedItems &&
+            _surfaceReorderPreviousSortMode is { } previousSortMode &&
+            ViewModel.Config.SortMode == WidgetSortMode.Manual)
+        {
+            // R21-V8-05: restore the mode and the direction in place. Going back
+            // through SetSortMode would reset SortDescending and re-sort the whole
+            // collection (dropping selection and scroll position) even though the
+            // cancelled gesture never moved anything.
+            ViewModel.RestoreSortModeAfterCancelledReorder(
+                previousSortMode,
+                _surfaceReorderPreviousSortDescending);
+        }
+
+        _surfaceReorderPreviousSortMode = null;
+        _surfaceReorderPreviousSortDescending = false;
+        _surfaceReorderMovedItems = false;
         _isSurfaceReorderDragActive = false;
         _surfaceReorderPaths = [];
         _surfaceReorderStackKey = null;
@@ -5287,13 +5354,21 @@ public sealed partial class FileSurfaceContent :
             return;
         }
 
-        ApplySurfaceReorder(position);
-        if (string.IsNullOrWhiteSpace(_surfaceReorderStackKey))
+        // R21-V8-02: PersistSurfaceReorder must run even when the reorder or the
+        // manual-order persist throws, otherwise the gesture state (previous sort
+        // mode, moved flag) leaks into the next drag and can restore a stale mode.
+        try
         {
-            ViewModel.PersistManualOrder();
+            ApplySurfaceReorder(position);
+            if (string.IsNullOrWhiteSpace(_surfaceReorderStackKey))
+            {
+                ViewModel.PersistManualOrder();
+            }
         }
-
-        PersistSurfaceReorder();
+        finally
+        {
+            PersistSurfaceReorder();
+        }
     }
 
     private void ApplyDropVisual(FileDropVisualState state)
@@ -5495,7 +5570,6 @@ public sealed partial class FileSurfaceContent :
         object sender,
         KeyRoutedEventArgs e)
     {
-        ShowScrollBarTemporarily(sender as ListViewBase);
         if (e.Key == VirtualKey.Enter &&
             sender is ListViewBase
             {
@@ -6036,10 +6110,13 @@ public sealed partial class FileSurfaceContent :
 
         _cutClipboardPaths = [];
         ApplyCutState();
+        // The toast counts what actually imported, not what was requested:
+        // the transfer layer legitimately skips conflicting or filtered
+        // entries, and reporting the request size overstates the result.
         ShowFeedback(new WidgetFeedbackRequest(
             _localizationService.Format(
                 move ? "Widget.MovedCount" : "Widget.PastedCount",
-                sourcePaths.Length + createdNamespaceShortcuts),
+                completedSourcePaths.Count + createdNamespaceShortcuts),
             WidgetFeedbackSeverity.Success,
             move ? "file-move" : "file-paste"));
     }
@@ -6217,7 +6294,7 @@ public sealed partial class FileSurfaceContent :
             return [];
         }
 
-        BeginTrackedImport();
+        CancellationTokenSource importSession = BeginTrackedImport();
         try
         {
             return await ImportDroppedFilesAsync(
@@ -6226,10 +6303,7 @@ public sealed partial class FileSurfaceContent :
         }
         finally
         {
-            if (_activeImportCancellation is not null)
-            {
-                CancelAndResetTrackedImport();
-            }
+            CancelAndResetTrackedImport(importSession);
         }
     }
 

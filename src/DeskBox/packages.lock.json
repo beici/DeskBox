@@ -322,7 +322,7 @@
       "deskbox.abstractions": {
         "type": "Project",
         "dependencies": {
-          "Microsoft.WindowsAppSDK": "[2.4.0, )"
+          "Microsoft.WindowsAppSDK": "[2.5.1, )"
         }
       }
     },

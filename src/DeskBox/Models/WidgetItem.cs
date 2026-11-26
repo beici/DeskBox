@@ -132,6 +132,16 @@ public partial class WidgetItem : ObservableObject
 
     internal bool IsNamespaceShortcutKindResolved { get; set; }
 
+    /// <summary>
+    /// Raises change notifications for the localized secondary line. The
+    /// underlying data does not change on a language switch, so nothing in
+    /// the property system would re-read it without this nudge.
+    /// </summary>
+    internal void RaiseLocalizedPropertiesChanged()
+    {
+        OnPropertyChanged(nameof(SecondaryInfo));
+    }
+
     public string SecondaryInfo
     {
         get

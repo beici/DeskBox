@@ -1,4 +1,4 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
@@ -132,6 +132,7 @@
     <DeskBoxRustNativeInput Include="$(MSBuildProjectDirectory)\..\..\native\deskbox-native\src\**\*" />
     <DeskBoxRustNativeInput Include="$(MSBuildProjectDirectory)\..\..\native\include\deskbox_native.h" />
     <DeskBoxRustNativeInput Include="$(MSBuildProjectDirectory)\..\..\scripts\build-rust-native.ps1" />
+    <DeskBoxRustNativeInput Include="$(MSBuildProjectDirectory)\..\..\scripts\native-build-paths.ps1" />
     <DeskBoxRustNativeInput Include="$(MSBuildProjectDirectory)\..\..\scripts\native-pe-contract.ps1" />
     <DeskBoxRustNativeInput Include="$(MSBuildProjectDirectory)\..\..\scripts\rust-arm64-msvc-environment.ps1" />
   </ItemGroup>
@@ -158,6 +159,7 @@
     <DeskBoxThumbnailProxyInput Include="$(MSBuildProjectDirectory)\..\..\native\deskbox-thumbnail-proxy\Cargo.toml" />
     <DeskBoxThumbnailProxyInput Include="$(MSBuildProjectDirectory)\..\..\native\deskbox-thumbnail-proxy\src\**\*" />
     <DeskBoxThumbnailProxyInput Include="$(MSBuildProjectDirectory)\..\..\scripts\build-rust-thumbnail-proxy.ps1" />
+    <DeskBoxThumbnailProxyInput Include="$(MSBuildProjectDirectory)\..\..\scripts\native-build-paths.ps1" />
     <DeskBoxThumbnailProxyInput Include="$(MSBuildProjectDirectory)\..\..\scripts\rust-arm64-msvc-environment.ps1" />
   </ItemGroup>
 

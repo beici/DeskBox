@@ -539,6 +539,24 @@ public sealed class DeskBoxDataBackupServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task SnapshotInventory_IgnoresAndRefusesToDeleteUserArchivesInTheSnapshotFolder()
+    {
+        string dataDirectory = Directory.CreateDirectory(Path.Combine(_appDataRoot, "data")).FullName;
+        await File.WriteAllTextAsync(Path.Combine(dataDirectory, "settings.json"), "{}");
+        var service = new DeskBoxDataBackupService(_appDataRoot);
+        string snapshotPath = Assert.IsType<string>(await service.CreateAutomaticSnapshotNowAsync());
+        Directory.CreateDirectory(service.PreRestoreBackupDirectory);
+        string userArchive = Path.Combine(service.PreRestoreBackupDirectory, "family-photos.zip");
+        await File.WriteAllBytesAsync(userArchive, [0x50, 0x4b, 0x03, 0x04]);
+
+        IReadOnlyList<DeskBoxBackupSnapshotInfo> snapshots = await service.GetSnapshotInventoryAsync();
+
+        Assert.Equal(snapshotPath, Assert.Single(snapshots).Path, ignoreCase: true);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => service.DeleteSnapshotAsync(userArchive));
+        Assert.True(File.Exists(userArchive));
+    }
+
+    [Fact]
     public async Task PrepareAndApplyRestore_ReplacesDataAndRebasesManagedAttachments()
     {
         string sourceRoot = Directory.CreateDirectory(Path.Combine(_tempRoot, "source-app-data")).FullName;

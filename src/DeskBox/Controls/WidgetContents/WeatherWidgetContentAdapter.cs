@@ -64,10 +64,10 @@ public sealed class WeatherWidgetContentAdapter :
             return;
         }
 
-        bool success = string.Equals(
-            ViewModel.RefreshStatusText,
-            _localizationService.T("Weather.RefreshSuccess"),
-            StringComparison.Ordinal);
+        // The outcome is carried by the view model as a value; comparing
+        // RefreshStatusText against a localized string would break the
+        // moment the wording (or the language) changes.
+        bool success = ViewModel.LastRefreshStatusSucceeded;
         FeedbackRequested?.Invoke(
             this,
             new WidgetFeedbackRequestedEventArgs(

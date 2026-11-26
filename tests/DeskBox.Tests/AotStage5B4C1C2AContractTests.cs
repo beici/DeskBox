@@ -201,7 +201,7 @@ public sealed class AotStage5B4C1C2AContractTests
         Assert.Contains("Remove-Item -LiteralPath $resolvedRoot -Recurse -Force", runner, StringComparison.Ordinal);
         Assert.Contains("Wait-NaturalPreviewExit", runner, StringComparison.Ordinal);
         Assert.Contains("Stop-ExactPreviewProcess", runner, StringComparison.Ordinal);
-        Assert.Contains("profile 59 / schema 55", runner, StringComparison.Ordinal);
+        Assert.Contains("profile $requiredAuditProfileVersion / schema $requiredSummarySchemaVersion", runner, StringComparison.Ordinal);
         // The runner re-checks both directions of the card contract from the
         // serialized evidence: shell-delegated stays cardless, managed shows
         // the acrylic top-layer card.

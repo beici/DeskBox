@@ -309,6 +309,9 @@ public sealed class SettingsSliceOwnershipContractTests
         // 623 = re-derived from the merged SettingsService.cs (upstream's
         // batch-51 snapshot measured 613; the fork's settings-lock hardening and
         // hotkey/Music-store reads account for the extra 10).
+        // R20-S8-01 / V2-01: the null-element filter for the widget list lives in
+        // WidgetGroupSettings.Normalize, not here, so this file gained no slice
+        // access for that fix (a temporary guard was added and then removed).
         ["src/DeskBox/Services/SettingsService.cs"] = 623,
         ["src/DeskBox/Services/ThemeService.cs"] = 11,
         ["src/DeskBox/Views/SettingsSections/DisplaySettingsSection.xaml.cs"] = 14,
@@ -320,7 +323,10 @@ public sealed class SettingsSliceOwnershipContractTests
         ["src/DeskBox/Services/WidgetChromeModeResolver.cs"] = 2,
         ["src/DeskBox/Services/WidgetForegroundSettings.cs"] = 8,
         ["src/DeskBox/Services/WidgetGroupMenuBuilder.cs"] = 1,
-        ["src/DeskBox/Services/WidgetGroupSettings.cs"] = 19,
+        // 19 → 20 (R20-S8-01 / V2-02): Normalize now drops explicit null elements
+        // from the widget list before any loop dereferences them - the single
+        // ownership point shared by settings.json and widget-layout.json.
+        ["src/DeskBox/Services/WidgetGroupSettings.cs"] = 20,
         ["src/DeskBox/Services/WidgetManager.NewWidgetPlacement.cs"] = 4,
         ["src/DeskBox/Services/DisplayIdentityTokens.cs"] = 2,
         ["src/DeskBox/Services/WidgetManager.MoveAll.cs"] = 9,

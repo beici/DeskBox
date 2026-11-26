@@ -20,8 +20,15 @@ internal static class ThumbnailDiskCache
     private const int MaxCacheFiles = 2_000;
     private static readonly ConcurrentDictionary<string, Task<byte[]?>> s_pending = new(StringComparer.OrdinalIgnoreCase);
     private static int s_cleanupRunning;
+    private static long s_lastCleanupTicks;
     private static long s_lastDiagnosticsTicks;
     private static readonly TimeSpan DiagnosticsRefreshInterval = TimeSpan.FromSeconds(30);
+
+    // The cleanup pass enumerates the whole cache directory, so running it after
+    // every single write made a burst of 500 thumbnails pay 500 full scans.
+    // Cache eviction is best effort: a minute of staleness costs at most the
+    // thumbnails produced in that minute and keeps the write path O(1).
+    private static readonly TimeSpan CleanupInterval = TimeSpan.FromSeconds(60);
 
     internal static string? DirectoryPathOverrideForTests;
     internal static TimeSpan? DiagnosticsIntervalOverrideForTests;
@@ -41,7 +48,7 @@ internal static class ThumbnailDiskCache
         try
         {
             Directory.CreateDirectory(DirectoryPath);
-            QueueCleanup();
+            QueueCleanup(force: true);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -87,8 +94,9 @@ internal static class ThumbnailDiskCache
                 }
             }
 
-            byte[]? thumbnail = await Task.Run(
-                () => CreateThumbnailBytes(sourcePath, decodePixelWidth)).ConfigureAwait(false);
+            byte[]? thumbnail = await CreateThumbnailBytesAsync(
+                sourcePath,
+                decodePixelWidth).ConfigureAwait(false);
             if (thumbnail is not { Length: > 0 })
             {
                 return null;
@@ -123,7 +131,48 @@ internal static class ThumbnailDiskCache
         }
     }
 
-    private static byte[]? CreateThumbnailBytes(string sourcePath, int requestedWidth)
+    /// <summary>
+    /// Produces the cached PNG. GDI+ cannot decode at a reduced size: it
+    /// materialises the full frame first (a 24 MP photo costs 150-400 ms and
+    /// ~96 MB before being shrunk to 96 px). The WIC path decodes straight to
+    /// the requested box, so it runs first and GDI+ stays as the fallback for
+    /// containers WIC's whitelist does not cover or when the WIC call fails.
+    /// </summary>
+    private static async Task<byte[]?> CreateThumbnailBytesAsync(
+        string sourcePath,
+        int requestedWidth)
+    {
+        int width = Math.Clamp(requestedWidth, 24, 256);
+        byte[]? payload = await DeskBox.Helpers.WicBuiltInThumbnailDecoder
+            .DecodeAsync(sourcePath, width)
+            .ConfigureAwait(false);
+        if (payload is { Length: > 0 })
+        {
+            try
+            {
+                using var payloadStream = new MemoryStream(payload);
+                using var scaled = Image.FromStream(
+                    payloadStream,
+                    useEmbeddedColorManagement: false,
+                    validateImageData: false);
+                using var pngStream = new MemoryStream();
+                scaled.Save(pngStream, ImageFormat.Png);
+                return pngStream.ToArray();
+            }
+            catch (Exception ex) when (
+                ex is ArgumentException or ExternalException or OutOfMemoryException)
+            {
+                App.LogVerbose(
+                    $"[ThumbnailDiskCache] WIC payload re-encode failed for " +
+                    $"'{sourcePath}': {ex.Message}");
+            }
+        }
+
+        return await Task.Run(() => CreateThumbnailBytesWithGdi(sourcePath, width))
+            .ConfigureAwait(false);
+    }
+
+    private static byte[]? CreateThumbnailBytesWithGdi(string sourcePath, int requestedWidth)
     {
         using var source = Image.FromFile(sourcePath, useEmbeddedColorManagement: false);
         if (source.Width <= 0 || source.Height <= 0)
@@ -160,13 +209,24 @@ internal static class ThumbnailDiskCache
         return Path.Combine(DirectoryPath, hash + ".png");
     }
 
-    private static void QueueCleanup()
+    private static void QueueCleanup(bool force = false)
     {
         if (Interlocked.Exchange(ref s_cleanupRunning, 1) != 0)
         {
             return;
         }
 
+        long now = DateTime.UtcNow.Ticks;
+        long lastCleanup = Interlocked.Read(ref s_lastCleanupTicks);
+        // Initialization is a one-shot event and must sweep even when a write
+        // already cleaned up moments earlier in this process.
+        if (!force && lastCleanup != 0 && now - lastCleanup < CleanupInterval.Ticks)
+        {
+            Interlocked.Exchange(ref s_cleanupRunning, 0);
+            return;
+        }
+
+        Interlocked.Exchange(ref s_lastCleanupTicks, now);
         _ = Task.Run(() =>
         {
             try

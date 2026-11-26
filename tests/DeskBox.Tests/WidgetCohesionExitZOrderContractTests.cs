@@ -13,7 +13,7 @@ public sealed class WidgetCohesionExitZOrderContractTests
             "private bool HasActiveExpandedWidgetLayerLease");
 
         Assert.Contains(
-            "QueueIdleWidgetZOrderNormalization(reason, cohesionExit: true)",
+            "QueueIdleWidgetZOrderNormalization(reason, TimeSpan.Zero, requirePeerOrderRestore: true)",
             release,
             StringComparison.Ordinal);
     }
@@ -28,7 +28,7 @@ public sealed class WidgetCohesionExitZOrderContractTests
             manager,
             "internal void QueueIdleWidgetZOrderNormalization",
             "private long TrackTemporarilyRaisedWidgets");
-        Assert.Contains("!cohesionExit", queue, StringComparison.Ordinal);
+        Assert.Contains("!requirePeerOrderRestore", queue, StringComparison.Ordinal);
 
         string normalize = SliceMethod(
             manager,
@@ -37,13 +37,13 @@ public sealed class WidgetCohesionExitZOrderContractTests
         // The shadow gate stays conditional so an idle request is still
         // dropped when the system disables window drop shadows.
         Assert.Contains(
-            "(!cohesionExit &&\r\n                !IdleWidgetZOrderPolicy.ShouldNormalizeIdlePeerOrder(dropShadowEnabled))",
+            "(!requirePeerOrderRestore && (_widgetsRaisedFromTray ||\r\n                !IdleWidgetZOrderPolicy.ShouldNormalizeIdlePeerOrder(dropShadowEnabled)))",
             normalize.ReplaceLineEndings("\r\n"),
             StringComparison.Ordinal);
     }
 
     [Fact]
-    public void CohesionExitNormalization_NeverAbandonsOnAnimationDefers()
+    public void CohesionExitNormalization_WaitsForSettledGeometryAndPreservesRequiredWork()
     {
         string manager = File.ReadAllText(TestPaths.FromRepository(
             "src/DeskBox/Services/WidgetManager.ZOrder.cs"));
@@ -53,17 +53,19 @@ public sealed class WidgetCohesionExitZOrderContractTests
             "private static IReadOnlyList<IDesktopWidgetWindow> GetWindowsInIdleHighestFirstOrder")
             .ReplaceLineEndings("\r\n");
 
-        // The defer/abandon ladder only applies to idle requests.
         Assert.Contains(
-            "if (!cohesionExit &&\r\n            candidates.Any(window => window.IsBoundsTransitionActive))",
+            "if (candidates.Any(window => window.IsBoundsTransitionActive))",
             normalize,
             StringComparison.Ordinal);
-        // A cohesion exit that meets an in-flight animation still applies the
-        // order (sorted on resting/target bounds) instead of being dropped.
         Assert.Contains(
-            "cohesionExit && candidates.Any(window => window.IsBoundsTransitionActive)",
+            "requirePeerOrderRestore: requirePeerOrderRestore",
             normalize,
             StringComparison.Ordinal);
+        Assert.Contains("requirePeerOrderRestore |= _idlePeerOrderRequest.RequiresPeerOrderRestore", manager);
+        Assert.Contains("_idlePeerOrderRequest.Complete(generation)", manager);
+        string collapse = File.ReadAllText(TestPaths.FromRepository(
+            "src/DeskBox/Views/WidgetWindowBase.Collapse.cs"));
+        Assert.Contains("ResumePendingIdleWidgetZOrderNormalization()", collapse);
     }
 
     [Fact]
@@ -78,7 +80,11 @@ public sealed class WidgetCohesionExitZOrderContractTests
             "private bool NormalizeIdleWidgetZOrder",
             "private static IReadOnlyList<IDesktopWidgetWindow> GetWindowsInIdleHighestFirstOrder");
 
-        Assert.Contains("ApplyPeerOrderHighestToLowest", normalize, StringComparison.Ordinal);
+        Assert.Contains("ApplyPeerOrderWithinCurrentBands", normalize, StringComparison.Ordinal);
+        Assert.Contains("(requirePeerOrderRestore || !window.IsRaisedAboveDesktopLayer)", normalize);
+        string sessionGuard = normalize[..normalize.IndexOf(
+            "List<IDesktopWidgetWindow> candidates", StringComparison.Ordinal)];
+        Assert.DoesNotContain("if (_widgetsRaisedFromTray ||", sessionGuard);
         Assert.DoesNotContain("MoveToDesktopBottom", normalize, StringComparison.Ordinal);
         Assert.DoesNotContain("SetWindowToBottom", normalize, StringComparison.Ordinal);
     }

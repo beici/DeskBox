@@ -5966,6 +5966,7 @@ $stage5B4C1B1SourceFiles = @(
     "src/DeskBox/Services/FileService.cs",
     "native/deskbox-native/src/lib.rs",
     "native/deskbox-native/src/recycle_bin.rs",
+    "native/deskbox-native/src/com_scaffold.rs",
     "native/include/deskbox_native.h",
     "scripts/build-rust-native.ps1",
     "scripts/run-aot-managed-ui-smoke.ps1"
@@ -6079,12 +6080,19 @@ $stage5B4C1B1MissingMenuPatterns = @(
         }
     }
 )
+# [4] (WidgetManager.AotLocalFileSurfaceSmoke.cs) is loaded for provenance
+# only: assert the smoke entry point it pins still exists so the load is not
+# dead weight silently rotting through refactors.
+$stage5B4C1B1MissingSmokePatterns = @(
+    'GetAotLocalFileSurfaceHostAsync'
+).Where({ $stage5B4C1B1Sources[$stage5B4C1B1SourceFiles[4]].IndexOf($_, [StringComparison]::Ordinal) -lt 0 })
 $stage5B4C1B1NativeSource =
     $stage5B4C1B1Sources[$stage5B4C1B1SourceFiles[5]] +
     $stage5B4C1B1Sources[$stage5B4C1B1SourceFiles[11]] +
     $stage5B4C1B1Sources[$stage5B4C1B1SourceFiles[12]] +
     $stage5B4C1B1Sources[$stage5B4C1B1SourceFiles[13]] +
-    $stage5B4C1B1Sources[$stage5B4C1B1SourceFiles[14]]
+    $stage5B4C1B1Sources[$stage5B4C1B1SourceFiles[14]] +
+    $stage5B4C1B1Sources[$stage5B4C1B1SourceFiles[15]]
 $stage5B4C1B1RequiredNativePatterns = @(
     'DESKBOX_NATIVE_CAPABILITY_RECYCLE_BIN_V1',
     'DESKBOX_RECYCLE_BIN_REQUEST_V1_SIZE_64',
@@ -6184,10 +6192,10 @@ $stage5B4C1B1RequiredSmokeScriptPatterns = @(
 )
 $stage5B4C1B1MissingSmokeScriptPatterns = @(
     foreach ($pattern in $stage5B4C1B1RequiredSmokeScriptPatterns) {
-        if ($stage5B4C1B1Sources[$stage5B4C1B1SourceFiles[15]].IndexOf(
+        if ($stage5B4C1B1Sources[$stage5B4C1B1SourceFiles[16]].IndexOf(
                 $pattern,
                 [StringComparison]::Ordinal) -lt 0) {
-            "$($stage5B4C1B1SourceFiles[15])::$pattern"
+            "$($stage5B4C1B1SourceFiles[16])::$pattern"
         }
     }
 )
@@ -6645,7 +6653,7 @@ $stage5B4C1B2BRequiredSmokeScriptPatterns = @(
     'FilePropertiesReadOnly',
     '[Guid]::NewGuid().ToString("N")',
     'file-properties-preview-$runId',
-    'profile 59 / schema 55',
+    '$requiredAuditProfileVersion / schema $requiredSummarySchemaVersion',
     'Refusing to replace an existing file Properties preview root',
     'Refusing to replace an existing file Properties recovery root',
     'properties-$runId.txt',
@@ -6873,7 +6881,7 @@ $stage5B4C1C1RequiredSmokeScriptPatterns = @(
     'run-aot-picker-clipboard-smoke.ps1',
     'PickerClipboardStorageItemsPersistenceRestart',
     '[Guid]::NewGuid().ToString("N")',
-    'profile 59 / schema 55',
+    '$requiredAuditProfileVersion / schema $requiredSummarySchemaVersion',
     'UIAutomationClient',
     'CancelPending',
     'SelectionPending',
@@ -7159,7 +7167,7 @@ $stage5B4C1C2ARequiredSmokeScriptPatterns = @(
     'run-aot-native-drop-smoke.ps1',
     'NativeDropPersistenceRestart',
     '[Guid]::NewGuid().ToString("N")',
-    'profile 59 / schema 55',
+    '$requiredAuditProfileVersion / schema $requiredSummarySchemaVersion',
     '$largeFileLength = 384MB',
     'ProgrammaticGeneratedCcwHDrop',
     'physicalExplorerMouseVerified = $false',
@@ -7335,7 +7343,7 @@ $stage5B4C2ARunnerSource =
     $stage5B4C2ASources[$stage5B4C2ASourceFiles[7]]
 $stage5B4C2ARequiredSmokeScriptPatterns = @(
     'StartAotHotkeySmokeIfRequested();',
-    'profile 59 / schema 55',
+    '$requiredAuditProfileVersion / schema $requiredSummarySchemaVersion',
     'Invoke-HotkeyPhase',
     '-Phase "Primary"',
     '-Phase "Release"',
@@ -7508,7 +7516,7 @@ $stage5B4C3ARequiredSmokeScriptPatterns = @(
     'StartAotTodoRecurrenceReminderSmokeIfRequested();',
     'TodoRecurrenceReminderPersistenceRestart',
     'run-aot-todo-recurrence-reminder-smoke.ps1',
-    'profile 59 / schema 55',
+    '$requiredAuditProfileVersion / schema $requiredSummarySchemaVersion',
     '[Guid]::NewGuid().ToString("N")',
     'Invoke-TodoRecurrenceReminderPhase',
     '"SeedAndSnooze"',
@@ -7679,7 +7687,7 @@ $stage5B4C3B1RequiredSmokeScriptPatterns = @(
     'StartAotTodoNotificationLifecycleSmokeIfRequested();',
     'TodoNotificationDisplayCleanup',
     'run-aot-todo-notification-smoke.ps1',
-    'profile 59 / schema 55',
+    '$requiredAuditProfileVersion / schema $requiredSummarySchemaVersion',
     '[Guid]::NewGuid().ToString("N")',
     'Invoke-TodoNotificationPhase',
     '"ShowAndInspect"',
@@ -7867,7 +7875,7 @@ $stage5B4C3B2ARequiredSmokeScriptPatterns = @(
     'StartAotTodoNotificationActivationSmokeIfRequested();',
     'TodoNotificationActionRouting',
     'run-aot-todo-notification-activation-smoke.ps1',
-    'profile 59 / schema 55',
+    '$requiredAuditProfileVersion / schema $requiredSummarySchemaVersion',
     '[Guid]::NewGuid().ToString("N")',
     'Invoke-TodoNotificationActivationPhase',
     '"RouteAndPersist"',
@@ -10189,6 +10197,7 @@ if ($stage5B4C1B1MissingRunnerPatterns.Count -gt 0 -or
     $stage5B4C1B1MissingFixturePatterns.Count -gt 0 -or
     $stage5B4C1B1MissingProductPatterns.Count -gt 0 -or
     $stage5B4C1B1MissingMenuPatterns.Count -gt 0 -or
+    $stage5B4C1B1MissingSmokePatterns.Count -gt 0 -or
     $stage5B4C1B1MissingScenarioPatterns.Count -gt 0) {
     $auditFailures.Add("Stage 5B-4C1B1 scenario, owned identity, product menu, operation, or evidence contracts are incomplete. See '$summaryPath'.")
 }

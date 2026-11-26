@@ -192,7 +192,11 @@ internal static class ScreenCaptureService
                 bool encoded;
                 await using (var outputStream = File.Open(tempPath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None))
                 {
-                    encoded = await TryEncodePngToStreamAsync(frame, outputStream);
+                    // The adapter is scoped inside the file stream's own block:
+                    // disposing it closes the file, so the move below always
+                    // runs against a fully flushed, closed file.
+                    using IRandomAccessStream randomAccessStream = outputStream.AsRandomAccessStream();
+                    encoded = await TryEncodePngToStreamAsync(frame, randomAccessStream);
                 }
 
                 if (!encoded)
@@ -219,11 +223,22 @@ internal static class ScreenCaptureService
     }
 
     /// <summary>
-    /// Encodes a frame as PNG into any writable stream (file stream or an
-    /// in-memory random-access stream for the clipboard path). The caller
-    /// owns the stream lifetime and seek position.
+    /// Encodes a frame as PNG into a caller-owned random-access stream (a
+    /// file-stream adapter, or the in-memory stream behind the frozen-snapshot
+    /// preview and the clipboard bitmap). The caller owns the stream lifetime
+    /// and its seek position: this method writes through the encoder and never
+    /// disposes <paramref name="target"/>.
     /// </summary>
-    internal static async Task<bool> TryEncodePngToStreamAsync(CapturedFrame frame, Stream outputStream)
+    /// <remarks>
+    /// Taking the <see cref="IRandomAccessStream"/> directly (instead of a
+    /// <see cref="Stream"/> that had to be adapted here) is load-bearing: an
+    /// adapter disposed inside this method cascaded into the caller's
+    /// <c>InMemoryRandomAccessStream</c>, so the caller's own <c>Seek(0)</c>
+    /// threw ObjectDisposedException and the frozen screenshot never reached
+    /// the overlay (screen went fully black) — see the round-2 screenshot
+    /// defect. Do not reintroduce a <c>using</c> on the target here.
+    /// </remarks>
+    internal static async Task<bool> TryEncodePngToStreamAsync(CapturedFrame frame, IRandomAccessStream target)
     {
         if (frame.Width <= 0 || frame.Height <= 0 || frame.Pixels.Length == 0)
         {
@@ -232,10 +247,9 @@ internal static class ScreenCaptureService
 
         try
         {
-            using IRandomAccessStream randomAccessStream = outputStream.AsRandomAccessStream();
             BitmapEncoder encoder = await BitmapEncoder.CreateAsync(
                 BitmapEncoder.PngEncoderId,
-                randomAccessStream);
+                target);
             encoder.SetPixelData(
                 BitmapPixelFormat.Bgra8,
                 BitmapAlphaMode.Straight,
@@ -308,6 +322,12 @@ internal static class ScreenCaptureService
         }
 
         IntPtr memoryDc = Win32Helper.CreateCompatibleDC(sourceDc);
+        if (memoryDc == IntPtr.Zero)
+        {
+            Win32Helper.DeleteObject(dib);
+            return null;
+        }
+
         try
         {
             IntPtr previousObject = Win32Helper.SelectObject(memoryDc, dib);
@@ -315,16 +335,23 @@ internal static class ScreenCaptureService
             {
                 // SRCCOPY without CAPTUREBLT: layered windows (tooltips)
                 // deliberately stay out of the frozen selection frame.
-                Win32Helper.BitBlt(
-                    memoryDc,
-                    0,
-                    0,
-                    width,
-                    height,
-                    sourceDc,
-                    x,
-                    y,
-                    Win32Helper.SrccopyRasterOp);
+                if (!Win32Helper.BitBlt(
+                        memoryDc,
+                        0,
+                        0,
+                        width,
+                        height,
+                        sourceDc,
+                        x,
+                        y,
+                        Win32Helper.SrccopyRasterOp))
+                {
+                    // A failed blit leaves the DIB zero-filled; exporting it
+                    // would hand the user a pure-black screenshot reported as
+                    // success. The PrintWindow path above already fails closed.
+                    return null;
+                }
+
                 Win32Helper.GdiFlush();
 
                 byte[] pixels = new byte[width * height * 4];

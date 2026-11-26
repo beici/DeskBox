@@ -101,16 +101,23 @@ internal static class WicBuiltInThumbnailDecoder
             return null;
         }
 
-        var fileInfo = new FileInfo(path);
-        if (fileInfo.Length > MaximumFileBytes)
+        // Keep ownership of the source handle in managed code. StorageFile's
+        // stream may leave a decoder-owned file mapping alive after Close,
+        // preventing an editor from overwriting the image until a later GC.
+        using var source = new FileStream(
+            path,
+            FileMode.Open,
+            FileAccess.Read,
+            FileShare.ReadWrite | FileShare.Delete,
+            bufferSize: 4096,
+            FileOptions.Asynchronous | FileOptions.RandomAccess);
+        if (source.Length > MaximumFileBytes)
         {
             return null;
         }
 
-        Windows.Storage.StorageFile file =
-            await Windows.Storage.StorageFile.GetFileFromPathAsync(path);
         using Windows.Storage.Streams.IRandomAccessStream stream =
-            await file.OpenReadAsync();
+            source.AsRandomAccessStream();
         // The Guid overload pins the exact built-in decoder; the plain
         // CreateAsync(stream) overload would run automatic codec arbitration
         // and must never be used here.

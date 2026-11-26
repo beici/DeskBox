@@ -1478,12 +1478,26 @@ public sealed partial class SettingsWindow
         // Loaded fires before the first layout pass, so the template parts
         // (Title/Message text blocks) may not exist in the visual tree yet;
         // retry from the first LayoutUpdated, which runs after ApplyTemplate.
+        // The retries are bounded: an InfoBar whose parts never resolve
+        // (collapsed template variant, unloading host) would otherwise keep
+        // rewalking its subtree on every layout pass for the window's life.
+        const int retryLimit = 3;
+        int attempts = 0;
         EventHandler<object> retry = null!;
         retry = (_, _) =>
         {
             if (TryApplyNoticeMessageTypography(infoBar))
             {
                 infoBar.LayoutUpdated -= retry;
+                return;
+            }
+
+            if (++attempts >= retryLimit)
+            {
+                infoBar.LayoutUpdated -= retry;
+                App.LogVerbose(
+                    "[Settings] Notice typography parts unresolved after " +
+                    "layout retries; keeping template defaults.");
             }
         };
         infoBar.LayoutUpdated += retry;

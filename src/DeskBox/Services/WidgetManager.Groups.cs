@@ -3388,7 +3388,7 @@ public sealed partial class WidgetManager
             ? null
             : new WidgetGroupTransientState(opaqueState);
 
-        if (state is null || state.IsEmpty)
+        if (state is null)
         {
             _widgetGroupTransientStates.Remove(widgetId);
             return;
@@ -3736,9 +3736,10 @@ public sealed partial class WidgetManager
         }
     }
 
+    // R18-S3-07: the record carries exactly one non-null opaque payload, so it
+    // has no collection to test for emptiness. The former `IsEmpty => false`
+    // member made the eviction branch below permanently dead; dropping it lets
+    // the branch express what it actually means (no captured state).
     private sealed record WidgetGroupTransientState(
-        object OpaqueContentState)
-    {
-        public bool IsEmpty => false;
-    }
+        object OpaqueContentState);
 }

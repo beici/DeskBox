@@ -240,7 +240,7 @@ public sealed partial class ReleaseNotesWindow : Window
         _appWindow.Show();
         Win32Helper.BringWindowTemporarilyToFront(_hWnd);
         Activate();
-        _ = Win32Helper.SetForegroundWindow(_hWnd);
+        _ = Win32Helper.TrySetForegroundWindow(_hWnd, "release-notes-show");
     }
 
     private void ApplyStaticText()

@@ -155,22 +155,7 @@ public abstract partial class WidgetWindowBase
     private string _compactMoveHintText = string.Empty;
     private string _compactExpandHintText = string.Empty;
     private bool _isCollapseAnimationRendering;
-    // Adaptive frame-skip: animations start at the display's native rate and
-    // only step down (native -> ~60fps -> ~30fps) when coordinator ticks keep
-    // overrunning the frame budget, so clean sub-multiples of the refresh rate
-    // are preserved and high-refresh panels animate at full rate. The achieved
-    // level is remembered for the session so saturated machines pay the
-    // adaptation cost at most once.
-    private static int s_compactSessionFrameSkipLevel = WidgetCompactFrameSkipPolicy.FullRateLevel;
-    private int _collapseAnimationFrameSkipLevel = WidgetCompactFrameSkipPolicy.FullRateLevel;
-    private int _collapseAnimationFrameSkip = 1;
-    private bool _compactFrameRateCapActive;
-    private int _collapseAnimationFrameIndex;
-    private int _collapseAnimationRefreshRateHz;
-    private double _collapseAnimationFrameBudgetMs;
-    private int _collapseAnimationOverrunTicks;
-    private int _collapseAnimationSampledTicks;
-    private long _collapseAnimationLastTickTimestamp;
+    private int _collapseAnimationFrameRateCap;
     private readonly WidgetAnimationFramePacingPolicy _collapseAnimationPacing = new();
     private RectInt32 _collapseAnimationLastCommittedBounds;
     // Clamped-delta geometry timeline. See
@@ -2033,6 +2018,9 @@ public abstract partial class WidgetWindowBase
 
         if (recoveredMissingRoutedEntry)
         {
+            App.Log(
+                $"[HoverDiag] probe-recovered-entry kind={Config.WidgetKind} " +
+                $"id={Config.Id}");
             PerformanceLogger.Mark(
                 "CompactHoverRecovered",
                 $"kind={Config.WidgetKind} id={Config.Id}");
@@ -2070,6 +2058,31 @@ public abstract partial class WidgetWindowBase
         {
             return false;
         }
+    }
+
+    /// <summary>
+    /// Collapse-behavior-agnostic stale-hover reconciliation: a capsule whose
+    /// compact hover visuals are still armed while the physical cursor is
+    /// elsewhere. WinUI can swallow the routed PointerExited while the capsule
+    /// is covered by an expanding peer (enter/exit pairing is not guaranteed
+    /// across bounds morphs), and only Smart behavior runs the periodic
+    /// recovery probe — Click/Expanded capsules would keep the dimming hover
+    /// overlay until the pointer happens to cross them again.
+    /// </summary>
+    public void ReconcileStaleCompactHoverFromPhysicalCursor()
+    {
+        if (!_targetCollapsed ||
+            IsClosing ||
+            _isCollapseAnimationRendering ||
+            _isShellTransitionActive ||
+            !DispatcherQueue.HasThreadAccess ||
+            IsPointerPhysicallyInsideWindow())
+        {
+            return;
+        }
+
+        App.Log($"[HoverDiag] peer-sweep kind={Config.WidgetKind} id={Config.Id}");
+        ResetCompactPointerStateAfterPhysicalExit();
     }
 
     private void ResetCompactPointerStateAfterPhysicalExit()
@@ -2857,25 +2870,56 @@ public abstract partial class WidgetWindowBase
         }
     }
 
+    // The compact media buttons land in fire-and-forget event handlers; a VM failure
+    // must still leave a log trail (same guard shape as the Grouping.cs
+    // handlers) instead of vanishing into the global swallow.
     private async void WidgetShellControl_CompactPreviousRequested(object? sender, RoutedEventArgs e)
     {
-        await OnCompactPreviousRequestedAsync();
+        try
+        {
+            await OnCompactPreviousRequestedAsync();
+        }
+        catch (Exception ex)
+        {
+            App.Log($"[Compact] Previous failed: {ex}");
+        }
     }
 
     private async void WidgetShellControl_CompactPrimaryActionRequested(object? sender, RoutedEventArgs e)
     {
-        await OnCompactPrimaryActionRequestedAsync();
-        RefreshCompactPresentation();
+        try
+        {
+            await OnCompactPrimaryActionRequestedAsync();
+            RefreshCompactPresentation();
+        }
+        catch (Exception ex)
+        {
+            App.Log($"[Compact] Primary action failed: {ex}");
+        }
     }
 
     private async void WidgetShellControl_CompactPlayPauseRequested(object? sender, RoutedEventArgs e)
     {
-        await OnCompactPlayPauseRequestedAsync();
+        try
+        {
+            await OnCompactPlayPauseRequestedAsync();
+        }
+        catch (Exception ex)
+        {
+            App.Log($"[Compact] Play/pause failed: {ex}");
+        }
     }
 
     private async void WidgetShellControl_CompactNextRequested(object? sender, RoutedEventArgs e)
     {
-        await OnCompactNextRequestedAsync();
+        try
+        {
+            await OnCompactNextRequestedAsync();
+        }
+        catch (Exception ex)
+        {
+            App.Log($"[Compact] Next failed: {ex}");
+        }
     }
 
     private void ScheduleDragRestore(int delayMs)
@@ -3045,9 +3089,32 @@ public abstract partial class WidgetWindowBase
         var center = new PointInt32(
             compactBounds.X + Math.Max(1, compactBounds.Width) / 2,
             compactBounds.Y + Math.Max(1, compactBounds.Height) / 2);
-        return Microsoft.UI.Windowing.DisplayArea.GetFromPoint(
-            center,
-            Microsoft.UI.Windowing.DisplayAreaFallback.Nearest).WorkArea;
+        // R21-V9-03: every collapse/expand geometry caller routes through here,
+        // and a display topology change (monitor removal, RDP reconnect) can make
+        // the lookup throw on that hot path. Fall back to the primary display so
+        // the geometry stays finite instead of faulting the window.
+        try
+        {
+            return Microsoft.UI.Windowing.DisplayArea.GetFromPoint(
+                center,
+                Microsoft.UI.Windowing.DisplayAreaFallback.Nearest).WorkArea;
+        }
+        catch (Exception ex)
+        {
+            App.Log(
+                $"[Compact] DisplayArea lookup failed for ({center.X},{center.Y}): {ex.Message}");
+            try
+            {
+                return Microsoft.UI.Windowing.DisplayArea.GetFromPoint(
+                    new PointInt32(0, 0),
+                    Microsoft.UI.Windowing.DisplayAreaFallback.Primary).WorkArea;
+            }
+            catch (Exception fallbackEx)
+            {
+                App.Log($"[Compact] Primary display lookup failed: {fallbackEx.Message}");
+                return new RectInt32(0, 0, 1920, 1080);
+            }
+        }
     }
 
     private SizeInt32 ResolveExpandedPhysicalSize(RectInt32 workArea)
@@ -3703,6 +3770,8 @@ public abstract partial class WidgetWindowBase
             frozenWindowWidth: (collapsed ? from.Width : to.Width) / Math.Max(0.01, dpiScale),
             frozenWindowHeight: (collapsed ? from.Height : to.Height) / Math.Max(0.01, dpiScale));
         long generation = ++_collapseAnimationGeneration;
+        _collapseAnimationFrom = from;
+        _collapseAnimationTo = to;
 
         if (durationMs <= 0 ||
             BoundsEqual(from, to) ||
@@ -3719,48 +3788,21 @@ public abstract partial class WidgetWindowBase
             return;
         }
 
-        _collapseAnimationFrom = from;
-        _collapseAnimationTo = to;
         _collapseAnimationDurationMs = durationMs;
         long responsiveLayoutDone = Stopwatch.GetTimestamp();
-        int refreshRateHz = Win32Helper.GetDisplayRefreshRateForWindow(HWnd);
-        int frameRateCap = WidgetCompactFrameSkipPolicy.NormalizeFrameRate(
+        // The shared timing cache was primed by hover intent. Reuse it for
+        // diagnostics as well as pacing: a separate EnumDisplaySettings query
+        // here stalled the UI thread while neighbouring widgets were animating.
+        double displayBudgetMs = WidgetCompactAnimationCoordinator.GetFrameBudgetMilliseconds(HWnd);
+        int refreshRateHz = (int)Math.Round(1000d / displayBudgetMs);
+        _collapseAnimationFrameRateCap = WidgetCompactFrameSkipPolicy.NormalizeFrameRate(
             SettingsService.Settings.WidgetAnimationFrameRate);
-        if (frameRateCap > 0)
-        {
-            // A user-selected cap replaces the adaptive ladder entirely: the
-            // cadence is fixed at refresh/cap with a floor-divided skip, so
-            // the delivered rate lands at or ABOVE the target (never below —
-            // e.g. 165Hz/60 → skip 2 = 82.5fps), and the overrun escalation
-            // is bypassed — the user asked for this rate, so the session must
-            // not silently drop it.
-            _collapseAnimationFrameSkipLevel =
-                WidgetCompactFrameSkipPolicy.ResolveLevelForFrameRate(refreshRateHz, frameRateCap);
-            _collapseAnimationFrameSkip = WidgetCompactFrameSkipPolicy.ResolveSkipForFrameRate(
-                refreshRateHz,
-                frameRateCap);
-            _compactFrameRateCapActive = true;
-        }
-        else
-        {
-            _collapseAnimationFrameSkipLevel = WidgetCompactFrameSkipPolicy.ClampLevel(
-                s_compactSessionFrameSkipLevel);
-            _collapseAnimationFrameSkip = WidgetCompactFrameSkipPolicy.ResolveSkip(
-                refreshRateHz,
-                _collapseAnimationFrameSkipLevel);
-            _compactFrameRateCapActive = false;
-        }
-
-        _collapseAnimationFrameIndex = 0;
-        _collapseAnimationRefreshRateHz = refreshRateHz;
-        _collapseAnimationFrameBudgetMs = 1000.0 / Math.Max(1, refreshRateHz);
-        _collapseAnimationOverrunTicks = 0;
-        _collapseAnimationSampledTicks = 0;
+        double submissionBudgetMs = WidgetAnimationFramePacingPolicy.ResolveFrameBudget(
+            displayBudgetMs,
+            _collapseAnimationFrameRateCap);
         long refreshRateDone = Stopwatch.GetTimestamp();
         _collapseAnimationLastCommittedBounds = from;
-        _collapseAnimationPacing.Reset(
-            0,
-            WidgetCompactAnimationCoordinator.GetFrameBudgetMilliseconds(HWnd));
+        _collapseAnimationPacing.Reset(0, submissionBudgetMs);
         string cornerPreference = WindowsCompatibilityService.ResolveEffectiveWidgetCornerPreference(
             SettingsService.Settings.WidgetCornerPreference);
         string mediaCornerMode = WindowsCompatibilityService.ResolveEffectiveWidgetCompactMediaCornerMode(
@@ -3789,7 +3831,6 @@ public abstract partial class WidgetWindowBase
         // StartAnimation calls), so the compact layer faded slightly ahead of the
         // window it was supposed to be tracking.
         _collapseAnimationStarted = Stopwatch.GetTimestamp();
-        _collapseAnimationLastTickTimestamp = _collapseAnimationStarted;
         _collapseAnimationProgressTimestamp = _collapseAnimationStarted;
         _collapseAnimationProgressMs = 0;
         _collapseAnimationStalledMs = 0;
@@ -3861,20 +3902,12 @@ public abstract partial class WidgetWindowBase
         long frameTimestamp = Stopwatch.GetTimestamp();
         double frameBudgetMs = WidgetCompactAnimationCoordinator.GetFrameBudgetMilliseconds(HWnd);
         _compactAnimationFrameTracker?.RecordTick(frameTimestamp, frameBudgetMs);
-        RecordCollapseAnimationTickCadence(frameTimestamp);
         double wallElapsedMs = Stopwatch.GetElapsedTime(_collapseAnimationStarted, frameTimestamp).TotalMilliseconds;
-        double wallProgress = Math.Clamp(wallElapsedMs / Math.Max(1, _collapseAnimationDurationMs), 0, 1);
         if (!_collapseAnimationPacing.ShouldSubmit(
                 wallElapsedMs,
-                frameBudgetMs,
-                force: wallProgress >= 1))
-        {
-            return;
-        }
-
-        _collapseAnimationFrameIndex++;
-        if (_collapseAnimationFrameIndex % _collapseAnimationFrameSkip != 0 &&
-            wallProgress < 1)
+                WidgetAnimationFramePacingPolicy.ResolveFrameBudget(
+                    frameBudgetMs, _collapseAnimationFrameRateCap),
+                force: _collapseAnimationProgressMs >= _collapseAnimationDurationMs))
         {
             return;
         }
@@ -3954,52 +3987,6 @@ public abstract partial class WidgetWindowBase
             () => FinishBoundsTransition(collapsed, generation));
     }
 
-    /// <summary>
-    /// Adapts the optional user-selected animation cap and the session fallback
-    /// ladder without changing the elapsed-time progress of the morph.
-    /// </summary>
-    private void RecordCollapseAnimationTickCadence(long frameTimestamp)
-    {
-        double intervalMs = Stopwatch
-            .GetElapsedTime(_collapseAnimationLastTickTimestamp, frameTimestamp)
-            .TotalMilliseconds;
-        _collapseAnimationLastTickTimestamp = frameTimestamp;
-        if (intervalMs <= 0)
-        {
-            return;
-        }
-
-        _collapseAnimationSampledTicks++;
-        if (WidgetCompactFrameSkipPolicy.IsOverrun(
-                intervalMs,
-                _collapseAnimationFrameBudgetMs))
-        {
-            _collapseAnimationOverrunTicks++;
-        }
-
-        if (_compactFrameRateCapActive ||
-            _collapseAnimationFrameSkipLevel >= WidgetCompactFrameSkipPolicy.ThirtyFpsLevel ||
-            !WidgetCompactFrameSkipPolicy.ShouldEscalate(
-                _collapseAnimationOverrunTicks,
-                _collapseAnimationSampledTicks))
-        {
-            return;
-        }
-
-        _collapseAnimationFrameSkipLevel = WidgetCompactFrameSkipPolicy.Escalate(
-            _collapseAnimationFrameSkipLevel);
-        s_compactSessionFrameSkipLevel = _collapseAnimationFrameSkipLevel;
-        _collapseAnimationFrameSkip = WidgetCompactFrameSkipPolicy.ResolveSkip(
-            _collapseAnimationRefreshRateHz,
-            _collapseAnimationFrameSkipLevel);
-        _collapseAnimationOverrunTicks = 0;
-        _collapseAnimationSampledTicks = 0;
-        App.LogVerbose(
-            $"[Compact] Frame budget misses persisted; HWND resize cadence " +
-            $"level={_collapseAnimationFrameSkipLevel} skip={_collapseAnimationFrameSkip} " +
-            $"refreshHz={_collapseAnimationRefreshRateHz}");
-    }
-
     private void CommitCollapseAnimationBounds(
         RectInt32 bounds,
         long frameTimestamp,
@@ -4044,7 +4031,7 @@ public abstract partial class WidgetWindowBase
         if (boundsChanged || completed is not null)
         {
             MoveWindowWithoutPersisting(bounds,
-                suppressRedraw: completed is null,
+                discardCopiedPixels: completed is null,
                 committed: OnCommitted,
                 commitFailed: OnCommitFailed);
         }
@@ -4062,12 +4049,12 @@ public abstract partial class WidgetWindowBase
 
     private void CompleteBoundsTransition(bool collapsed, long generation)
     {
-        RestoreBackdropAfterInteraction();
         if (generation != _collapseAnimationGeneration || collapsed != _targetCollapsed)
         {
             return;
         }
 
+        RestoreBackdropAfterInteraction();
         long settleStarted = Stopwatch.GetTimestamp();
         WidgetShellControl.CompleteCompactTransition(
             collapsed,
@@ -4098,6 +4085,11 @@ public abstract partial class WidgetWindowBase
             ScheduleExpandedLayerRestoreAfterFrameCommit(generation);
             StartCompactHoverRecoveryProbe();
             SynchronizeCompactHoverFromCurrentCursor();
+            // A capsule covered by this morph while its hover visuals were
+            // armed keeps them after the reveal (missed routed exit), and
+            // only Smart behavior runs its own recovery probe — sweep every
+            // collapsed capsule against the physical cursor instead.
+            App.Current.WidgetManager?.ReconcileStaleCompactHoverAfterBoundsTransition();
             QueueCompactExpansionWarmup();
             if (PerformanceLogger.IsEnabled)
             {
@@ -4123,6 +4115,10 @@ public abstract partial class WidgetWindowBase
             }
         }
 
+        // Bounds moves retain native invalidation, including the peer windows
+        // uncovered by a shrinking capsule. No nonclient frame recalculation is
+        // needed to repair the final frame or restart the acrylic material.
+        App.Current.WidgetManager?.ResumePendingIdleWidgetZOrderNormalization();
         OnCompactExpansionReady();
     }
 
@@ -4699,17 +4695,18 @@ public abstract partial class WidgetWindowBase
 
     private void MoveWindowWithoutPersisting(
         RectInt32 bounds,
-        bool suppressRedraw = false,
+        bool discardCopiedPixels = false,
         Action? committed = null,
         Action? commitFailed = null)
     {
         uint flags = Win32Helper.SWP_NOZORDER | Win32Helper.SWP_NOACTIVATE;
-        if (suppressRedraw)
+        if (discardCopiedPixels)
         {
-            // During the per-frame morph the swapchain already holds the
-            // pre-laid-out content, so skip the internal BitBlt and the
-            // WM_PAINT invalidation that SetWindowPos would otherwise emit.
-            flags |= Win32Helper.SWP_NOREDRAW | Win32Helper.SWP_NOCOPYBITS;
+            // The compositor owns the content, so copying old client pixels
+            // adds no value. Keep normal invalidation: suppressing redraw also
+            // leaves newly exposed peer pixels and nonclient shadows stale,
+            // and a final same-size SetWindowPos cannot repair every region.
+            flags |= Win32Helper.SWP_NOCOPYBITS;
         }
 
         // Cached callbacks: this runs on every animation frame, and fresh

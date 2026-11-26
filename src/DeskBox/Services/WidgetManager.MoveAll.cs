@@ -414,13 +414,17 @@ public sealed partial class WidgetManager
     {
         long generation = DateTimeOffset.UtcNow.UtcTicks;
         IReadOnlyList<IDesktopWidgetWindow> windows = GetLoadedDesktopWindows();
-        foreach (IDesktopWidgetWindow window in windows)
-        {
-            window.BeginDisplayTopologyTransition(generation);
-        }
-
+        // Begin inside the try so a throwing Begin cannot strand windows that
+        // already entered the transition (same pattern as topology restore).
+        var begunWindows = new List<IDesktopWidgetWindow>(windows.Count);
         try
         {
+            foreach (IDesktopWidgetWindow window in windows)
+            {
+                window.BeginDisplayTopologyTransition(generation);
+                begunWindows.Add(window);
+            }
+
             foreach (IDesktopWidgetWindow window in windows)
             {
                 try
@@ -435,7 +439,7 @@ public sealed partial class WidgetManager
         }
         finally
         {
-            foreach (IDesktopWidgetWindow window in windows)
+            foreach (IDesktopWidgetWindow window in begunWindows)
             {
                 window.EndDisplayTopologyTransition(generation);
             }

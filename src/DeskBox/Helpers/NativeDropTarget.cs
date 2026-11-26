@@ -549,7 +549,6 @@ public sealed class NativeDropTarget : IDisposable
         }
 
         IReadOnlyList<string> paths = [];
-        bool createdShellApplicationLinks = false;
         bool containsTemporaryFiles = false;
         (paths, containsTemporaryFiles) = TryExtractFilePaths(dataObject);
         // The transfer decision must respect the allowed effects the source
@@ -566,7 +565,12 @@ public sealed class NativeDropTarget : IDisposable
             sameVolume: GetSameVolume(_dragPathHints),
             canCopy: sourceCanCopy,
             canMove: sourceCanMove);
-        bool shortcutRequested = createdShellApplicationLinks ||
+        // R18-S10-06: this used to read `createdShellApplicationLinks || …`,
+        // but that local was declared and never assigned, so the shortcut
+        // decision was always the policy call below and the log field was a
+        // constant False. Shell-application drops are detected separately
+        // (`shellApplicationDrop` above).
+        bool shortcutRequested =
             NativeDropEffectPolicy.ShouldCreateMappedShortcut(
                 containsTemporaryFiles,
                 keyState);
@@ -586,7 +590,7 @@ public sealed class NativeDropTarget : IDisposable
         // CF_HDROP drops (WeChat / Explorer) at all, and what it extracted.
         App.Log(
             $"[DropTarget] NativeDrop received count={paths.Count} " +
-            $"temp={containsTemporaryFiles} shellApps={createdShellApplicationLinks} " +
+            $"temp={containsTemporaryFiles} shortcut={shortcutRequested} " +
             $"allowed={allowedEffects} feedback={feedbackEffect} " +
             $"keyState={keyState} virtual={virtualFileDrop} " +
             $"defaultMove={defaultMove} copyRequested={copyRequested}");
@@ -698,7 +702,12 @@ public sealed class NativeDropTarget : IDisposable
             effect = NativeDropEffectPolicy.ResolveCompletionEffect(
                 hasExtractedPaths: true,
                 allowedEffects,
-                createdShellApplicationLinks);
+                // R18-S10-06: this local used to be declared and never assigned,
+                // so the argument was always false. Passing it explicitly keeps
+                // the shipped behaviour (the shortcut path above is the only
+                // place that decides on link creation) and stops the next reader
+                // from hunting for the missing assignment.
+                createdShellApplicationLinks: false);
         }
         else
         {
@@ -2190,6 +2199,18 @@ public sealed class NativeDropTarget : IDisposable
 
         try
         {
+            // R21-V6-03: the size guard has to run before the count is read —
+            // a zero-length HGLOBAL still yields a pointer, and reading the
+            // declared count first touched 4 bytes past the allocation.
+            int descriptorSize = Marshal.SizeOf<FILEDESCRIPTORW>();
+            if (bufferSize < sizeof(uint) + descriptorSize)
+            {
+                App.Log(
+                    $"[DropTarget] FileGroupDescriptor buffer={bufferSize} cannot hold " +
+                    "the declared count; ignoring the payload.");
+                return [];
+            }
+
             int count = Marshal.ReadInt32(pointer);
             if (count <= 0 || count > 4096)
             {
@@ -2200,19 +2221,22 @@ public sealed class NativeDropTarget : IDisposable
             // trusted: a small HGLOBAL with a large count would make the loop
             // below read past the allocation. Clamp to what the buffer can
             // actually hold, exactly like the Shell IDList reader above.
-            int descriptorSize = Marshal.SizeOf<FILEDESCRIPTORW>();
-            if (bufferSize > 0)
+            // R21-S9-01: this clamp used to be skipped entirely when
+            // bufferSize was 0, so a source handing us a zero-length HGLOBAL
+            // (GlobalSize() == 0 while GlobalLock() may still return a pointer)
+            // could declare 4096 entries and make the loop below read ~2.4 MB
+            // past the allocation. An unusable buffer is an empty payload, the
+            // same rule the Cida reader above applies.
+
+            int capacity = (int)Math.Max(
+                0,
+                (bufferSize - sizeof(uint)) / descriptorSize);
+            if (capacity < count)
             {
-                int capacity = (int)Math.Max(
-                    0,
-                    (bufferSize - sizeof(uint)) / descriptorSize);
-                if (capacity < count)
-                {
-                    App.Log(
-                        $"[DropTarget] FileGroupDescriptor count={count} exceeds " +
-                        $"buffer={bufferSize}; clamped to {capacity}.");
-                    count = capacity;
-                }
+                App.Log(
+                    $"[DropTarget] FileGroupDescriptor count={count} exceeds " +
+                    $"buffer={bufferSize}; clamped to {capacity}.");
+                count = capacity;
             }
 
             if (count == 0)
@@ -2286,37 +2310,47 @@ public sealed class NativeDropTarget : IDisposable
             return false;
         }
 
+        // Materialize beside the target and swap it in one step. Writing the
+        // final name directly truncates an existing file the moment the copy
+        // starts, and a write that fails halfway (disk full, handle held,
+        // process killed) leaves a short file that looks like a successful drop.
+        // The scratch name carries a guid: a fixed suffix would make two
+        // concurrent drops of the same name share one scratch file, so the
+        // loser's cleanup deleted the winner's half-written payload.
+        string temporaryPath = destinationPath + "." + Guid.NewGuid().ToString("N") + ".deskbox-partial";
         try
         {
             if ((actualTymed & TYMED_ISTREAM) != 0)
             {
-                SaveComStream(actualMedium, destinationPath, ref remainingBudgetBytes);
-                return true;
+                SaveComStream(actualMedium, temporaryPath, ref remainingBudgetBytes);
             }
-
-            if ((actualTymed & TYMED_HGLOBAL) != 0)
+            else if ((actualTymed & TYMED_HGLOBAL) != 0)
             {
-                SaveGlobalMemory(actualMedium, destinationPath, ref remainingBudgetBytes);
-                return true;
+                SaveGlobalMemory(actualMedium, temporaryPath, ref remainingBudgetBytes);
+            }
+            else
+            {
+                App.Log(
+                    $"[DropTarget] Unexpected FileContents tymed=0x{actualTymed:X} " +
+                    $"for index={index}");
+                return false;
             }
 
-            App.Log(
-                $"[DropTarget] Unexpected FileContents tymed=0x{actualTymed:X} " +
-                $"for index={index}");
-            return false;
+            File.Move(temporaryPath, destinationPath, overwrite: true);
+            return true;
         }
         catch (IOException ex) when (remainingBudgetBytes <= 0)
         {
             App.Log(
                 $"[DropTarget] Virtual file index={index} exceeded the " +
                 $"materialization budget ({MaxVirtualDropBytes} bytes): {ex.Message}");
-            try { File.Delete(destinationPath); } catch { }
+            try { File.Delete(temporaryPath); } catch { }
             return false;
         }
         catch (Exception ex)
         {
             App.Log($"[DropTarget] Failed to save virtual file '{destinationPath}': {ex.Message}");
-            try { File.Delete(destinationPath); } catch { }
+            try { File.Delete(temporaryPath); } catch { }
             return false;
         }
         finally
@@ -2330,7 +2364,10 @@ public sealed class NativeDropTarget : IDisposable
         string destinationPath,
         ref long remainingBudgetBytes)
     {
-        using var destination = new FileStream(destinationPath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+        // The path is the caller's scratch name, not the user-visible target:
+        // truncate it so a scratch file left by a killed process cannot make
+        // every later drop of the same file fail with "already exists".
+        using var destination = new FileStream(destinationPath, FileMode.Create, FileAccess.Write, FileShare.None);
         long before = remainingBudgetBytes;
         try
         {

@@ -1,12 +1,15 @@
 using DeskBox.Services;
+using Windows.Storage.Streams;
 
 namespace DeskBox.Tests;
 
 /// <summary>
 /// Pure-logic coverage for the screenshot pixel pipeline (design review
 /// docs/forks/screenshot-capture-design.md §4): crop rect clamping, row-copy
-/// cropping, the GDI alpha=0 opacity policy, and the PNG encode path. GDI
-/// acquisition itself (BitBlt/PrintWindow) is a manual smoke surface.
+/// cropping, the GDI alpha=0 opacity policy, and the PNG encode paths (file
+/// plus the caller-owned random-access stream behind the frozen preview and
+/// the clipboard bitmap). GDI acquisition itself (BitBlt/PrintWindow) is a
+/// manual smoke surface.
 /// </summary>
 public sealed class ScreenCaptureServiceTests
 {
@@ -116,5 +119,41 @@ public sealed class ScreenCaptureServiceTests
         {
             Directory.Delete(directory, recursive: true);
         }
+    }
+
+    [Fact]
+    public async Task TryEncodePngToStreamAsync_LeavesTheCallerStreamOpenAndSeekable()
+    {
+        // Regression guard for the round-2 screenshot defect: the encoder used
+        // to dispose an adapter over the caller's stream, which cascaded into
+        // the caller's InMemoryRandomAccessStream. The caller's own Seek(0)
+        // then threw ObjectDisposedException, so the frozen snapshot never
+        // reached the overlay (screen went fully black) and the clipboard copy
+        // died the same way. The encoder must write through the stream and
+        // leave its lifetime and position to the caller.
+        CapturedFrame frame = CreateFrame(3, 2, (x, y) => (byte)(x * 30 + y));
+
+        using var stream = new InMemoryRandomAccessStream();
+        bool encoded = await ScreenCaptureService.TryEncodePngToStreamAsync(frame, stream);
+
+        Assert.True(encoded);
+        // Still the caller's stream: readable, seekable, and holding a complete
+        // PNG. A disposed projection throws from Size/Seek, which is exactly
+        // the failure this test exists to catch.
+        Assert.True(stream.Size > 8);
+        Assert.True(stream.CanRead);
+
+        stream.Seek(0);
+        byte[] header = new byte[8];
+        using (var reader = new DataReader(stream.GetInputStreamAt(0)))
+        {
+            await reader.LoadAsync(8);
+            reader.ReadBytes(header);
+        }
+
+        // PNG signature: 89 50 4E 47 0D 0A 1A 0A.
+        Assert.Equal(
+            new byte[] { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A },
+            header);
     }
 }

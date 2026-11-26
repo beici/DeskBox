@@ -1518,6 +1518,17 @@ IsHideAnimationRunning = true;
             AppWindow.Changed -= OnAppWindowChanged;
             ContentWidgetShell.RightTapped -= ContentWidgetShell_RightTapped;
             ContentWidgetShell.TitleDoubleTapped -= ContentWidgetShell_TitleDoubleTapped;
+            if (_feedbackSource is not null)
+            {
+                _feedbackSource.FeedbackRequested -= FeedbackSource_FeedbackRequested;
+                _feedbackSource = null;
+            }
+            if (_hostContextMenuSource is not null)
+            {
+                _hostContextMenuSource.HostContextMenuOpening -=
+                    HostContextMenuSource_HostContextMenuOpening;
+                _hostContextMenuSource = null;
+            }
             if (_compactPresentationSource is not null)
             {
                 _compactPresentationSource.PropertyChanged -= CompactPresentationSource_PropertyChanged;

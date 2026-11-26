@@ -138,6 +138,15 @@ public sealed partial class SearchPopupWindow : Window
     private bool _suppressMultiSelectSync;
     private int _selectionAnchorIndex = -1;
 
+    // Row bounds in ResultsSurface coordinates, cached for the duration of one
+    // rubber-band gesture. They are content-fixed (the gesture compensates the
+    // band for scrolling), so a per-move TransformToVisual per realized row is
+    // pure waste: 1000 results x 120 Hz was ~1.2e5 transforms per second.
+    private readonly Dictionary<int, Rect> _rubberBandRowBounds = new();
+    private object? _rubberBandRowBoundsSource;
+    private int _rubberBandRowBoundsCount = -1;
+    private double _rubberBandRowBoundsOffset;
+
     // One stable search surface. Layout differences should follow available width,
     // not a user-facing mode that only changes the window dimensions.
     private const int PopupWidth = 680;
@@ -154,6 +163,7 @@ public sealed partial class SearchPopupWindow : Window
         _themeService = (App.Current as App)?.ThemeService;
 
         InitializeComponent();
+        TextCompositionTracker.Attach(SearchTextBox);
 
         _hwnd = WindowNative.GetWindowHandle(this);
         _viewModel.OwnerWindowHandle = _hwnd;
@@ -330,7 +340,7 @@ public sealed partial class SearchPopupWindow : Window
         // dimensions and centered placement.
         if (!TryApplyCustomBounds())
         {
-            _appWindow?.Resize(new SizeInt32(PopupWidth, PopupHeight));
+            _appWindow?.Resize(GetDefaultPopupPhysicalSize());
             PositionOnScreen();
         }
         RootGrid.Opacity = AreSystemAnimationsEnabled() ? 0 : 1;
@@ -352,7 +362,7 @@ public sealed partial class SearchPopupWindow : Window
         // This is an interactive search window, so it must be activatable again after
         // the user works in another app.
         Activate();
-        Win32Helper.SetForegroundWindow(_hwnd);
+        Win32Helper.TrySetForegroundWindow(_hwnd, "search-popup-show");
 
         // Fluent entrance: quick scale + fade + rise, matching the Windows 11
         // menu/popup transition language.
@@ -454,7 +464,7 @@ public sealed partial class SearchPopupWindow : Window
             _hwnd,
             "search-popup-reactivated");
         Activate();
-        Win32Helper.SetForegroundWindow(_hwnd);
+        Win32Helper.TrySetForegroundWindow(_hwnd, "search-popup-reactivate");
         SearchTextBox.Focus(FocusState.Programmatic);
     }
 
@@ -478,6 +488,11 @@ public sealed partial class SearchPopupWindow : Window
         HideAppsSkeleton();
         SearchFeedbackPresenter.Clear();
         _entranceGuardTimer?.Stop();
+        // The rubber band owns a 32 ms auto-scroll timer that only stops when
+        // the band ends. Hiding mid-gesture (Esc, hotkey) does not deliver the
+        // pointer-capture-lost event, so the timer would keep scrolling and
+        // rewriting the selection on a hidden window.
+        EndRubberBand();
         PopupHidden?.Invoke(this, EventArgs.Empty);
 
         // Fluent exit: fast shrink + fade, then remove the window from view once the
@@ -542,7 +557,7 @@ public sealed partial class SearchPopupWindow : Window
         // Remove title bar
         WindowShellState.TryApplyBorderlessOverlappedPresenter(_appWindow);
 
-        _appWindow.Resize(new SizeInt32(PopupWidth, PopupHeight));
+        _appWindow.Resize(GetDefaultPopupPhysicalSize());
 
         // Keep the popup off the taskbar, but leave it activatable so text input and
         // pointer interaction recover normally after another app receives focus.
@@ -665,7 +680,7 @@ public sealed partial class SearchPopupWindow : Window
         _settingsService.Settings.SearchPopupCustomHeight = null;
         _settingsService.SaveDebounced();
 
-        _appWindow?.Resize(new SizeInt32(PopupWidth, PopupHeight));
+        _appWindow?.Resize(GetDefaultPopupPhysicalSize());
         PositionOnScreen();
     }
 
@@ -673,6 +688,16 @@ public sealed partial class SearchPopupWindow : Window
     {
         double normalized = double.IsFinite(scale) && scale > 0 ? scale : 1.0;
         return Math.Max(1, (int)Math.Round(logicalPixels * normalized, MidpointRounding.AwayFromZero));
+    }
+
+    // AppWindow bounds are physical pixels; the popup size constants are
+    // logical DIP (ApplyResizeDelta converts its resize floor the same way).
+    private SizeInt32 GetDefaultPopupPhysicalSize()
+    {
+        double scale = Win32Helper.GetDpiScaleForWindow(_hwnd, Content?.XamlRoot);
+        return new SizeInt32(
+            ToPhysicalPixels(PopupWidth, scale),
+            ToPhysicalPixels(PopupHeight, scale));
     }
 
     private void TopDragHotZone_PointerEntered(object sender, PointerRoutedEventArgs e)
@@ -1317,7 +1342,12 @@ public sealed partial class SearchPopupWindow : Window
             return false;
         }
 
-        if (width < MinPopupWidth || height < MinPopupHeight)
+        // Persisted bounds are physical pixels; the minimum is logical DIP and
+        // must be converted before comparing (same conversion as
+        // ApplyResizeDelta's resize floor).
+        double scale = Win32Helper.GetDpiScaleForWindow(_hwnd, Content?.XamlRoot);
+        if (width < ToPhysicalPixels(MinPopupWidth, scale) ||
+            height < ToPhysicalPixels(MinPopupHeight, scale))
         {
             return false;
         }
@@ -1352,8 +1382,20 @@ public sealed partial class SearchPopupWindow : Window
         int workLeft = displayArea.WorkArea.X;
         int workTop = displayArea.WorkArea.Y;
 
-        int x = workLeft + (workWidth - PopupWidth) / 2;
+        SizeInt32 popupSize = _appWindow.Size;
+        if (popupSize.Width <= 0 || popupSize.Height <= 0)
+        {
+            popupSize = GetDefaultPopupPhysicalSize();
+        }
+
+        int x = workLeft + (workWidth - popupSize.Width) / 2;
         int y = workTop + (int)(workHeight * 0.25);
+
+        // Keep the footer bar on screen. Anchoring the top at 25% of the work area used to
+        // push the bottom of the popup below the screen on 1080p@200%, which made the footer
+        // actions unreachable while the window itself looked fine.
+        x = Math.Clamp(x, workLeft, Math.Max(workLeft, workLeft + workWidth - popupSize.Width));
+        y = Math.Clamp(y, workTop, Math.Max(workTop, workTop + workHeight - popupSize.Height));
 
         _appWindow.Move(new PointInt32(x, y));
     }
@@ -1867,6 +1909,15 @@ public sealed partial class SearchPopupWindow : Window
 
     private void SearchTextBox_KeyDown(object sender, KeyRoutedEventArgs e)
     {
+        if (TextCompositionTracker.IsComposing(SearchTextBox))
+        {
+            // An IME owns these keys while its candidate window is open: Enter
+            // commits the candidate (and would otherwise open the highlighted
+            // file and close the panel), the arrows walk the candidate list, and
+            // Escape dismisses it.
+            return;
+        }
+
         switch (e.Key)
         {
             case Windows.System.VirtualKey.Escape:
@@ -2525,7 +2576,6 @@ public sealed partial class SearchPopupWindow : Window
         e.Handled = true;
     }
 
-    /// <summary>
     private void OnAppIcon_ImageOpened(object sender, RoutedEventArgs e)
     {
         // Icon loaded successfully.
@@ -2607,6 +2657,15 @@ public sealed partial class SearchPopupWindow : Window
             Enum.TryParse(tag, ignoreCase: true, out SearchResultFilter filter))
         {
             _viewModel.ResultFilter = filter;
+            // Changing the filter rebuilds the visible result set; a multi-selection
+            // made under the previous filter would otherwise keep batch actions
+            // pointed at rows that are no longer on screen. Guarded on a non-empty
+            // selection because this handler also runs for the XAML's initial
+            // SelectedIndex="0", before the result surface exists.
+            if (_multiSelectedItems.Count > 0)
+            {
+                ClearMultiSelection();
+            }
         }
     }
 
@@ -3082,32 +3141,36 @@ public sealed partial class SearchPopupWindow : Window
     private void ScheduleSelectedRowHighlight()
     {
         int generation = ++_selectedRowHighlightGeneration;
-        App.UiDispatcherQueue?.TryEnqueue(async () =>
-        {
-            // Virtualization realizes the selected row a few frames after the
-            // scroll lands; retry until it appears or the selection moves on.
-            for (int attempt = 0; attempt < 8; attempt++)
+        // The enqueued handler becomes fire-and-forget once dispatched; wrapping
+        // the body in SafeFireAndForget keeps its failures observed and logged
+        // instead of surfacing as unobserved-task exceptions.
+        App.UiDispatcherQueue?.TryEnqueue(() =>
+            App.SafeFireAndForget(async () =>
             {
-                await Task.Delay(24);
-                if (generation != _selectedRowHighlightGeneration ||
-                    _viewModel.SelectedItem is not { } selected)
+                // Virtualization realizes the selected row a few frames after the
+                // scroll lands; retry until it appears or the selection moves on.
+                for (int attempt = 0; attempt < 8; attempt++)
                 {
-                    return;
-                }
-
-                if (FindRowByDataContext(ResultsRepeater, selected) is { } row)
-                {
-                    if (_selectedRow is null)
+                    await Task.Delay(24);
+                    if (generation != _selectedRowHighlightGeneration ||
+                        _viewModel.SelectedItem is not { } selected)
                     {
-                        SetSelectedRow(row);
+                        return;
                     }
 
-                    EnsureSelectedRowVisible(row);
+                    if (FindRowByDataContext(ResultsRepeater, selected) is { } row)
+                    {
+                        if (_selectedRow is null)
+                        {
+                            SetSelectedRow(row);
+                        }
 
-                    return;
+                        EnsureSelectedRowVisible(row);
+
+                        return;
+                    }
                 }
-            }
-        });
+            }));
     }
 
     /// <summary>
@@ -3172,6 +3235,20 @@ public sealed partial class SearchPopupWindow : Window
     /// changes, so a selection made before that finds no row. Re-apply the highlight
     /// and the lazy icon visuals as each row element is prepared.
     /// </summary>
+    private void OnRowAutomationSelectionRequested(object? sender, EventArgs e)
+    {
+        if (sender is SearchResultRowControl { Item: { } item } row)
+        {
+            // Assistive technology asks for one row at a time; mirror the mouse path,
+            // which drops the multi-selection unless the press started a drag. Leaving
+            // the old multi-selection in place makes Delete act on rows the screen
+            // reader never announced as selected.
+            ClearMultiSelection();
+            SelectResultItem(item, row);
+            _selectionAnchorIndex = _viewModel.CurrentResults.IndexOf(item);
+        }
+    }
+
     private void OnResultsElementPrepared(ItemsRepeater sender, ItemsRepeaterElementPreparedEventArgs args)
     {
         if (args.Element is not SearchResultRowControl row)
@@ -3189,6 +3266,11 @@ public sealed partial class SearchPopupWindow : Window
             : row.DataContext as SearchResultItem;
         row.PrepareItem(preparedItem);
 
+        // Assistive technology selects rows through the automation peer; route it back
+        // through the same path as a click so _selectedRow and the keyboard cursor agree.
+        row.AutomationSelectionRequested -= OnRowAutomationSelectionRequested;
+        row.AutomationSelectionRequested += OnRowAutomationSelectionRequested;
+
         // Lazy shell icon: show the real icon once resolved, otherwise the glyph block.
         // Recycled rows can be re-bound to the same item instance (no DataContextChanged),
         // so this must run on every prepare.
@@ -3196,7 +3278,7 @@ public sealed partial class SearchPopupWindow : Window
         row.SetFileColumnsVisible(_viewModel.SelectedTab?.SupportsFileSort == true);
         if (row.Item is { IconResolved: false } item)
         {
-            _ = EnrichPreparedResultRowAsync(row, item);
+            App.SafeFireAndForget(() => EnrichPreparedResultRowAsync(row, item));
         }
 
         bool isSelectedRow = _viewModel.SelectedItem is { } selected &&
@@ -3328,6 +3410,7 @@ public sealed partial class SearchPopupWindow : Window
         _rubberBandStart = position;
         _rubberBandCurrent = position;
         _rubberBandPointerInViewport = e.GetCurrentPoint(ResultsPanel).Position;
+        ResetRubberBandRowBounds();
         RubberBandRect.Visibility = Visibility.Visible;
         UpdateRubberBandRect(position, position);
         ResultsPanel.CapturePointer(e.Pointer);
@@ -3349,6 +3432,15 @@ public sealed partial class SearchPopupWindow : Window
         _rubberBandBaseSelection.Clear();
         RubberBandRect.Visibility = Visibility.Collapsed;
         ResultsPanel.ReleasePointerCaptures();
+        ResetRubberBandRowBounds();
+    }
+
+    private void ResetRubberBandRowBounds()
+    {
+        _rubberBandRowBounds.Clear();
+        _rubberBandRowBoundsSource = null;
+        _rubberBandRowBoundsCount = -1;
+        _rubberBandRowBoundsOffset = 0;
     }
 
     private void ResultsPanel_PointerCaptureLost(object sender, PointerRoutedEventArgs e)
@@ -3362,6 +3454,7 @@ public sealed partial class SearchPopupWindow : Window
         _rubberBandAutoScrollTimer?.Stop();
         _rubberBandBaseSelection.Clear();
         RubberBandRect.Visibility = Visibility.Collapsed;
+        ResetRubberBandRowBounds();
     }
 
     private void EnsureRubberBandAutoScrollTimer()
@@ -3487,16 +3580,32 @@ public sealed partial class SearchPopupWindow : Window
 
         if (_viewModel.CurrentResults is { } results)
         {
+            // Bounds are cached per gesture: recomputing TransformToVisual for
+            // every realized row on every pointer move dominated the frame.
+            if (!ReferenceEquals(_rubberBandRowBoundsSource, results) ||
+                _rubberBandRowBoundsCount != results.Count ||
+                Math.Abs(_rubberBandRowBoundsOffset - ResultsPanel.VerticalOffset) > 0.5)
+            {
+                _rubberBandRowBounds.Clear();
+                _rubberBandRowBoundsSource = results;
+                _rubberBandRowBoundsCount = results.Count;
+                _rubberBandRowBoundsOffset = ResultsPanel.VerticalOffset;
+            }
+
             for (int i = 0; i < results.Count; i++)
             {
-                if (ResultsRepeater.TryGetElement(i) is not FrameworkElement fe)
+                if (!_rubberBandRowBounds.TryGetValue(i, out Rect elementRect))
                 {
-                    continue;
-                }
+                    if (ResultsRepeater.TryGetElement(i) is not FrameworkElement fe)
+                    {
+                        continue;
+                    }
 
-                var elementRect = new Rect(
-                    fe.TransformToVisual(ResultsSurface).TransformPoint(new Point(0, 0)),
-                    new Size(fe.ActualWidth, fe.ActualHeight));
+                    elementRect = new Rect(
+                        fe.TransformToVisual(ResultsSurface).TransformPoint(new Point(0, 0)),
+                        new Size(fe.ActualWidth, fe.ActualHeight));
+                    _rubberBandRowBounds[i] = elementRect;
+                }
 
                 if (Intersects(rubberRect, elementRect))
                 {
@@ -3557,6 +3666,21 @@ public sealed partial class SearchPopupWindow : Window
         UpdateSelectionActions();
     }
 
+    /// <summary>
+    /// Drops multi-selected items that a results rebuild (background refresh or a
+    /// filter change) removed from the visible collection, so batch copy/cut/delete
+    /// never act on rows the user can no longer see.
+    /// </summary>
+    private void PruneMultiSelectionToVisibleResults()
+    {
+        if (_multiSelectedItems.Count == 0)
+        {
+            return;
+        }
+
+        _multiSelectedItems.RemoveWhere(item => !_viewModel.CurrentResults.Contains(item));
+    }
+
     private void SyncMultiSelectionVisuals()
     {
         if (_suppressMultiSelectSync)
@@ -3592,6 +3716,13 @@ public sealed partial class SearchPopupWindow : Window
 
     private MenuFlyout BuildBatchContextMenu()
     {
+        PruneMultiSelectionToVisibleResults();
+        if (_multiSelectedItems.Count == 0)
+        {
+            // Every selected row left the visible result set; there is nothing to act on.
+            return new MenuFlyout();
+        }
+
         var flyout = new MenuFlyout();
         int count = _multiSelectedItems.Count;
         bool allFileSystem = count > 0 && _multiSelectedItems.All(i =>
@@ -3651,6 +3782,7 @@ public sealed partial class SearchPopupWindow : Window
 
     private async Task CopySelectedItemsAsync(DataPackageOperation operation)
     {
+        PruneMultiSelectionToVisibleResults();
         var paths = _multiSelectedItems
             .Where(i => !string.IsNullOrWhiteSpace(i.DetailPath))
             .Select(i => i.DetailPath!)
@@ -3683,6 +3815,7 @@ public sealed partial class SearchPopupWindow : Window
 
     private async Task DeleteSelectedItemsAsync()
     {
+        PruneMultiSelectionToVisibleResults();
         var items = _multiSelectedItems
             .Where(i => !string.IsNullOrWhiteSpace(i.DetailPath))
             .ToList();
@@ -3961,18 +4094,26 @@ public sealed partial class SearchPopupWindow : Window
             DefaultButton = ContentDialogButton.Primary
         };
 
+        // R8 B8: validate while the dialog is still open so an invalid name
+        // cancels the close instead of wasting the edit after the fact.
+        dialog.PrimaryButtonClick += (_, args) =>
+        {
+            string candidate = nameBox.Text.Trim();
+            if (string.IsNullOrWhiteSpace(candidate) ||
+                candidate.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+            {
+                args.Cancel = true;
+                nameBox.Text = candidate;
+                nameBox.SelectAll();
+            }
+        };
+
         if (await dialog.ShowAsync() != ContentDialogResult.Primary)
         {
             return;
         }
 
         string newName = nameBox.Text.Trim();
-        if (string.IsNullOrWhiteSpace(newName) ||
-            newName.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
-        {
-            ShowTransientStatus(_localizationService.T("Search.Action.InvalidName"));
-            return;
-        }
 
         string? parent = Path.GetDirectoryName(path.TrimEnd(
             Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
@@ -4321,6 +4462,7 @@ public sealed partial class SearchPopupWindow : Window
 
     private void UpdateSelectionActions()
     {
+        PruneMultiSelectionToVisibleResults();
         var item = _viewModel.SelectedItem;
         bool hasMulti = _multiSelectedItems.Count > 0;
         bool show = (item is not null || hasMulti) &&
@@ -4383,7 +4525,16 @@ public sealed partial class SearchPopupWindow : Window
     {
         if (_viewModel.SelectedItem is { } item)
         {
-            await AttachItemToTodoAsync(item);
+            try
+            {
+                await AttachItemToTodoAsync(item);
+            }
+            catch (Exception ex)
+            {
+                App.Log($"[SearchPopup] Attach to todo failed: {ex.Message}");
+                ShowTransientStatus(_localizationService.T(
+                    "Search.Action.FileOperationFailed"));
+            }
         }
     }
 
@@ -4391,7 +4542,16 @@ public sealed partial class SearchPopupWindow : Window
     {
         if (_viewModel.SelectedItem is { } item)
         {
-            await SaveItemToNoteAsync(item);
+            try
+            {
+                await SaveItemToNoteAsync(item);
+            }
+            catch (Exception ex)
+            {
+                App.Log($"[SearchPopup] Save to note failed: {ex.Message}");
+                ShowTransientStatus(_localizationService.T(
+                    "Search.Action.FileOperationFailed"));
+            }
         }
     }
 

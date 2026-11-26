@@ -2408,6 +2408,21 @@ public partial class WidgetViewModel
             changed = true;
         }
 
+        // R2 ④-1: a renamed loose item's display-order entry must follow the
+        // rename. Leaving the old key behind both dropped the item to its
+        // fallback position and persisted a stale key forever.
+        int orderIndex = _stackOrder.FindIndex(key =>
+            string.Equals(
+                key,
+                LooseItemOrderKeyPrefix + normalizedSource.ToUpperInvariant(),
+                StringComparison.OrdinalIgnoreCase));
+        if (orderIndex >= 0)
+        {
+            _stackOrder[orderIndex] =
+                LooseItemOrderKeyPrefix + normalizedDestination.ToUpperInvariant();
+            changed = true;
+        }
+
         if (changed)
         {
             PersistStackCustomizations();

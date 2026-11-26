@@ -203,6 +203,45 @@ public sealed partial class FileSurfaceContent
         }
     }
 
+    private void Items_PointerExited(
+        object sender,
+        PointerRoutedEventArgs e)
+    {
+        // An un-thresholded press holds no pointer capture, so releasing
+        // it outside this surface delivers neither Released nor
+        // CaptureLost. A stale press flag then cancels legitimate item
+        // drags (see Items_DragStarting) and lets the next hover start a
+        // phantom marquee. A live box selection owns capture and is
+        // finished by its own capture-lost path instead, so a sweep that
+        // merely drags past the surface edge must not be collapsed here.
+        if (_selectionPointerPressed &&
+            !_isBoxSelecting &&
+            sender is ListViewBase listView)
+        {
+            HandleItemsPointerCaptureLost(listView);
+            _selectionStartedWithRightButton = false;
+            _selectionPressOnRowBlank = false;
+        }
+    }
+
+    /// <summary>
+    /// Ends any pending box-selection press or live sweep. Called when the
+    /// host window deactivates: the pointer has left the surface (often
+    /// released outside the window), and an un-thresholded press holds no
+    /// capture, so no Released or CaptureLost will ever arrive to clear it.
+    /// </summary>
+    internal void AbandonPendingBoxSelectionPress()
+    {
+        if (!_selectionPointerPressed && !_isBoxSelecting)
+        {
+            return;
+        }
+
+        HandleItemsPointerCaptureLost(ItemsList);
+        _selectionStartedWithRightButton = false;
+        _selectionPressOnRowBlank = false;
+    }
+
     private void HandleItemsPointerCaptureLost(ListViewBase listView)
     {
         FinishBoxSelection(listView);
@@ -254,11 +293,21 @@ public sealed partial class FileSurfaceContent
         Canvas selectionOverlay)
     {
         _selectionHits = [];
-        foreach (WidgetItem item in listView.Items
-                     .OfType<WidgetItem>()
-                     .Where(item => item is not WidgetStackItem))
+
+        // Only realized containers can be hit-tested, so walk the panel's
+        // children instead of asking for a container per item: ContainerFromItem
+        // walks the item-to-container map for every entry, and a marquee over a
+        // thousand-item folder paid that lookup a thousand times per gesture.
+        if (listView.ItemsPanelRoot is not Panel itemsPanel)
         {
-            if (listView.ContainerFromItem(item) is not SelectorItem container ||
+            return;
+        }
+
+        foreach (UIElement child in itemsPanel.Children)
+        {
+            if (child is not SelectorItem container ||
+                listView.ItemFromContainer(container) is not WidgetItem item ||
+                item is WidgetStackItem ||
                 container.Visibility != Visibility.Visible ||
                 container.ActualWidth <= 0 ||
                 container.ActualHeight <= 0)
@@ -311,6 +360,7 @@ public sealed partial class FileSurfaceContent
         }
 
         _isSynchronizingSelection = true;
+        List<WidgetItem> changed = [];
         try
         {
             // Only the delta is touched, so crossing a few items costs a few
@@ -320,6 +370,7 @@ public sealed partial class FileSurfaceContent
                          .ToArray())
             {
                 listView.SelectedItems.Remove(item);
+                changed.Add(item);
             }
 
             foreach (WidgetItem item in listView.Items
@@ -327,6 +378,7 @@ public sealed partial class FileSurfaceContent
                          .Where(item => selected.Contains(item) && !current.Contains(item)))
             {
                 listView.SelectedItems.Add(item);
+                changed.Add(item);
             }
         }
         finally
@@ -335,7 +387,7 @@ public sealed partial class FileSurfaceContent
         }
 
         UpdateSelectionCommandBar();
-        RefreshItemSelectionVisuals();
+        RefreshItemSelectionVisuals(changed);
     }
 
     private void UpdateSelectionRectangle(ListViewBase listView)
@@ -975,7 +1027,8 @@ public sealed partial class FileSurfaceContent
             if (_stackPopoverHostWindow is { WindowHandle: var handle } &&
                 handle != IntPtr.Zero)
             {
-                _ = Win32Helper.SetForegroundWindow(handle);
+                _ = Win32Helper.TrySetForegroundWindow(
+                    handle, "stack-popover-context-menu");
             }
         }
         catch
@@ -1174,6 +1227,44 @@ public sealed partial class FileSurfaceContent
         catch (InvalidOperationException)
         {
             return (windowBounds.Left, windowBounds.Top);
+        }
+    }
+
+    /// <summary>
+    /// Converts a point in <paramref name="element"/>'s coordinate space into
+    /// virtual-desktop screen pixels so a native menu can open where the gesture
+    /// happened. Returns null when the element is not in a live tree yet or the
+    /// host window handle is unavailable.
+    /// </summary>
+    private (int X, int Y)? TryGetElementScreenPoint(
+        FrameworkElement element,
+        Windows.Foundation.Point position)
+    {
+        var clientOrigin = default(Win32Helper.POINT);
+        if (element.XamlRoot is null ||
+            !Win32Helper.ClientToScreen(_hostWindowHandle, ref clientOrigin))
+        {
+            return null;
+        }
+
+        try
+        {
+            Windows.Foundation.Point inRoot = element
+                .TransformToVisual(null)
+                .TransformPoint(position);
+            double scale = element.XamlRoot.RasterizationScale;
+            if (scale <= 0)
+            {
+                scale = 1;
+            }
+
+            return (
+                clientOrigin.X + (int)Math.Round(inRoot.X * scale),
+                clientOrigin.Y + (int)Math.Round(inRoot.Y * scale));
+        }
+        catch (InvalidOperationException)
+        {
+            return null;
         }
     }
 

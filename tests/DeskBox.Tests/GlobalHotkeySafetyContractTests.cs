@@ -214,6 +214,21 @@ public sealed class GlobalHotkeySafetyContractTests
     }
 
     [Fact]
+    public void ReservedHook_AsyncHandshakeTimeoutTearsTheThreadDown()
+    {
+        string hook = Read("src/DeskBox/Services/ReservedHotkeyHookService.cs");
+
+        // R18-S2-01: WaitAsync reports a timeout by throwing, so the old
+        // `if (!await ... WaitAsync(...))` form never reached Stop() and left
+        // an installed hook behind a "not registered" state.
+        Assert.DoesNotContain(
+            "if (!await ready.Task.WaitAsync",
+            hook,
+            StringComparison.Ordinal);
+        Assert.Contains("catch (TimeoutException)", hook, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void LifecycleRecovery_ReRegistersGlobalHotkeyAfterExternalSessionChanges()
     {
         string app = Read("src/DeskBox/App.xaml.cs");

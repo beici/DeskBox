@@ -738,7 +738,7 @@ public abstract partial class WidgetWindowBase
 
         // Skip backdrop refresh during drag/resize — the window is moving
         // and the backdrop will be refreshed once when the operation ends.
-        if (IsDragging || IsResizing)
+        if (IsDragging || IsResizing || _isCollapseAnimationRendering)
         {
             return;
         }

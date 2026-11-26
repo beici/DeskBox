@@ -13,7 +13,8 @@ internal enum ResilientJsonLoadSource
 
 internal sealed record ResilientJsonLoadResult<T>(
     T Value,
-    ResilientJsonLoadSource Source);
+    ResilientJsonLoadSource Source,
+    bool PrimaryUnreadable = false);
 
 internal static class ResilientJsonStore
 {
@@ -92,7 +93,7 @@ internal static class ResilientJsonStore
                 s_unreadablePrimaries[storePath] = 0;
                 App.Log($"[{logName}] Primary store could not be read (left in place): {ex.Message}");
             }
-            catch (Exception ex)
+            catch (Exception ex) when (ex is not OutOfMemoryException)
             {
                 primaryFailed = true;
                 App.Log($"[{logName}] Primary store is invalid: {ex}");
@@ -103,11 +104,20 @@ internal static class ResilientJsonStore
             {
                 try
                 {
+                    // A successful read clears any earlier "unreadable" mark, so
+                    // a caller that retried the load (see SettingsService's
+                    // second attempt) does not leave the writer believing the
+                    // file still needs to be preserved aside on the next save.
+                    s_unreadablePrimaries.TryRemove(storePath, out _);
                     return new ResilientJsonLoadResult<T>(
                         deserialize(primaryJson),
                         ResilientJsonLoadSource.Primary);
                 }
-                catch (Exception ex)
+                // R12-A1-02: an OOM says nothing about the bytes on disk.
+                // Renaming the file on that basis would make callers' own
+                // File.Exists gates (SettingsService's unreadable-profile
+                // guard) see a missing file and let defaults overwrite it.
+                catch (Exception ex) when (ex is not OutOfMemoryException)
                 {
                     primaryFailed = true;
                     App.Log($"[{logName}] Primary store is invalid: {ex}");
@@ -169,10 +179,14 @@ internal static class ResilientJsonStore
         {
             // The unreadable primary may be newer than this backup, so leave it
             // untouched: the next successful read still sees the user's data.
+            // Report the fact upward as well: the backup's own schema stamp says
+            // nothing about the primary's, and a caller that gates writes on the
+            // loaded stamp would otherwise treat a newer file as this backup.
             App.Log($"[{logName}] Backup loaded without replacing the unreadable primary store.");
             return new ResilientJsonLoadResult<T>(
                 recovered,
-                ResilientJsonLoadSource.Backup);
+                ResilientJsonLoadSource.Backup,
+                PrimaryUnreadable: true);
         }
 
         try

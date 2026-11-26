@@ -23,22 +23,22 @@ mod windows_proxy {
     use windows::{
         Win32::{
             Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM},
+            Globalization::{CP_ACP, WideCharToMultiByte},
             Graphics::Gdi::{
-                AC_SRC_ALPHA, AC_SRC_OVER, AlphaBlend, BLENDFUNCTION, BI_RGB, BITMAP,
-                BITMAPINFO, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC,
-                GetDIBits, GetObjectW, HBITMAP, HGDIOBJ, ReleaseDC, SelectObject,
+                AC_SRC_ALPHA, AC_SRC_OVER, AlphaBlend, BI_RGB, BITMAP, BITMAPINFO, BLENDFUNCTION,
+                CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits,
+                GetObjectW, HBITMAP, HGDIOBJ, ReleaseDC, SelectObject,
             },
             Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES,
             System::{
                 Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize},
                 LibraryLoader::{
-                    GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32,
-                    LoadLibraryExW,
+                    GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
                 },
                 Threading::GetCurrentThreadId,
             },
             UI::{
-                Controls::{ILD_TRANSPARENT, IImageList, SetWindowTheme},
+                Controls::{IImageList, ILD_TRANSPARENT, SetWindowTheme},
                 HiDpi::{
                     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
                 },
@@ -46,28 +46,25 @@ mod windows_proxy {
                 Shell::{
                     CMF_EXPLORE, CMF_ITEMMENU, CMF_NORMAL, CMIC_MASK_CONTROL_DOWN,
                     CMIC_MASK_PTINVOKE, CMIC_MASK_SHIFT_DOWN, CMINVOKECOMMANDINFOEX,
-                    Common::ITEMIDLIST, GCS_VERBW, IContextMenu, IContextMenu2,
-                    IContextMenu3, IShellFolder,
-                    IShellItemImageFactory, SHBindToParent, SHCreateItemFromParsingName,
-                    SHFILEINFOW, SHGFI_ADDOVERLAYS, SHGFI_ICON, SHGFI_LARGEICON,
-                    SHGFI_OVERLAYINDEX, SHGFI_SYSICONINDEX, SHGetFileInfoW, SHGetImageList,
-                    SHParseDisplayName, SHIL_EXTRALARGE, SHIL_JUMBO, SIIGBF_BIGGERSIZEOK,
-                    SIIGBF_ICONONLY, SIIGBF_SCALEUP, SIIGBF_THUMBNAILONLY,
+                    Common::ITEMIDLIST, GCS_VERBW, IContextMenu, IContextMenu2, IContextMenu3,
+                    IShellFolder, IShellItemImageFactory, SHBindToParent,
+                    SHCreateItemFromParsingName, SHFILEINFOW, SHGFI_ADDOVERLAYS, SHGFI_ICON,
+                    SHGFI_LARGEICON, SHGFI_OVERLAYINDEX, SHGFI_SYSICONINDEX, SHGetFileInfoW,
+                    SHGetImageList, SHIL_EXTRALARGE, SHIL_JUMBO, SHParseDisplayName,
+                    SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, SIIGBF_SCALEUP, SIIGBF_THUMBNAILONLY,
                 },
                 WindowsAndMessaging::{
-                    AppendMenuW, CallNextHookEx, CreatePopupMenu, CreateWindowExW,
-                    DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW,
-                    GetClassNameW, GetIconInfo, GetMenuItemCount, GetMenuItemInfoW,
-                    GetMessageW, HICON,
-                    HMENU, ICONINFO, InsertMenuItemW, MENUITEMINFOW, MFT_SEPARATOR,
-                    MFT_STRING, MF_SEPARATOR, MIIM_FTYPE, MIIM_ID, MIIM_STRING,
-                    MSG, MSLLHOOKSTRUCT, PM_REMOVE, PeekMessageW, PostMessageW,
-                    PostThreadMessageW, RegisterClassW, SW_SHOWNORMAL, SetForegroundWindow,
-                    SetWindowsHookExW, TPM_RETURNCMD, TrackPopupMenuEx, TranslateMessage,
-                    UnhookWindowsHookEx, WH_MOUSE_LL, WINDOW_STYLE, WM_DRAWITEM,
-                    WM_INITMENUPOPUP, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_MEASUREITEM,
-                    WM_MBUTTONDOWN, WM_MENUCHAR, WM_NULL, WM_QUIT, WM_RBUTTONDOWN,
-                    WM_XBUTTONDOWN, WNDCLASSW, WS_EX_TOPMOST, WindowFromPoint,
+                    AppendMenuW, CallNextHookEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+                    DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetClassNameW,
+                    GetIconInfo, GetMenuItemCount, GetMenuItemInfoW, GetMessageW, HICON, HMENU,
+                    ICONINFO, InsertMenuItemW, MENUITEMINFOW, MF_SEPARATOR, MFT_SEPARATOR,
+                    MFT_STRING, MIIM_FTYPE, MIIM_ID, MIIM_STRING, MSG, MSLLHOOKSTRUCT, PM_REMOVE,
+                    PeekMessageW, PostMessageW, PostThreadMessageW, RegisterClassW, SW_SHOWNORMAL,
+                    SetForegroundWindow, SetWindowsHookExW, TPM_RETURNCMD, TrackPopupMenuEx,
+                    TranslateMessage, UnhookWindowsHookEx, WH_MOUSE_LL, WINDOW_STYLE, WM_DRAWITEM,
+                    WM_INITMENUPOPUP, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
+                    WM_MEASUREITEM, WM_MENUCHAR, WM_NULL, WM_QUIT, WM_RBUTTONDOWN, WM_XBUTTONDOWN,
+                    WNDCLASSW, WS_EX_TOPMOST, WindowFromPoint,
                 },
             },
         },
@@ -280,8 +277,7 @@ mod windows_proxy {
             // SAFETY: Posting WM_QUIT to the hook thread ends its pump; the
             // thread unhooks itself before acknowledging.
             unsafe {
-                let _ =
-                    PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
+                let _ = PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
             }
             let _ = self.done.recv_timeout(Duration::from_secs(2));
         }
@@ -399,14 +395,9 @@ mod windows_proxy {
             .collect();
         // SAFETY: The library name is a valid wide string that lives for the
         // call; the returned module stays loaded for the process lifetime.
-        let module = unsafe {
-            LoadLibraryExW(
-                PCWSTR(library.as_ptr()),
-                None,
-                LOAD_LIBRARY_SEARCH_SYSTEM32,
-            )
-        }
-        .ok()?;
+        let module =
+            unsafe { LoadLibraryExW(PCWSTR(library.as_ptr()), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }
+                .ok()?;
 
         // SAFETY: Each ordinal is resolved to the documented-by-community
         // signature; a missing ordinal simply disables that step.
@@ -439,15 +430,17 @@ mod windows_proxy {
                         function,
                     )
                 }),
-                refresh_color_policy: GetProcAddress(
-                    module,
-                    PCSTR(UXTHEME_REFRESH_COLOR_POLICY_ORDINAL as *const u8),
-                )
-                .map(|function| {
-                    std::mem::transmute::<unsafe extern "system" fn() -> isize, RefreshColorPolicyFn>(
-                        function,
+                refresh_color_policy:
+                    GetProcAddress(
+                        module,
+                        PCSTR(UXTHEME_REFRESH_COLOR_POLICY_ORDINAL as *const u8),
                     )
-                }),
+                    .map(|function| {
+                        std::mem::transmute::<
+                            unsafe extern "system" fn() -> isize,
+                            RefreshColorPolicyFn,
+                        >(function)
+                    }),
             })
         }
     }
@@ -489,9 +482,21 @@ mod windows_proxy {
         eprintln!(
             "menu theme applied dark={dark} mode={desired_mode} previous={previous} \
              extras={}{}{}",
-            if api.refresh_color_policy.is_some() { "R" } else { "-" },
-            if api.flush_menu_themes.is_some() { "F" } else { "-" },
-            if api.allow_dark_mode_for_window.is_some() { "W" } else { "-" },
+            if api.refresh_color_policy.is_some() {
+                "R"
+            } else {
+                "-"
+            },
+            if api.flush_menu_themes.is_some() {
+                "F"
+            } else {
+                "-"
+            },
+            if api.allow_dark_mode_for_window.is_some() {
+                "W"
+            } else {
+                "-"
+            },
         );
 
         APPLIED_MENU_THEME.store(desired, Ordering::Relaxed);
@@ -619,19 +624,15 @@ mod windows_proxy {
                 screen_y,
                 dark,
                 rename_label,
-            } => match show_context_menu(
-                &path,
-                screen_x,
-                screen_y,
-                dark,
-                rename_label.as_deref(),
-            ) {
-                Ok(exit_code) => Ok(exit_code),
-                Err(error) => {
-                    eprintln!("{error}");
-                    Ok(CONTEXT_MENU_EXIT_FAILED)
+            } => {
+                match show_context_menu(&path, screen_x, screen_y, dark, rename_label.as_deref()) {
+                    Ok(exit_code) => Ok(exit_code),
+                    Err(error) => {
+                        eprintln!("{error}");
+                        Ok(CONTEXT_MENU_EXIT_FAILED)
+                    }
                 }
-            },
+            }
             ProxyRequest::ContextMenuServer { dark } => run_context_menu_server(dark),
         }
     }
@@ -864,28 +865,22 @@ mod windows_proxy {
             for shell_image_list in [SHIL_JUMBO as i32, SHIL_EXTRALARGE as i32] {
                 // SAFETY: the image-list interface is released at the end of
                 // the iteration and the icon handle is owned by IconGuard.
-                let Ok(image_list) =
-                    (unsafe { SHGetImageList::<IImageList>(shell_image_list) })
+                let Ok(image_list) = (unsafe { SHGetImageList::<IImageList>(shell_image_list) })
                 else {
                     continue;
                 };
-                let Ok(base_icon) =
-                    (unsafe { image_list.GetIcon(base_index, ILD_TRANSPARENT.0) })
+                let Ok(base_icon) = (unsafe { image_list.GetIcon(base_index, ILD_TRANSPARENT.0) })
                 else {
                     continue;
                 };
                 let base = IconGuard(base_icon);
 
-                if shell_image_list == SHIL_JUMBO as i32
-                    && icon_artwork_is_padded(base.0)
-                {
+                if shell_image_list == SHIL_JUMBO as i32 && icon_artwork_is_padded(base.0) {
                     // Padded JUMBO frame — continue to the 48 px slot.
                     continue;
                 }
 
-                if let Some(bytes) =
-                    composite_overlay_bitmap(&image_list, base.0, overlay_index)
-                {
+                if let Some(bytes) = composite_overlay_bitmap(&image_list, base.0, overlay_index) {
                     return Ok(bytes);
                 }
 
@@ -990,13 +985,12 @@ mod windows_proxy {
         // center patch, so the source rectangle is the artwork's alpha
         // bounding box — blending the whole canvas would shrink the arrow to
         // that patch's share of the target edge.
-        let overlay_source = measure_overlay_artwork(&overlay_bitmaps.0.hbmColor)
-            .unwrap_or((
-                0,
-                0,
-                overlay_bitmap.bmWidth,
-                overlay_bitmap.bmHeight,
-            ));
+        let overlay_source = measure_overlay_artwork(&overlay_bitmaps.0.hbmColor).unwrap_or((
+            0,
+            0,
+            overlay_bitmap.bmWidth,
+            overlay_bitmap.bmHeight,
+        ));
         let overlay_edge = ((base.bmWidth.max(base.bmHeight) as i32) / 3).max(16);
         let x = 0;
         let y = base.bmHeight - overlay_edge;
@@ -1065,9 +1059,7 @@ mod windows_proxy {
             return true;
         }
 
-        let Some((left, top, width, height)) =
-            measure_overlay_artwork(&bitmaps.0.hbmColor)
-        else {
+        let Some((left, top, width, height)) = measure_overlay_artwork(&bitmaps.0.hbmColor) else {
             return true;
         };
 
@@ -1089,8 +1081,8 @@ mod windows_proxy {
         let _ = (left, top);
         // A genuine 256 px frame fills most of its canvas; the padded frame
         // centers a glyph at roughly a 32/256 share.
-        let share = (width as f64 / canvas.bmWidth as f64)
-            .min(height as f64 / canvas.bmHeight as f64);
+        let share =
+            (width as f64 / canvas.bmWidth as f64).min(height as f64 / canvas.bmHeight as f64);
         share < 0.7
     }
 
@@ -1274,8 +1266,8 @@ mod windows_proxy {
                     break;
                 }
 
-                let unclaimed = requests.len()
-                    - next_request.load(Ordering::Relaxed).min(requests.len());
+                let unclaimed =
+                    requests.len() - next_request.load(Ordering::Relaxed).min(requests.len());
                 if !spawning_exhausted
                     && workers.len() < EXTRACT_BATCH_MAX_WORKERS
                     && unclaimed > workers.len()
@@ -1291,8 +1283,7 @@ mod windows_proxy {
                                 &completed,
                                 &client_gone,
                             );
-                        })
-                    {
+                        }) {
                         Ok(handle) => workers.push(handle),
                         Err(error) => {
                             // Creating one more thread failed (the same
@@ -1358,8 +1349,7 @@ mod windows_proxy {
             } else {
                 None
             };
-            let payload =
-                extract_shell_image_payload(&request.path, request.size, request.mode);
+            let payload = extract_shell_image_payload(&request.path, request.size, request.mode);
             drop(directory_guard);
             let frame = match payload {
                 Ok(bytes) => encode_batch_frame(index as u32, 0, &bytes),
@@ -1483,8 +1473,8 @@ mod windows_proxy {
         if !matches!(requests[0].mode, ExtractionMode::Icon) || requests[0].size != 48 {
             return Err("self-test batch manifest parsed wrong icon request".to_string());
         }
-        if !matches!(requests[1].mode, ExtractionMode::Thumbnail) ||
-            requests[1].size != MAX_THUMBNAIL_SIZE
+        if !matches!(requests[1].mode, ExtractionMode::Thumbnail)
+            || requests[1].size != MAX_THUMBNAIL_SIZE
         {
             return Err("self-test batch manifest parsed wrong thumbnail request".to_string());
         }
@@ -1603,8 +1593,7 @@ mod windows_proxy {
         // is what fills the Shell's delay-generated submenus ("Send to",
         // "Open with", archiver menus) - they would open empty. TPM_RETURNCMD
         // already routes the selection through the return value.
-        let track_flags =
-            TPM_RETURNCMD.0 | TPM_LEFTALIGN | TPM_RIGHTBUTTON | TPM_VERTICAL;
+        let track_flags = TPM_RETURNCMD.0 | TPM_LEFTALIGN | TPM_RIGHTBUTTON | TPM_VERTICAL;
         // SAFETY: The proxy-owned hidden HWND is the in-process owner and its
         // window procedure forwards owner-drawn menu messages to the active
         // Shell interface.
@@ -1639,10 +1628,13 @@ mod windows_proxy {
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty());
         let parent_wide: Vec<u16> = parent_path.map(encode_wide_path).unwrap_or_default();
-        let mut parent_ansi: Vec<u8> = parent_path
-            .map(|parent| parent.to_string_lossy().into_owned().into_bytes())
-            .unwrap_or_default();
-        parent_ansi.push(0);
+        // R19-S9-02: lpDirectory is LPCSTR and is interpreted in the system ANSI
+        // code page, so it must not carry UTF-8 bytes from to_string_lossy();
+        // convert through WideCharToMultiByte(CP_ACP) instead.
+        let mut parent_ansi: Vec<u8> = parent_path.map(encode_ansi_path).unwrap_or_default();
+        if parent_ansi.is_empty() {
+            parent_ansi.push(0);
+        }
         // Capture the modifier state at invocation time; Shift+Delete and
         // friends must be reported to the handler, not polled later. The
         // high-order bit of GetKeyState means the key is down.
@@ -1688,9 +1680,7 @@ mod windows_proxy {
         // offsets are the documented IContextMenu ABI and the structure lives
         // through the call.
         if let Err(error) = unsafe {
-            context_menu.InvokeCommand(
-                (&invoke_info as *const CMINVOKECOMMANDINFOEX).cast(),
-            )
+            context_menu.InvokeCommand((&invoke_info as *const CMINVOKECOMMANDINFOEX).cast())
         } {
             // A refused command is a classified outcome, not a proxy failure:
             // the exit code lets the host say "unsupported"/"cancelled"/
@@ -1729,8 +1719,7 @@ mod windows_proxy {
     /// IContextMenu; handlers that do not implement it simply fail, which the
     /// caller treats as "unknown item".
     fn shell_menu_item_verb(context_menu: &IContextMenu, command_id: u32) -> Option<String> {
-        if command_id < CONTEXT_MENU_FIRST_COMMAND_ID || command_id > CONTEXT_MENU_LAST_COMMAND_ID
-        {
+        if command_id < CONTEXT_MENU_FIRST_COMMAND_ID || command_id > CONTEXT_MENU_LAST_COMMAND_ID {
             return None;
         }
 
@@ -1849,10 +1838,7 @@ mod windows_proxy {
     /// collide. A plain text item matches the classic Win10 menu look (no
     /// icon, no owner-draw); the trailing separator is skipped when the Shell
     /// menu already ends with one, so no blank gap is doubled.
-    fn append_host_rename_item(
-        menu: HMENU,
-        rename_label: Option<&str>,
-    ) -> Result<(), String> {
+    fn append_host_rename_item(menu: HMENU, rename_label: Option<&str>) -> Result<(), String> {
         let Some(label) = rename_label.map(str::trim) else {
             return Ok(());
         };
@@ -1872,9 +1858,7 @@ mod windows_proxy {
             };
             // SAFETY: The last item index is valid because item_count > 0 and
             // the menu is not concurrently modified on this STA thread.
-            let query = unsafe {
-                GetMenuItemInfoW(menu, (item_count - 1) as u32, true, &mut info)
-            };
+            let query = unsafe { GetMenuItemInfoW(menu, (item_count - 1) as u32, true, &mut info) };
             if query.is_ok() && info.fType == MFT_SEPARATOR {
                 separator_needed = false;
             }
@@ -2139,8 +2123,18 @@ mod windows_proxy {
         // SAFETY: The handle belongs to this process and outlives the reader
         // thread; posting a key to a window without an open menu is a no-op.
         unsafe {
-            let _ = PostMessageW(Some(owner), WM_KEYDOWN, WPARAM(VK_ESCAPE.0 as usize), LPARAM(0));
-            let _ = PostMessageW(Some(owner), WM_KEYUP, WPARAM(VK_ESCAPE.0 as usize), LPARAM(0));
+            let _ = PostMessageW(
+                Some(owner),
+                WM_KEYDOWN,
+                WPARAM(VK_ESCAPE.0 as usize),
+                LPARAM(0),
+            );
+            let _ = PostMessageW(
+                Some(owner),
+                WM_KEYUP,
+                WPARAM(VK_ESCAPE.0 as usize),
+                LPARAM(0),
+            );
         }
     }
 
@@ -2180,14 +2174,43 @@ mod windows_proxy {
             .collect()
     }
 
+    /// Converts a path into the system ANSI code page, as the Shell's ANSI
+    /// fields (`CMINVOKECOMMANDINFOEX::lpDirectory`) require. Returns an empty
+    /// vector when the path cannot be represented, which the caller turns into
+    /// a null pointer.
+    fn encode_ansi_path(path: &Path) -> Vec<u8> {
+        let wide = encode_wide_path(path);
+        if wide.is_empty() {
+            return Vec::new();
+        }
+
+        // SAFETY: `wide` is a NUL-terminated UTF-16 buffer that stays alive for
+        // both calls; the first call only measures the required byte count.
+        let needed = unsafe { WideCharToMultiByte(CP_ACP, 0, &wide, None, PCSTR::null(), None) };
+        if needed <= 0 {
+            return Vec::new();
+        }
+
+        let mut buffer = vec![0u8; needed as usize];
+        // SAFETY: `buffer` has exactly `needed` bytes of writable capacity.
+        let written = unsafe {
+            WideCharToMultiByte(CP_ACP, 0, &wide, Some(&mut buffer), PCSTR::null(), None)
+        };
+        if written <= 0 {
+            return Vec::new();
+        }
+
+        buffer.truncate(written as usize);
+        buffer
+    }
+
     fn apply_per_monitor_dpi_awareness() {
         // SAFETY: Called before any window exists in this process. The value
         // matches DeskBox's PerMonitorV2 host so screen coordinates and
         // owner-drawn menu content use the same physical pixels. A failure
         // keeps the system default and only degrades scaled displays.
         unsafe {
-            let _ =
-                SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         }
     }
 
@@ -2553,15 +2576,17 @@ mod windows_proxy {
             assert_eq!(screen_x, 120);
             assert_eq!(screen_y, -845);
             assert!(dark);
-            assert!(rename_label.is_none(), "no label field means no custom item");
+            assert!(
+                rename_label.is_none(),
+                "no label field means no custom item"
+            );
         }
 
         #[test]
         fn menu_command_payload_accepts_optional_rename_label() {
-            let (path, screen_x, screen_y, dark, rename_label) = parse_menu_command(
-                "120\t-845\tlight\tC:\\file.txt\t重命名 (&R)",
-            )
-            .expect("menu command payload with label");
+            let (path, screen_x, screen_y, dark, rename_label) =
+                parse_menu_command("120\t-845\tlight\tC:\\file.txt\t重命名 (&R)")
+                    .expect("menu command payload with label");
 
             assert_eq!(path, PathBuf::from(r"C:\file.txt"));
             assert_eq!(screen_x, 120);
@@ -2573,9 +2598,8 @@ mod windows_proxy {
                 "label may be any localized text"
             );
 
-            let (_, _, _, _, blank) =
-                parse_menu_command("120\t-845\tlight\tC:\\file.txt\t   ")
-                    .expect("whitespace-only label still parses");
+            let (_, _, _, _, blank) = parse_menu_command("120\t-845\tlight\tC:\\file.txt\t   ")
+                .expect("whitespace-only label still parses");
             assert!(blank.is_none(), "blank label means no custom item");
         }
 
@@ -2656,16 +2680,31 @@ mod windows_proxy {
                 CONTEXT_MENU_EXIT_FAILED_UNSUPPORTED,
                 "E_FAIL is the documented unrecognized-verb answer"
             );
-            assert_eq!(classify_invoke_failure(0x8000_4004), CONTEXT_MENU_EXIT_FAILED_CANCELLED);
-            assert_eq!(classify_invoke_failure(0x8007_007A), CONTEXT_MENU_EXIT_FAILED_CANCELLED);
-            assert_eq!(classify_invoke_failure(0x8007_0005), CONTEXT_MENU_EXIT_FAILED_ACCESS_DENIED);
+            assert_eq!(
+                classify_invoke_failure(0x8000_4004),
+                CONTEXT_MENU_EXIT_FAILED_CANCELLED
+            );
+            assert_eq!(
+                classify_invoke_failure(0x8007_007A),
+                CONTEXT_MENU_EXIT_FAILED_CANCELLED
+            );
+            assert_eq!(
+                classify_invoke_failure(0x8007_0005),
+                CONTEXT_MENU_EXIT_FAILED_ACCESS_DENIED
+            );
             assert_eq!(
                 classify_invoke_failure(0x8007_02E4),
                 CONTEXT_MENU_EXIT_FAILED_ACCESS_DENIED,
                 "elevation required reads as a permission problem"
             );
-            assert_eq!(classify_invoke_failure(0xC000_0005), CONTEXT_MENU_EXIT_FAILED);
-            assert_eq!(classify_invoke_failure(0x8007_0057), CONTEXT_MENU_EXIT_FAILED);
+            assert_eq!(
+                classify_invoke_failure(0xC000_0005),
+                CONTEXT_MENU_EXIT_FAILED
+            );
+            assert_eq!(
+                classify_invoke_failure(0x8007_0057),
+                CONTEXT_MENU_EXIT_FAILED
+            );
             // The custom command id must stay outside the Shell handler range
             // so a handler can never mint it.
             assert!(CONTEXT_MENU_CUSTOM_RENAME_COMMAND_ID > CONTEXT_MENU_LAST_COMMAND_ID);
@@ -2678,13 +2717,17 @@ mod windows_proxy {
             let mut push_item = |label: &str, id: u32| {
                 let wide: Vec<u16> = label.encode_utf16().chain(std::iter::once(0)).collect();
                 unsafe {
-                    AppendMenuW(menu.0, Default::default(), id as usize, PCWSTR(wide.as_ptr()))
+                    AppendMenuW(
+                        menu.0,
+                        Default::default(),
+                        id as usize,
+                        PCWSTR(wide.as_ptr()),
+                    )
                 }
                 .expect("seed item");
             };
             unsafe {
-                AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null())
-                    .expect("seed separator");
+                AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null()).expect("seed separator");
             }
             push_item("Cut", 1);
             push_item("Copy", 2);
@@ -2720,7 +2763,10 @@ mod windows_proxy {
         #[test]
         fn host_rename_item_inserts_directly_above_properties_without_separator() {
             let menu = MenuGuard(unsafe { CreatePopupMenu() }.expect("popup menu"));
-            let wide: Vec<u16> = "Properties".encode_utf16().chain(std::iter::once(0)).collect();
+            let wide: Vec<u16> = "Properties"
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
             unsafe {
                 AppendMenuW(menu.0, Default::default(), 7, PCWSTR(wide.as_ptr()))
                     .expect("seed properties");
@@ -2774,15 +2820,13 @@ mod windows_proxy {
             // Two plain Shell-style items: separator logic must see the last
             // one is not a separator and add its own.
             unsafe {
-                AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null())
-                    .expect("seed separator");
+                AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null()).expect("seed separator");
                 let item: Vec<u16> = "Open".encode_utf16().chain(std::iter::once(0)).collect();
                 AppendMenuW(menu.0, Default::default(), 1, PCWSTR(item.as_ptr()))
                     .expect("seed item");
             }
 
-            append_host_rename_item(menu.0, Some("Rename"))
-                .expect("rename item appended");
+            append_host_rename_item(menu.0, Some("Rename")).expect("rename item appended");
             let count = unsafe { GetMenuItemCount(Some(menu.0)) };
             assert_eq!(count, 4, "separator + rename appended after two items");
 
@@ -2792,8 +2836,7 @@ mod windows_proxy {
                 AppendMenuW(menu2.0, MF_SEPARATOR, 0, PCWSTR::null())
                     .expect("seed trailing separator");
             }
-            append_host_rename_item(menu2.0, Some("Rename"))
-                .expect("rename item appended");
+            append_host_rename_item(menu2.0, Some("Rename")).expect("rename item appended");
             let count2 = unsafe { GetMenuItemCount(Some(menu2.0)) };
             assert_eq!(count2, 2, "existing trailing separator is reused");
 
@@ -2804,7 +2847,6 @@ mod windows_proxy {
             let count3 = unsafe { GetMenuItemCount(Some(menu3.0)) };
             assert_eq!(count3, 0, "no custom item without a label");
         }
-
 
         #[test]
         fn icon_with_overlays_request_has_a_distinct_extraction_mode() {

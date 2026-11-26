@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.5.9 (beici enhanced build) - 2026-11-10
+
+- Adds Pomodoro and screenshot capture/annotation tools; improves capsule rendering, animation, file refresh, caches, persistence and system integration.
+- 新增番茄钟、截图与标注，修复胶囊暗化和背景闪亮，改进动画、文件刷新、缓存及数据可靠性。
+- Scope, installer details and validation: [fork release notes / 本分支发布说明](docs/releases/v1.5.9.md).
+
 ## 1.5.9 - 2026-10-23
 
 ### English

@@ -30,14 +30,44 @@ internal static class WidgetSharedImageSourceCache
 
         public required ImageSource Source { get; init; }
 
+        /// <summary>
+        /// Monotonic use stamp, so the cap can drop the least recently
+        /// resolved background instead of whichever key happens to be first.
+        /// </summary>
+        public long LastUsed { get; set; }
+
         public List<Action>? PendingFailureCallbacks { get; set; }
 
         public List<Action>? PendingSuccessCallbacks { get; set; }
     }
 
+    /// <summary>
+    /// A user who keeps picking new background images leaves one entry per
+    /// path behind: a re-pick writes a different file, so the length/stamp
+    /// revalidation never revisits the old key. Each entry pins a full-width
+    /// decoded source (about 3.5 MiB at the 1280 px decode width), so the
+    /// table is capped and the oldest settled entries are dropped. Entries
+    /// whose fill is still in flight are never evicted - that would strand
+    /// the callbacks registered on them.
+    /// </summary>
+    private const int MaxSettledEntries = 8;
+
+    /// <summary>
+    /// How long a failed decode suppresses further attempts for the same
+    /// (path, length, stamp). The pin exists to stop a burst of layout passes
+    /// from re-decoding the same broken file in one frame sequence; it must not
+    /// outlive that burst, because re-picking the same unchanged image is a
+    /// deliberate user retry (the view layer clears its own failed-path pin for
+    /// exactly that reason) and a permanent pin would degrade the widget for the
+    /// rest of the session with no way back short of a restart.
+    /// </summary>
+    private static readonly TimeSpan FailurePinLifetime = TimeSpan.FromSeconds(5);
+
     private static readonly Dictionary<string, Entry> s_entries = [];
 
-    private static readonly Dictionary<string, (long Length, DateTime LastWriteUtc)> s_failedStamps =
+    private static long s_useCounter;
+
+    private static readonly Dictionary<string, (long Length, DateTime LastWriteUtc, DateTime RecordedUtc)> s_failedStamps =
         [];
 
     public static ImageSource? TryGet(
@@ -63,11 +93,12 @@ internal static class WidgetSharedImageSourceCache
 
             if (s_failedStamps.TryGetValue(
                     filePath,
-                    out (long Length, DateTime LastWriteUtc) failed) &&
+                    out (long Length, DateTime LastWriteUtc, DateTime RecordedUtc) failed) &&
                 failed.Length == length &&
-                failed.LastWriteUtc == stamp)
+                failed.LastWriteUtc == stamp &&
+                DateTime.UtcNow - failed.RecordedUtc < FailurePinLifetime)
             {
-                // Pinned failure: keep degrading until the content changes.
+                // Pinned failure: suppress the retry burst for this exact content.
                 return null;
             }
 
@@ -77,6 +108,7 @@ internal static class WidgetSharedImageSourceCache
                 entry.Length == length &&
                 entry.LastWriteUtc == stamp)
             {
+                entry.LastUsed = ++s_useCounter;
                 if (loadFailed is not null)
                 {
                     // Pending loads take more callbacks; settled entries
@@ -102,10 +134,12 @@ internal static class WidgetSharedImageSourceCache
                 Source = sourceFactory(filePath) ??
                     throw new InvalidOperationException(
                         $"The source factory refused '{filePath}'."),
+                LastUsed = ++s_useCounter,
                 PendingFailureCallbacks = loadFailed is null ? [] : [loadFailed],
                 PendingSuccessCallbacks = loadSucceeded is null ? [] : [loadSucceeded],
             };
             s_entries[filePath] = entry;
+            EvictSettledBeyondCap();
             WidgetImageStreamLoader.Fill(
                 entry.Source,
                 filePath,
@@ -119,8 +153,55 @@ internal static class WidgetSharedImageSourceCache
         }
     }
 
+    private static void EvictSettledBeyondCap()
+    {
+        if (s_entries.Count <= MaxSettledEntries)
+        {
+            return;
+        }
+
+        var evictable = new List<KeyValuePair<string, Entry>>(s_entries.Count);
+        foreach (KeyValuePair<string, Entry> pair in s_entries)
+        {
+            if (pair.Value.PendingFailureCallbacks is null &&
+                pair.Value.PendingSuccessCallbacks is null)
+            {
+                evictable.Add(pair);
+            }
+        }
+
+        evictable.Sort((left, right) => left.Value.LastUsed.CompareTo(right.Value.LastUsed));
+        int excess = s_entries.Count - MaxSettledEntries;
+        for (int index = 0; index < evictable.Count && excess > 0; index++, excess--)
+        {
+            s_entries.Remove(evictable[index].Key);
+        }
+    }
+
+    /// <summary>Test seam: the cap is the only thing the assertions need.</summary>
+    internal static int CountForTests => s_entries.Count;
+
+    /// <summary>Test seam: lets a test start from a known-empty table.</summary>
+    internal static void ResetForTests()
+    {
+        s_entries.Clear();
+        s_failedStamps.Clear();
+    }
+
     private static void Settle(string filePath, Entry entry, bool succeeded)
     {
+        List<Action>? callbacks = succeeded
+            ? entry.PendingSuccessCallbacks
+            : entry.PendingFailureCallbacks;
+        if (callbacks is null)
+        {
+            return;
+        }
+
+        // Detach before notifying: a callback can resolve another image or
+        // re-enter settlement, but this completion owns its subscribers once.
+        entry.PendingFailureCallbacks = null;
+        entry.PendingSuccessCallbacks = null;
         if (!succeeded &&
             s_entries.TryGetValue(filePath, out Entry? current) &&
             ReferenceEquals(current, entry))
@@ -128,29 +209,29 @@ internal static class WidgetSharedImageSourceCache
             // A newer decode (a re-pick racing this load) must not be
             // evicted by an older fill's failure.
             s_entries.Remove(filePath);
-            s_failedStamps[filePath] = (entry.Length, entry.LastWriteUtc);
+            s_failedStamps[filePath] = (entry.Length, entry.LastWriteUtc, DateTime.UtcNow);
         }
 
-        List<Action>? callbacks = succeeded
-            ? entry.PendingSuccessCallbacks
-            : entry.PendingFailureCallbacks;
-        entry.PendingFailureCallbacks = null;
-        entry.PendingSuccessCallbacks = null;
-        if (callbacks is null)
+        try
         {
-            return;
+            foreach (Action callback in callbacks)
+            {
+                try
+                {
+                    callback();
+                }
+                catch (Exception ex)
+                {
+                    App.Log($"[WidgetSharedImageSourceCache] Settle callback threw: {ex.Message}");
+                }
+            }
         }
-
-        foreach (Action callback in callbacks)
+        finally
         {
-            try
-            {
-                callback();
-            }
-            catch (Exception ex)
-            {
-                App.Log($"[WidgetSharedImageSourceCache] Settle callback threw: {ex.Message}");
-            }
+            // A burst can exceed the cap while every source is pending.
+            // Recheck the live table after callbacks, which may replace this
+            // entry or start more fills; pending replacements stay protected.
+            EvictSettledBeyondCap();
         }
     }
 }

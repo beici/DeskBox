@@ -293,6 +293,7 @@ public sealed partial class ElevationNoticeWindow : Window
             var package = new Windows.ApplicationModel.DataTransfer.DataPackage();
             package.SetText(FullyElevatedRegistryCommand);
             Clipboard.SetContent(package);
+            DeskBoxClipboardWriteScope.MarkText(FullyElevatedRegistryCommand);
         }
         catch (Exception ex)
         {

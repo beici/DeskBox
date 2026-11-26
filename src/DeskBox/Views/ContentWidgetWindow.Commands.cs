@@ -143,9 +143,18 @@ public sealed partial class ContentWidgetWindow
     {
         DispatcherQueue.TryEnqueue(async () =>
         {
-            if (_contentHost.CurrentContent is IWidgetAddActionContent addActionContent)
+            // R21-V9-02: a throw inside a queued async body used to reach the
+            // unhandled-exception handler and disappear without a trace.
+            try
             {
-                await addActionContent.AddFromTitleButtonAsync();
+                if (_contentHost.CurrentContent is IWidgetAddActionContent addActionContent)
+                {
+                    await addActionContent.AddFromTitleButtonAsync();
+                }
+            }
+            catch (Exception ex)
+            {
+                App.Log($"[ContentWidget] TriggerAddAction failed: {ex}");
             }
         });
     }
@@ -420,12 +429,21 @@ public sealed partial class ContentWidgetWindow
                     _pendingClipboardColorPicker = null;
                     DispatcherQueue.TryEnqueue(async () =>
                     {
-                        if (CurrentContent is QuickCaptureWidgetContentAdapter
-                            { MaterializedSurface: { } quickCaptureSurface })
+                        // R21-V9-02: keep a failed picker open out of the
+                        // unhandled-exception sink.
+                        try
                         {
-                            await quickCaptureSurface.ShowClipboardItemColorPickerAsync(
-                                isBackground: pickerTarget == ClipboardColorPickerTarget.Background,
-                                isHoverText: pickerTarget == ClipboardColorPickerTarget.HoverText);
+                            if (CurrentContent is QuickCaptureWidgetContentAdapter
+                                { MaterializedSurface: { } quickCaptureSurface })
+                            {
+                                await quickCaptureSurface.ShowClipboardItemColorPickerAsync(
+                                    isBackground: pickerTarget == ClipboardColorPickerTarget.Background,
+                                    isHoverText: pickerTarget == ClipboardColorPickerTarget.HoverText);
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            App.Log($"[ContentWidget] Clipboard colour picker failed: {ex}");
                         }
                     });
                 }
@@ -1006,10 +1024,20 @@ public sealed partial class ContentWidgetWindow
         _isCloseWidgetPending = true;
         try
         {
-            await widgetManager.RemoveWidgetAsync(
+            // R20-V5-01: a failed settings write used to look like a successful
+            // close - the widget vanished, then came back on the next launch
+            // while its notes/assets were skipped. Surface the failure instead.
+            if (!await widgetManager.RemoveWidgetAsync(
                 _config.Id,
                 removalAction,
-                HWnd);
+                HWnd))
+            {
+                _isCloseWidgetPending = false;
+                ContentWidgetShell.ShowFeedback(new WidgetFeedbackRequest(
+                    App.Current.LocalizationService.T("Widget.DeleteWidgetFailed"),
+                    WidgetFeedbackSeverity.Error,
+                    "widget-delete-error"));
+            }
         }
         catch (Exception ex)
         {
@@ -1163,7 +1191,7 @@ public sealed partial class ContentWidgetWindow
 
         AppWindow.Show();
         base.Activate();
-        Win32Helper.SetForegroundWindow(HWnd);
+        Win32Helper.TrySetForegroundWindow(HWnd, "title-rename-editor");
     }
 
     private TextBox CreateTitleRenameEditor()
@@ -1185,6 +1213,7 @@ public sealed partial class ContentWidgetWindow
             VerticalAlignment = VerticalAlignment.Center
         };
 
+        TextCompositionTracker.Attach(editor);
         editor.KeyDown += TitleRenameEditor_KeyDown;
         editor.LostFocus += TitleRenameEditor_LostFocus;
         return editor;
@@ -1219,6 +1248,11 @@ public sealed partial class ContentWidgetWindow
     {
         if (e.Key == Windows.System.VirtualKey.Enter)
         {
+            if (TextCompositionTracker.IsComposing(sender as TextBox))
+            {
+                return;
+            }
+
             await CommitTitleRenameAsync();
             e.Handled = true;
         }

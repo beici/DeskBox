@@ -28,6 +28,46 @@ public sealed partial class SettingsWindow
 
     private async Task ChangeManagedStoragePathAsync()
     {
+        try
+        {
+            await ChangeManagedStoragePathCoreAsync();
+        }
+        catch (Exception ex)
+        {
+            // The picker and the migration dialogs handle their own expected
+            // failures; anything that still escapes would crash this async
+            // void entry point and can only leave the flow at its start, so
+            // abort with a notice instead of looping or half-migrating.
+            App.Log($"[ManagedStorageMigration] Change path flow failed: {ex.Message}");
+            await ShowManagedStorageFlowFailedDialogAsync();
+        }
+    }
+
+    private async Task ShowManagedStorageFlowFailedDialogAsync()
+    {
+        if (SettingsRoot.XamlRoot is null)
+        {
+            return;
+        }
+
+        var dialog = new ContentDialog
+        {
+            XamlRoot = SettingsRoot.XamlRoot,
+            Title = _localizationService.T("Settings.ManagedPath.Title"),
+            CloseButtonText = _localizationService.T("Common.Close"),
+            DefaultButton = ContentDialogButton.Close,
+            Content = new TextBlock
+            {
+                Text = _localizationService.T("Common.OperationFailedRetry"),
+                TextWrapping = TextWrapping.Wrap
+            }
+        };
+
+        await dialog.ShowAsync();
+    }
+
+    private async Task ChangeManagedStoragePathCoreAsync()
+    {
         while (true)
         {
 
@@ -215,6 +255,17 @@ public sealed partial class SettingsWindow
                 _localizationService.T("Settings.ManagedPath.DesktopShortcut.Title"),
                 _localizationService.T("Common.OperationFailedRetry"));
         }
+        catch (Exception ex)
+        {
+            // An exception leaves the toggle on while the shortcut state is
+            // unchanged — roll it back like the failure branch above.
+            App.Log(
+                $"[SettingsWindow] Managed-storage desktop-shortcut toggle failed: {ex.Message}");
+            SetManagedStorageDesktopShortcutToggleState(toggle, !requestedState);
+            await ShowInfoDialogAsync(
+                _localizationService.T("Settings.ManagedPath.DesktopShortcut.Title"),
+                _localizationService.T("Common.OperationFailedRetry"));
+        }
         finally
         {
             toggle.IsEnabled = true;
@@ -385,28 +436,31 @@ public sealed partial class SettingsWindow
         {
             if (SettingsRoot.XamlRoot is null) return;
 
-            var dialog = new ContentDialog
-            {
-                XamlRoot = SettingsRoot.XamlRoot,
-                Title = _localizationService.T("Settings.Update.InstallConfirmTitle"),
-                Content = new TextBlock
+            // Toast activation can open this flow while another dialog is
+            // already showing on this XamlRoot; the coordinator retries the
+            // collision instead of throwing, and giving up counts as cancel.
+            // The factory builds a fresh dialog per retry — a dialog instance
+            // that already began showing cannot be reused.
+            if (await ShowDialogWhenFreeAsync(() => new ContentDialog
                 {
-                    Text = _localizationService.T("Settings.Update.InstallConfirmBody"),
-                    TextWrapping = TextWrapping.Wrap
-                },
-                PrimaryButtonText = _localizationService.T("Settings.Update.OneClick.Install"),
-                CloseButtonText = _localizationService.T("Common.Cancel"),
-                DefaultButton = ContentDialogButton.Primary
-            };
-
-            if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+                    XamlRoot = SettingsRoot.XamlRoot,
+                    Title = _localizationService.T("Settings.Update.InstallConfirmTitle"),
+                    Content = new TextBlock
+                    {
+                        Text = _localizationService.T("Settings.Update.InstallConfirmBody"),
+                        TextWrapping = TextWrapping.Wrap
+                    },
+                    PrimaryButtonText = _localizationService.T("Settings.Update.OneClick.Install"),
+                    CloseButtonText = _localizationService.T("Common.Cancel"),
+                    DefaultButton = ContentDialogButton.Primary
+                }) != ContentDialogResult.Primary) return;
 
             if (!await CreatePreUpdateRecoverySnapshotAsync())
             {
                 return;
             }
 
-            var result = ViewModel.StartDownloadedUpdateInstall();
+            var result = await ViewModel.StartDownloadedUpdateInstallAsync();
             if (!result.Success)
             {
                 await ShowInfoDialogAsync(
@@ -575,14 +629,22 @@ public sealed partial class SettingsWindow
 
         bool wasCancelled = string.Equals(outcome, "cancelled", StringComparison.OrdinalIgnoreCase);
         bool pathMismatch = string.Equals(outcome, "path-mismatch", StringComparison.OrdinalIgnoreCase);
+        // DEF-113: the updater emits "restart-failed" when the install itself
+        // succeeded but every restart path failed, so the wording must not
+        // claim the installation failed.
+        bool restartFailed = string.Equals(outcome, "restart-failed", StringComparison.OrdinalIgnoreCase);
         string titleKey = wasCancelled
             ? "Settings.Update.InstallCancelledTitle"
-            : "Settings.Update.InstallFailedTitle";
+            : restartFailed
+                ? "Settings.Update.InstallRestartFailedTitle"
+                : "Settings.Update.InstallFailedTitle";
         string bodyKey = wasCancelled
             ? "Settings.Update.InstallCancelledBody"
             : pathMismatch
                 ? "Settings.Update.InstallPathMismatchBody"
-                : "Settings.Update.InstallFailedBody";
+                : restartFailed
+                    ? "Settings.Update.InstallRestartFailedBody"
+                    : "Settings.Update.InstallFailedBody";
 
         // Queued from the updater process exit path, so it can land while a
         // user dialog is open; route through the same coordinator as the

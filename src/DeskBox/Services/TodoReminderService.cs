@@ -679,20 +679,30 @@ public sealed class TodoReminderService : IDisposable, ITodoReminderSession
         TodoItem? changedItem,
         TodoItem? insertedItem)
     {
-        if (TodoStoreChanged is null)
+        // Snapshot at publish time: the last subscriber can unsubscribe
+        // before the dispatcher runs the closure, and reading the field
+        // there would dereference null.
+        Delegate[] handlers = TodoStoreChanged?.GetInvocationList() ?? Array.Empty<Delegate>();
+        if (handlers.Length == 0)
         {
             return;
         }
 
         void Raise()
         {
-            try
+            // Per-subscriber isolation: one throwing subscriber must not
+            // starve the rest of the multicast chain (the default invoke
+            // stops at the first failure).
+            foreach (Delegate subscriber in handlers)
             {
-                TodoStoreChanged?.Invoke(widgetId, changedItem, insertedItem);
-            }
-            catch (Exception ex)
-            {
-                App.Log($"[TodoReminder] Store-changed subscriber failed: {ex.Message}");
+                try
+                {
+                    ((Action<string, TodoItem?, TodoItem?>)subscriber)(widgetId, changedItem, insertedItem);
+                }
+                catch (Exception ex)
+                {
+                    App.Log($"[TodoReminder] Store-changed subscriber failed: {ex.Message}");
+                }
             }
         }
 

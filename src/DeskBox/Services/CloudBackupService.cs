@@ -19,6 +19,11 @@ internal sealed class CloudBackupService
     internal const string SnapshotFilePrefix = "DeskBox-CloudBackup-";
     internal const string SnapshotFileExtension = ".zip";
 
+    // R20-V5-03: snapshot names written while the device identity is missing
+    // carry this placeholder. It is shared by every install in that state, so
+    // ownership checks must not treat it as ours.
+    private const string LegacyDeviceSuffixPlaceholder = "nodevice";
+
     private readonly DeskBoxDataBackupService _backupService;
     private readonly SettingsService _settingsService;
     private readonly ICredentialStore _credentialStore;
@@ -356,8 +361,24 @@ internal sealed class CloudBackupService
             int? pruned = null;
             try
             {
-                if (!cancellationToken.IsCancellationRequested)
-                    pruned = await ApplyRetentionAsync(transport, options, cancellationToken);
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    App.Log("[CloudBackup] Retention skipped: the run was canceled after the upload.");
+                }
+                else if (!uploadVerified)
+                {
+                    // R19-S10-01: listing never confirmed this archive, so it
+                    // may not be on the server at all. Pruning now would delete
+                    // the previous snapshots while the only copy of the new one
+                    // is unknown — the remote could end up with nothing usable.
+                    App.Log(
+                        "[CloudBackup] Retention skipped: the upload could not be verified, keeping existing snapshots.");
+                }
+                else
+                {
+                    pruned = await ApplyRetentionAsync(
+                        transport, options, remoteFilePath.Split('/')[^1], cancellationToken);
+                }
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -645,8 +666,40 @@ internal sealed class CloudBackupService
     /// </summary>
     internal static string BuildRemoteSnapshotName()
     {
-        string deviceSuffix = DeviceIdentity.Id is { Length: >= 8 } id ? id[..8] : "nodevice";
+        string deviceSuffix = CurrentDeviceSuffix;
         return string.Create(CultureInfo.InvariantCulture, $"{SnapshotFilePrefix}{DateTimeOffset.UtcNow:yyyyMMdd'T'HHmmss'Z'}-{deviceSuffix}{SnapshotFileExtension}");
+    }
+
+    /// <summary>
+    /// Short device suffix embedded in snapshot names this install writes.
+    /// </summary>
+    internal static string CurrentDeviceSuffix =>
+        OwnedDeviceSuffix ?? LegacyDeviceSuffixPlaceholder;
+
+    /// <summary>
+    /// R20-V5-03: the suffix this install may claim as its own. Null when the
+    /// device identity is missing - the name placeholder is shared by every
+    /// install in that state, so claiming it as owned would let two machines
+    /// prune each other's backups.
+    /// </summary>
+    internal static string? OwnedDeviceSuffix =>
+        DeviceIdentity.Id is { Length: >= 8 } id ? id[..8] : null;
+
+    /// <summary>
+    /// True when a remote snapshot was written by this install. Retention may
+    /// only delete owned snapshots: another device's archive is not ours to
+    /// prune (R19-S1-06), and a legacy name without a device suffix could
+    /// belong to any device, so it is left alone.
+    /// </summary>
+    internal static bool IsOwnedSnapshotName(string name)
+    {
+        if (!IsSafeSnapshotBasename(name) || OwnedDeviceSuffix is not { } suffix)
+        {
+            return false;
+        }
+
+        string stem = name[..^SnapshotFileExtension.Length];
+        return stem.EndsWith("-" + suffix, StringComparison.Ordinal);
     }
 
     internal static bool IsSnapshotName(string name) =>
@@ -717,9 +770,17 @@ internal sealed class CloudBackupService
         return null;
     }
 
+    /// <summary>
+    /// Prunes this device's own snapshots beyond the retention budget.
+    /// Another device's snapshots are never deleted and never consume the
+    /// budget (R19-S1-06), and the newest owned snapshot that predates this run
+    /// is always kept, so an unverifiable new archive can never leave the
+    /// remote without a usable backup (R19-S10-01).
+    /// </summary>
     private async Task<int> ApplyRetentionAsync(
         ICloudBackupTransport transport,
         CloudBackupOptions options,
+        string uploadedName,
         CancellationToken cancellationToken)
     {
         IReadOnlyList<CloudBackupRemoteEntry> entries = await transport.ListAsync(options.RemotePath, cancellationToken);
@@ -733,14 +794,68 @@ internal sealed class CloudBackupService
                                     DateTimeOffset.MinValue)
             .ToList();
 
-        int pruned = 0;
+        // The last known-good copy: the newest owned snapshot that is not the
+        // archive this run just uploaded.
+        string? lastKnownGood = snapshots
+            .Where(e => IsOwnedSnapshotName(e.Name) &&
+                        !string.Equals(e.Name, uploadedName, StringComparison.Ordinal))
+            .Select(e => e.Name)
+            .FirstOrDefault();
+
         // Clamp defensively: a caller that skipped GetOptions' 1-50 clamp
         // would otherwise delete every remote snapshot including this one.
-        foreach (CloudBackupRemoteEntry stale in snapshots.Skip(Math.Max(1, options.RetentionCount)))
+        int retention = Math.Max(1, options.RetentionCount);
+        int pruned = 0;
+        int ownedSeen = 0;
+        int keptProtected = 0;
+        int keptForeign = 0;
+        foreach (CloudBackupRemoteEntry entry in snapshots)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            await transport.DeleteAsync($"{options.RemotePath}/{stale.Name}", cancellationToken);
+
+            if (!IsOwnedSnapshotName(entry.Name))
+            {
+                // R19-S1-06: another device's snapshot (or a legacy name with
+                // no device suffix) is not ours to prune. R20-V5-02 reports the
+                // resulting unbounded growth; deleting a peer machine's archive
+                // is the worse failure, so this stays a documented trade-off
+                // (see the R20 verification record) rather than a pruning rule.
+                keptForeign++;
+                continue;
+            }
+
+            // Retention counts this device's snapshots only, so a second
+            // device's history can never push our own budget around.
+            ownedSeen++;
+            if (ownedSeen <= retention)
+            {
+                continue;
+            }
+
+            if (string.Equals(entry.Name, uploadedName, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            if (lastKnownGood is not null &&
+                string.Equals(entry.Name, lastKnownGood, StringComparison.Ordinal))
+            {
+                keptProtected++;
+                continue;
+            }
+
+            await transport.DeleteAsync($"{options.RemotePath}/{entry.Name}", cancellationToken);
             pruned++;
+        }
+
+        if (keptProtected > 0)
+        {
+            App.Log($"[CloudBackup] Retention kept the last known-good snapshot '{lastKnownGood}'.");
+        }
+
+        if (keptForeign > 0)
+        {
+            App.Log($"[CloudBackup] Retention kept {keptForeign} snapshot(s) that this device does not own.");
         }
 
         return pruned;

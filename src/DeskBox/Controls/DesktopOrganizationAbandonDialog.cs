@@ -22,7 +22,14 @@ internal static class DesktopOrganizationAbandonDialog
     {
         if (xamlRoot is null)
         {
-            return true;
+            // Fail closed: no host root means the confirmation cannot be
+            // shown, and abandoning an interrupted restore without asking
+            // destroys the only receipts that could still recover the
+            // copies. Callers keep the banner so the user can retry.
+            App.Log(
+                "[DesktopOrganization] Abandon confirmation skipped: " +
+                "no XamlRoot; refusing to abandon without confirmation.");
+            return false;
         }
 
         var content = new StackPanel { Spacing = 12, MaxWidth = 480 };

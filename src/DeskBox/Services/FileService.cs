@@ -9,6 +9,8 @@ using System.IO.Enumeration;
 using System.Runtime.InteropServices;
 using Windows.Storage;
 using System.Collections.Concurrent;
+using System.Globalization;
+using System.Text;
 
 namespace DeskBox.Services;
 
@@ -840,6 +842,16 @@ public sealed partial class FileService
             loadShortcutTarget);
     }
 
+    /// <summary>
+    /// Decides whether an enumerated directory entry belongs in a widget.
+    /// The path always comes from an enumeration, so the entry already exists:
+    /// probing <see cref="File.Exists"/> and <see cref="Directory.Exists"/> first
+    /// only added two extra metadata round-trips per item (three syscalls
+    /// instead of one, which dominated folder counts on network paths). A
+    /// target that vanished in between now surfaces from
+    /// <see cref="File.GetAttributes"/> and is treated exactly the same way:
+    /// not displayed.
+    /// </summary>
     public static bool ShouldDisplayEntry(string path)
     {
         if (string.IsNullOrWhiteSpace(path))
@@ -849,19 +861,22 @@ public sealed partial class FileService
 
         try
         {
-            if (!File.Exists(path) && !Directory.Exists(path))
+            var attr = File.GetAttributes(path);
+            if ((attr & System.IO.FileAttributes.Hidden) != 0)
             {
                 return false;
             }
 
             var name = Path.GetFileName(path);
-            if (name.Equals("desktop.ini", StringComparison.OrdinalIgnoreCase))
-            {
-                return false;
-            }
-
-            var attr = File.GetAttributes(path);
-            return (attr & System.IO.FileAttributes.Hidden) == 0;
+            return !name.Equals("desktop.ini", StringComparison.OrdinalIgnoreCase);
+        }
+        catch (FileNotFoundException)
+        {
+            return false;
+        }
+        catch (DirectoryNotFoundException)
+        {
+            return false;
         }
         catch
         {
@@ -1581,15 +1596,21 @@ public sealed partial class FileService
                 }
             }
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException canceledException)
         {
             // Partial completion (Explorer semantics): completed items stay;
-            // the completed results ride the exception for callers.
-            throw new FileTransferCanceledException(
-                completedOperations
-                    .Select(operation => new FileTransferResult(operation.SourcePath, operation.DestinationPath))
-                    .ToList(),
-                CancellationToken.None);
+            // the completed results ride the exception for callers, keeping
+            // any item-level receipts the inner cancellation already carries
+            // (same merge as the failure path below).
+            var canceledSnapshot = completedOperations
+                .Select(operation => new FileTransferResult(operation.SourcePath, operation.DestinationPath))
+                .ToList();
+            if (canceledException is IFileTransferWithCompletedResults itemLevelResults)
+            {
+                canceledSnapshot.AddRange(itemLevelResults.CompletedResults);
+            }
+
+            throw new FileTransferCanceledException(canceledSnapshot, cancellationToken);
         }
         catch (Exception exception)
         {
@@ -1620,6 +1641,23 @@ public sealed partial class FileService
         return (File.Exists(destinationPath) || Directory.Exists(destinationPath)) &&
                !File.Exists(sourcePath) &&
                !Directory.Exists(sourcePath);
+    }
+
+    /// <summary>
+    /// R21-V6-05: confirms one entry of a cancelled shell transfer's receipt set.
+    /// A move is confirmed by the destination existing and the source being gone;
+    /// a copy keeps its source, so only the destination proves it landed. Using
+    /// the move rule for a cancelled copy dropped every successful copy and
+    /// reported "0 imported" for work that had actually happened.
+    /// </summary>
+    internal static bool IsCompletedShellTransfer(
+        string sourcePath,
+        string destinationPath,
+        bool movedSource)
+    {
+        return movedSource
+            ? IsCompletedShellMove(sourcePath, destinationPath)
+            : File.Exists(destinationPath) || Directory.Exists(destinationPath);
     }
 
     /// <summary>
@@ -1681,20 +1719,77 @@ public sealed partial class FileService
 
         return await Task.Run(() =>
         {
-            if (ownerHandle == IntPtr.Zero && IsNetworkVolumePath(normalizedPath))
+            if (ownerHandle == IntPtr.Zero &&
+                !CanRecycleHeadless(normalizedPath, HeadlessRecycleProbe))
             {
-                // FOF_ALLOWUNDO degrades to a silent permanent delete on
-                // volumes without a client-side Recycle Bin. A headless
+                // FOF_ALLOWUNDO degrades to a silent permanent delete on any
+                // volume whose Recycle Bin cannot take the item. A headless
                 // caller cannot consent to that, so refuse instead: callers
                 // treat false as "not deleted" and may retry with an owner
                 // window for the interactive Shell confirmation.
                 App.Log(
-                    $"[FileService] Refused headless recycle on a network volume: '{normalizedPath}'");
+                    $"[FileService] Refused headless recycle without a usable Recycle Bin: '{normalizedPath}'");
                 return false;
             }
 
             return DeleteEntryWithShell(normalizedPath, ownerHandle, allowUndo: true);
         });
+    }
+
+    /// <summary>
+    /// Test seam: production resolves the real Shell probe. Tests replace it
+    /// so a headless-delete regression is observable without removable media.
+    /// </summary>
+    internal Func<string, bool> HeadlessRecycleProbe { get; init; } =
+        static root => ShellRecycleBinInterop.TryQueryVolume(root, out _);
+
+    /// <summary>
+    /// True when a headless (zero-handle) recycle request can actually reach a
+    /// Recycle Bin on this path's volume. The check is deliberately fail-closed:
+    /// a network path, a non-fixed volume (USB sticks and SD cards ship without
+    /// a client-side bin), or a volume whose bin query fails all mean "this
+    /// delete would be permanent", which no headless caller may decide silently.
+    /// </summary>
+    internal static bool CanRecycleHeadless(string path)
+        => CanRecycleHeadless(
+            path,
+            root => ShellRecycleBinInterop.TryQueryVolume(root, out _));
+
+    internal static bool CanRecycleHeadless(
+        string path,
+        Func<string, bool> volumeHasRecycleBin)
+    {
+        ArgumentNullException.ThrowIfNull(volumeHasRecycleBin);
+        try
+        {
+            string fullPath = Path.GetFullPath(path);
+            // Extended-length paths keep the \\?\ prefix through GetFullPath,
+            // which would hide the drive root from the analysis below.
+            if (fullPath.StartsWith(@"\\?\", StringComparison.Ordinal) &&
+                fullPath.Length > 6 &&
+                fullPath[5] == Path.VolumeSeparatorChar)
+            {
+                fullPath = fullPath[4..];
+            }
+
+            if (IsNetworkVolumePath(fullPath))
+            {
+                return false;
+            }
+
+            string root = Path.GetPathRoot(fullPath) ?? string.Empty;
+            if (root.Length < 2 || root[1] != Path.VolumeSeparatorChar)
+            {
+                return false;
+            }
+
+            return new DriveInfo(root).DriveType == DriveType.Fixed &&
+                volumeHasRecycleBin(root);
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     /// <summary>
@@ -2004,13 +2099,71 @@ public sealed partial class FileService
             ? string.Empty
             : name.Trim();
 
+        // Fold canonically equivalent spellings together first so an NFD name
+        // and its NFC twin cannot coexist as two visually identical entries.
+        sanitized = sanitized.Normalize(NormalizationForm.FormC);
+
+        // Bidi and other format characters survive Path.GetInvalidFileNameChars
+        // (which only covers ASCII control characters and the reserved
+        // punctuation). U+202E in "invoice\u202Etxt.exe" renders as
+        // "invoicexe.txt" while still launching the executable, so replace them
+        // instead of silently keeping an invisible tail.
+        if (sanitized.Any(ch => CharUnicodeInfo.GetUnicodeCategory(ch) == UnicodeCategory.Format))
+        {
+            var formatFree = new StringBuilder(sanitized.Length);
+            foreach (char ch in sanitized)
+            {
+                formatFree.Append(
+                    CharUnicodeInfo.GetUnicodeCategory(ch) == UnicodeCategory.Format ? '-' : ch);
+            }
+
+            sanitized = formatFree.ToString();
+        }
+
         foreach (char invalidChar in Path.GetInvalidFileNameChars())
         {
             sanitized = sanitized.Replace(invalidChar, '-');
         }
 
         sanitized = sanitized.Trim().TrimEnd('.');
+
+        // Windows reserves a fixed device-name set as a bare name and as the
+        // stem before any extension ("CON.txt" collides with "CON" too).
+        // Creating such a name fails or lands on the device, so keep the
+        // sanitized name distinct with a suffix. The suffix belongs to the stem:
+        // appending it to "CON.txt" would leave the reserved stem untouched.
+        if (IsReservedWindowsDeviceName(sanitized))
+        {
+            int extensionStart = sanitized.IndexOf('.');
+            sanitized = extensionStart < 0
+                ? sanitized + "_"
+                : sanitized.Insert(extensionStart, "_");
+        }
+
         return sanitized;
+    }
+
+    private static bool IsReservedWindowsDeviceName(string candidate)
+    {
+        string stem = candidate.Split('.', 2)[0];
+        if (stem.Length is not (3 or 4))
+        {
+            return false;
+        }
+
+        if (stem.Equals("CON", StringComparison.OrdinalIgnoreCase) ||
+            stem.Equals("PRN", StringComparison.OrdinalIgnoreCase) ||
+            stem.Equals("AUX", StringComparison.OrdinalIgnoreCase) ||
+            stem.Equals("NUL", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return stem.Length == 4 &&
+            (stem.StartsWith("COM", StringComparison.OrdinalIgnoreCase) ||
+             stem.StartsWith("LPT", StringComparison.OrdinalIgnoreCase)) &&
+            char.IsAsciiDigit(stem[3]) &&
+            stem[3] is >= '1' and <= '9';
     }
 
     /// <summary>

@@ -63,6 +63,44 @@ internal static class ShellRecycleBinInterop
     }
 
     /// <summary>
+    /// True only when the given drive root's own Recycle Bin answers a real
+    /// query (S_OK). An empty bin still answers S_OK, so this is a genuine
+    /// "this volume has a bin" probe; a volume without a client-side bin
+    /// (removable media, an unavailable network share) fails the query.
+    /// It does not prove the bin will accept a specific item: quota overflow
+    /// or a NoRecycleFiles policy can still make FOF_ALLOWUNDO fall back to a
+    /// permanent delete, which is why callers keep that path silent only for
+    /// volumes that pass this probe.
+    /// </summary>
+    internal static bool TryQueryVolume(string driveRoot, out long totalItems)
+    {
+        totalItems = 0;
+        if (string.IsNullOrWhiteSpace(driveRoot))
+        {
+            return false;
+        }
+
+        try
+        {
+            var info = new SHQUERYRBINFO
+            {
+                cbSize = (uint)Marshal.SizeOf<SHQUERYRBINFO>()
+            };
+            if (SHQueryRecycleBin(driveRoot, ref info) != 0)
+            {
+                return false;
+            }
+
+            totalItems = info.totalItems;
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
     /// Empties every bin with flags 0, so the system shows its own
     /// confirmation and progress dialogs — the same behavior as the native
     /// desktop verb.

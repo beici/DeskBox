@@ -15,6 +15,11 @@ public sealed class PomodoroWidgetContentAdapter :
     WidgetContentAdapterBase,
     IWidgetResponsiveLayoutContent
 {
+    private bool _isHostWindowVisible;
+    private bool _isHostCompactCollapsed;
+    private bool _isCompactBoundsTransitionActive;
+    private (double Width, double Height, bool IsCollapsing)? _responsiveTransition;
+
     public PomodoroWidgetContentAdapter(
         WidgetConfig config,
         LocalizationService localizationService,
@@ -32,7 +37,7 @@ public sealed class PomodoroWidgetContentAdapter :
     {
     }
 
-    private PomodoroWidgetContentAdapter(
+    internal PomodoroWidgetContentAdapter(
         WidgetConfig config,
         PomodoroWidgetViewModel viewModel,
         Func<PomodoroWidgetViewModel, FrameworkElement>? viewFactory)
@@ -48,6 +53,7 @@ public sealed class PomodoroWidgetContentAdapter :
         }
 
         ViewModel = viewModel;
+        _isHostCompactCollapsed = config.IsCollapsed;
     }
 
     public PomodoroWidgetViewModel ViewModel { get; }
@@ -69,17 +75,72 @@ public sealed class PomodoroWidgetContentAdapter :
 
     public override void OnDeactivated() => ViewModel.OnDeactivated();
 
-    public override void OnWindowVisibilityChanged(bool visible) =>
+    public override void OnWindowVisibilityChanged(bool visible)
+    {
+        _isHostWindowVisible = visible;
         ViewModel.OnWindowVisibilityChanged(visible);
+        ApplyHostPresentationState();
+    }
 
-    public override void OnWindowRevealCompleted() =>
+    public override void OnWindowRevealCompleted()
+    {
         ViewModel.OnWindowRevealCompleted();
+        if (MaterializedView is PomodoroWidgetContent content)
+        {
+            content.RefreshVisiblePresentation();
+        }
+    }
+
+    public override void OnCompactStateChanged(bool collapsed)
+    {
+        _isHostCompactCollapsed = collapsed;
+        ApplyHostPresentationState();
+    }
+
+    public override void OnCompactBoundsTransitionActiveChanged(bool isActive)
+    {
+        _isCompactBoundsTransitionActive = isActive;
+        ApplyHostPresentationState();
+    }
+
+    protected override void OnViewMaterialized(FrameworkElement view)
+    {
+        if (view is not PomodoroWidgetContent content)
+        {
+            return;
+        }
+
+        if (_responsiveTransition is { } transition)
+        {
+            content.BeginResponsiveLayoutTransition(
+                transition.Width,
+                transition.Height,
+                transition.IsCollapsing);
+        }
+
+        ApplyHostPresentationState();
+    }
+
+    private void ApplyHostPresentationState()
+    {
+        if (MaterializedView is PomodoroWidgetContent content)
+        {
+            content.SetHostPresentationState(
+                _isHostWindowVisible,
+                _isHostCompactCollapsed,
+                _isCompactBoundsTransitionActive);
+        }
+    }
 
     public void BeginResponsiveLayoutTransition(
         double targetContentWidth,
         double targetContentHeight,
         bool isCollapsing)
     {
+        _responsiveTransition = (
+            targetContentWidth,
+            targetContentHeight,
+            isCollapsing);
         if (MaterializedView is PomodoroWidgetContent content)
         {
             content.BeginResponsiveLayoutTransition(
@@ -93,6 +154,7 @@ public sealed class PomodoroWidgetContentAdapter :
         double finalContentWidth,
         double finalContentHeight)
     {
+        _responsiveTransition = null;
         if (MaterializedView is PomodoroWidgetContent content)
         {
             content.CompleteResponsiveLayoutTransition(
@@ -103,6 +165,7 @@ public sealed class PomodoroWidgetContentAdapter :
 
     public void CancelResponsiveLayoutTransition()
     {
+        _responsiveTransition = null;
         if (MaterializedView is PomodoroWidgetContent content)
         {
             content.CancelResponsiveLayoutTransition();

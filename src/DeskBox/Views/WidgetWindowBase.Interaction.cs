@@ -722,6 +722,15 @@ public abstract partial class WidgetWindowBase
         {
             PersistCompletedWidgetResize(finalBounds);
         }
+        catch (Exception ex)
+        {
+            // R21-S2-01: persisting the final bounds reaches the settings store
+            // and can throw. Letting it escape skipped the whole resize cleanup
+            // chain in both pointer handlers (guide, capture, interaction depth,
+            // backdrop), leaving the window stuck in resize mode. The failure is
+            // logged instead; cleanup then runs on its normal path.
+            App.Log($"[Resize] Failed to persist completed widget resize: {ex}");
+        }
         finally
         {
             _deferInteractiveResizeConfigUpdates = false;

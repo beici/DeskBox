@@ -72,6 +72,12 @@ public sealed partial class SettingsWindow : Window
     private readonly PointerEventHandler _settingsRootPointerReleasedHandler;
     private bool _isSubclassInstalled;
     private bool _isClosed;
+    // R20-S3-03: a restore is a two-step transaction (prepare writes a shared
+    // marker, confirm authorizes it). Without this guard a second entry point —
+    // a snapshot row, a double click — re-enters the flow, deletes that marker
+    // and leaves the first confirmation applying a different archive than the
+    // one the user was shown.
+    private bool _isRestoring;
     private bool _allowRealClose;
     private bool _hasShownOnce;
     private bool _isAppearanceSliderDragging;
@@ -830,14 +836,14 @@ public sealed partial class SettingsWindow : Window
         int minHeight = ToPhysicalPixels(MinWindowHeight, scale);
         int workAreaMargin = ToPhysicalPixels(WindowWorkAreaMargin, scale);
 
-        int width = Math.Clamp(
-            desiredWidth,
-            minWidth,
-            Math.Max(minWidth, workArea.Width - workAreaMargin));
-        int height = Math.Clamp(
-            desiredHeight,
-            minHeight,
-            Math.Max(minHeight, workArea.Height - workAreaMargin));
+        // The upper bound must stay below the work area even when the design minimum is
+        // larger than the screen: clamping to Math.Max(min, workArea - margin) used to
+        // keep the window at its minimum size and push the bottom cards (including the
+        // "update now" action) off-screen on 1366x768@150% and similar configurations.
+        int maxWidth = Math.Max(1, workArea.Width - workAreaMargin);
+        int maxHeight = Math.Max(1, workArea.Height - workAreaMargin);
+        int width = Math.Clamp(desiredWidth, Math.Min(minWidth, maxWidth), maxWidth);
+        int height = Math.Clamp(desiredHeight, Math.Min(minHeight, maxHeight), maxHeight);
 
         _appWindow.Resize(new Windows.Graphics.SizeInt32(width, height));
         _appWindow.Move(new Windows.Graphics.PointInt32(
@@ -884,8 +890,14 @@ public sealed partial class SettingsWindow : Window
         {
             var minMaxInfo = Marshal.PtrToStructure<MinMaxInfo>(lParam);
             double scale = GetCurrentDpiScale();
-            minMaxInfo.MinTrackSize.X = Math.Max(minMaxInfo.MinTrackSize.X, ToPhysicalPixels(MinWindowWidth, scale));
-            minMaxInfo.MinTrackSize.Y = Math.Max(minMaxInfo.MinTrackSize.Y, ToPhysicalPixels(MinWindowHeight, scale));
+            // Cap the minimum track size by the monitor work area, otherwise the window
+            // manager refuses to shrink the window below a size that does not fit the
+            // screen and the bottom cards stay unreachable.
+            var workArea = DisplayArea.GetFromWindowId(_appWindow.Id, DisplayAreaFallback.Primary).WorkArea;
+            int maxWidth = Math.Max(1, workArea.Width - ToPhysicalPixels(WindowWorkAreaMargin, scale));
+            int maxHeight = Math.Max(1, workArea.Height - ToPhysicalPixels(WindowWorkAreaMargin, scale));
+            minMaxInfo.MinTrackSize.X = Math.Clamp(ToPhysicalPixels(MinWindowWidth, scale), 1, maxWidth);
+            minMaxInfo.MinTrackSize.Y = Math.Clamp(ToPhysicalPixels(MinWindowHeight, scale), 1, maxHeight);
             Marshal.StructureToPtr(minMaxInfo, lParam, false);
             return IntPtr.Zero;
         }

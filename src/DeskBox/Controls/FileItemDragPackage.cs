@@ -288,7 +288,10 @@ public static class FileItemDragPackage
             DeskBoxDragData.InternalFileDragTokenProperty] =
             DeskBoxDragData.InternalFileDragToken;
         dataPackage.Properties.Title = getTitle(sourcePaths);
-        dataPackage.SetText(string.Join(Environment.NewLine, sourcePaths));
+        // No text representation here either: the synchronous path above
+        // documents why (Chromium/Electron treat CF_UNICODETEXT as a text or
+        // link drop instead of files), and the deferred variant must not
+        // reintroduce it.
 
         result = new FileItemDragPackageResult(
             sourcePaths,

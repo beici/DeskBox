@@ -31,7 +31,7 @@ public sealed partial class QuickCaptureWidgetViewModel
             IsViewVisible(restoredView)
                 ? restoredView
                 : MapDefaultView(
-                    _settingsService.Settings.QuickCaptureDefaultView);
+                    _settingsService.Settings.QuickCapture.QuickCaptureDefaultView);
         _restoredViewForInitialization = null;
         OnPropertyChanged(nameof(SelectedView));
         OnPropertyChanged(nameof(IsRecordsView));
@@ -239,7 +239,7 @@ public sealed partial class QuickCaptureWidgetViewModel
         }
 
         bool copyLinkedFiles = SettingsService.NormalizeAttachmentStorageMode(
-            _settingsService.Settings.AttachmentStorageMode) == SettingsService.AttachmentStorageModeCopy;
+            _settingsService.Settings.QuickCapture.AttachmentStorageMode) == SettingsService.AttachmentStorageModeCopy;
         string[] regularPaths = uniqueFiles
             .Where(file => !file.ForceManagedCopy)
             .Select(file => file.Path)
@@ -307,7 +307,7 @@ public sealed partial class QuickCaptureWidgetViewModel
         }
 
         bool copyLinkedFiles = SettingsService.NormalizeAttachmentStorageMode(
-            _settingsService.Settings.AttachmentStorageMode) == SettingsService.AttachmentStorageModeCopy;
+            _settingsService.Settings.QuickCapture.AttachmentStorageMode) == SettingsService.AttachmentStorageModeCopy;
         string[] regularPaths = missing
             .Where(file => !file.ForceManagedCopy)
             .Select(file => file.Path)
@@ -471,7 +471,7 @@ public sealed partial class QuickCaptureWidgetViewModel
         }
 
         bool copyLinkedFiles = SettingsService.NormalizeAttachmentStorageMode(
-            _settingsService.Settings.AttachmentStorageMode) == SettingsService.AttachmentStorageModeCopy;
+            _settingsService.Settings.QuickCapture.AttachmentStorageMode) == SettingsService.AttachmentStorageModeCopy;
         QuickCaptureItem? updated = null;
         string[] regularPaths = droppedFiles
             .Where(file => !file.ForceManagedCopy)

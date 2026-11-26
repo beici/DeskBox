@@ -67,14 +67,41 @@ public static class ArchiveZipService
 
         return Task.Run(() =>
         {
-            if (format == ArchiveCompressionFormat.Tar)
+            // R19-S1-05: build the archive next to its destination and only
+            // publish the final name once it is complete. Writing straight to
+            // the destination left an unreadable half-archive behind whenever
+            // compression failed or the app was closed mid-write.
+            string tempPath = archivePath + ".tmp-" + Guid.NewGuid().ToString("N")[..8];
+            try
             {
-                WriteTar(sourcePaths, container, archivePath);
+                if (format == ArchiveCompressionFormat.Tar)
+                {
+                    WriteTar(sourcePaths, container, tempPath);
+                }
+                else
+                {
+                    WriteZip(sourcePaths, container, tempPath);
+                }
+
+                File.Move(tempPath, archivePath);
                 return archivePath;
             }
+            catch
+            {
+                try
+                {
+                    if (File.Exists(tempPath))
+                    {
+                        File.Delete(tempPath);
+                    }
+                }
+                catch (Exception cleanupError) when (cleanupError is IOException or UnauthorizedAccessException)
+                {
+                    App.LogVerbose($"[ArchiveZipService] Could not delete the partial archive '{tempPath}': {cleanupError.Message}");
+                }
 
-            WriteZip(sourcePaths, container, archivePath);
-            return archivePath;
+                throw;
+            }
         });
     }
 

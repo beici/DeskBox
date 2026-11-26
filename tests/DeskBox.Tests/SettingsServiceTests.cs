@@ -1,4 +1,4 @@
-﻿using System.Text.Json;
+using System.Text.Json;
 using System.Text.Json.Serialization;
 using DeskBox.Contracts;
 using DeskBox.Models;
@@ -184,6 +184,108 @@ public sealed class SettingsServiceTests : IDisposable
         // Byte-identical profile: the save was refused before any write.
         Assert.Equal(newerProfileJson, await File.ReadAllTextAsync(settingsPath));
         Assert.Empty(Directory.EnumerateFiles(_settingsRoot, "settings.json.bak"));
+    }
+
+    [Fact]
+    public async Task LoadAsync_NewerSchemaThatFailsToDeserializeStillStaysReadOnly()
+    {
+        // R21-S8-01: a newer build's settings.json can carry shapes this build
+        // cannot bind, so the resilient loader substitutes defaults and the
+        // recorded schema version collapsed to 0 — which made the "never
+        // overwrite a newer profile" invariant unreachable and let this build
+        // write defaults over the newer file. The raw schemaVersion is now read
+        // straight from the document even when the typed load fails.
+        const string newerProfileJson = """
+            {
+              "schemaVersion": 999,
+              "searchMaxResults": "not-a-number"
+            }
+            """;
+        string settingsPath = Path.Combine(_settingsRoot, "settings.json");
+        await File.WriteAllTextAsync(settingsPath, newerProfileJson);
+
+        var service = new SettingsService(_settingsRoot);
+        await service.LoadAsync();
+
+        Assert.Equal(SettingsLoadRecoveryState.DefaultsAfterFailure, service.LastLoadRecoveryState);
+        // Defaults are in memory, but the writer must still refuse.
+        Assert.Equal(SettingsMigrationPipeline.CurrentSchemaVersion, service.Settings.SchemaVersion);
+
+        service.Settings.SearchMaxResults = 25;
+        bool saved = await service.SaveCheckedAsync();
+
+        Assert.False(saved);
+        Assert.NotNull(service.LastPersistenceFailure);
+        Assert.Contains(
+            "schema 999 is newer than this build understands",
+            service.LastPersistenceFailure!.Message,
+            StringComparison.Ordinal);
+
+        // The resilient loader quarantines the unreadable document, so the
+        // original path may be gone; what must never happen is this build
+        // writing its default profile over it.
+        if (File.Exists(settingsPath))
+        {
+            Assert.Contains(
+                "\"schemaVersion\": 999",
+                await File.ReadAllTextAsync(settingsPath),
+                StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public async Task LoadAsync_TransientlyLockedProfileIsNeverOverwrittenByDefaults()
+    {
+        // R02-D1-01: a scanner or the indexer holding settings.json past the
+        // loader's retries used to substitute defaults and then immediately
+        // write them back, resetting a healthy profile. The document must
+        // survive both the load fallback and every refused save.
+        string settingsPath = Path.Combine(_settingsRoot, "settings.json");
+        string originalJson = JsonSerializer.Serialize(
+            new AppSettings
+            {
+                SchemaVersion = SettingsMigrationPipeline.CurrentSchemaVersion,
+                Language = "en-US",
+                SearchMaxResults = 200
+            },
+            s_jsonOptions);
+        await File.WriteAllTextAsync(settingsPath, originalJson);
+
+        using (var hold = new FileStream(
+                   settingsPath,
+                   FileMode.Open,
+                   FileAccess.ReadWrite,
+                   FileShare.None))
+        {
+            var service = new SettingsService(_settingsRoot);
+            await service.LoadAsync();
+
+            Assert.Equal(
+                SettingsLoadRecoveryState.DefaultsAfterFailure,
+                service.LastLoadRecoveryState);
+            // Defaults are in memory, but they are not the user's profile.
+            Assert.Equal(
+                SettingsService.DefaultSearchMaxResults,
+                service.Settings.SearchMaxResults);
+
+            service.Settings.SearchMaxResults = 25;
+            Assert.False(await service.SaveCheckedAsync());
+            Assert.NotNull(service.LastPersistenceFailure);
+            Assert.Contains(
+                "could not be read at startup",
+                service.LastPersistenceFailure!.Message,
+                StringComparison.Ordinal);
+        }
+
+        Assert.Equal(originalJson, await File.ReadAllTextAsync(settingsPath));
+        Assert.Empty(Directory.EnumerateFiles(_settingsRoot, "settings.json.unreadable-*"));
+        Assert.Empty(Directory.EnumerateFiles(_settingsRoot, "settings.json.corrupt-*"));
+
+        // A later launch without the lock reads the untouched profile.
+        var reloaded = new SettingsService(_settingsRoot);
+        await reloaded.LoadAsync();
+        Assert.Equal(SettingsLoadRecoveryState.Primary, reloaded.LastLoadRecoveryState);
+        Assert.Equal(200, reloaded.Settings.SearchMaxResults);
     }
 
     [Fact]

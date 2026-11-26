@@ -249,7 +249,16 @@ if (-not (Test-Path -LiteralPath $legacyManifest -PathType Leaf)) {
     throw "The DeskBox legacy install manifest is missing: '$legacyManifest'."
 }
 
-$hasPreviousManifest = -not [string]::IsNullOrWhiteSpace($PreviousManifestPath) -and
+$hasPreviousManifest = -not [string]::IsNullOrWhiteSpace($PreviousManifestPath)
+if ($hasPreviousManifest -and -not (Test-Path -LiteralPath $PreviousManifestPath -PathType Leaf)) {
+    # The caller-supplied previous manifest has gone missing. Cleanup still
+    # falls back to the exact legacy compatibility manifest — the migration
+    # flow relies on that fallback contract — but surface the miss on stderr
+    # so an operator can notice instead of it being fully silent.
+    [Console]::Error.WriteLine(
+        "WARNING: the previous DeskBox install manifest was specified but is missing: '$([System.IO.Path]::GetFullPath($PreviousManifestPath))'. Falling back to the exact legacy compatibility manifest.")
+}
+$hasPreviousManifest = $hasPreviousManifest -and
     (Test-Path -LiteralPath $PreviousManifestPath -PathType Leaf)
 if ($hasPreviousManifest) {
     $previousEntries = Read-ManifestEntries -Path $PreviousManifestPath

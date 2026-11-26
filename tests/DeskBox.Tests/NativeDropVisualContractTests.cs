@@ -56,8 +56,11 @@ public sealed class NativeDropVisualContractTests
             "target.Register();",
             window,
             StringComparison.Ordinal);
+        // P2-9: registration builds an updated copy and swaps it into the
+        // volatile field, so OLE drag-source threads never enumerate a
+        // dictionary the UI thread is mutating.
         Assert.Contains(
-            "_nativeFileDropTargets[targetWindow] = target;",
+            "_nativeFileDropTargets = updatedTargets;",
             window,
             StringComparison.Ordinal);
         Assert.Contains(

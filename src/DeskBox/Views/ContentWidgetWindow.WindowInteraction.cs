@@ -385,39 +385,60 @@ public sealed partial class ContentWidgetWindow
         App.Current.WidgetManager?.ReassertRaisedWidgetGroupAfterDeskBoxActivation(
             HWnd,
             "content-window-activated");
+
+        // Windows also raises a capsule on native activation (including focus
+        // returning from another application), without acquiring an expansion
+        // lease. Its shadow can then cover the next row indefinitely: the
+        // ordinary idle pass excludes this now-raised window. Restore the peer
+        // order through the same required, deferred path as collapse completion.
+        // An expansion or drag begun by this input retains priority until it ends.
+        if (IsCompactCollapsedState)
+        {
+            App.Current.WidgetManager?.QueueIdleWidgetZOrderNormalization(
+                "compact-window-activated", TimeSpan.Zero, requirePeerOrderRestore: true);
+        }
     }
 
     private void QueueRestoreDesktopLayerIfForegroundLeavesDeskBox()
     {
         DispatcherQueue.TryEnqueue(async () =>
         {
-            await Task.Delay(80);
-            if (!Visible ||
-                IsAtDesktopLayer ||
-                IsRaisedFromManager ||
-                ShouldDeferDesktopLayerRestore() ||
-                (DateTime.UtcNow - LastElevateForInteractionUtc).TotalMilliseconds <= 300)
+            // R21-V9-02: queued async bodies are not observed by anyone — a
+            // throw here used to vanish in the unhandled-exception sink.
+            try
             {
-                return;
-            }
+                await Task.Delay(80);
+                if (!Visible ||
+                    IsAtDesktopLayer ||
+                    IsRaisedFromManager ||
+                    ShouldDeferDesktopLayerRestore() ||
+                    (DateTime.UtcNow - LastElevateForInteractionUtc).TotalMilliseconds <= 300)
+                {
+                    return;
+                }
 
-            IntPtr foregroundWindow = Win32Helper.GetForegroundWindow();
-            if (foregroundWindow == IntPtr.Zero ||
-                App.Current.IsDeskBoxWindow(foregroundWindow))
-            {
-                // Zero means activation is mid-transition (owned popover
-                // hand-off); do not read the gap as a DeskBox leave.
-                RestoreDesktopLayerWhenIdle = false;
-                return;
-            }
+                IntPtr foregroundWindow = Win32Helper.GetForegroundWindow();
+                if (foregroundWindow == IntPtr.Zero ||
+                    App.Current.IsDeskBoxWindow(foregroundWindow))
+                {
+                    // Zero means activation is mid-transition (owned popover
+                    // hand-off); do not read the gap as a DeskBox leave.
+                    RestoreDesktopLayerWhenIdle = false;
+                    return;
+                }
 
-            RestoreDesktopLayerWhenIdle = true;
-            // Raised-session holds are decided inline: while the tray session
-            // is alive its restore monitor owns the layer; otherwise this
-            // window restores itself.
-            if (App.Current.WidgetManager is not { WidgetsRaisedFromTray: true })
+                RestoreDesktopLayerWhenIdle = true;
+                // Raised-session holds are decided inline: while the tray session
+                // is alive its restore monitor owns the layer; otherwise this
+                // window restores itself.
+                if (App.Current.WidgetManager is not { WidgetsRaisedFromTray: true })
+                {
+                    RestoreDesktopLayer(force: true);
+                }
+            }
+            catch (Exception ex)
             {
-                RestoreDesktopLayer(force: true);
+                App.Log($"[ContentWidget] Deferred desktop-layer restore failed: {ex}");
             }
         });
     }
@@ -466,18 +487,28 @@ public sealed partial class ContentWidgetWindow
         _queuedContentRevealGeneration = generation;
         if (!DispatcherQueue.TryEnqueue(async () =>
             {
-                await Task.Delay(RevealCompletedBackgroundDelayMs);
-                if (!Visible ||
-                    IsClosing ||
-                    generation != _contentVisibilityGeneration)
+                // R21-V9-02: keep a failed reveal out of the unhandled-exception
+                // sink and reset the queued generation so the next resume retries.
+                try
                 {
-                    return;
-                }
+                    await Task.Delay(RevealCompletedBackgroundDelayMs);
+                    if (!Visible ||
+                        IsClosing ||
+                        generation != _contentVisibilityGeneration)
+                    {
+                        return;
+                    }
 
-                _contentHost.OnWindowRevealCompleted();
-                PerformanceLogger.Mark(
-                    "WidgetVisibleContentResumed",
-                    $"kind={_config.WidgetKind} id={_config.Id}");
+                    _contentHost.OnWindowRevealCompleted();
+                    PerformanceLogger.Mark(
+                        "WidgetVisibleContentResumed",
+                        $"kind={_config.WidgetKind} id={_config.Id}");
+                }
+                catch (Exception ex)
+                {
+                    _queuedContentRevealGeneration = -1;
+                    App.Log($"[ContentWidget] Visible-content resume failed: {ex}");
+                }
             }))
         {
             _queuedContentRevealGeneration = -1;

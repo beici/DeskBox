@@ -215,15 +215,39 @@ public sealed class PomodoroSettingsStore
     public async Task SaveAsync(PomodoroWidgetSettings settings)
     {
         ArgumentNullException.ThrowIfNull(settings);
-        PomodoroWidgetSettings snapshot;
+        Task link;
         lock (_lock)
         {
             _cached = Normalize(Clone(settings));
-            snapshot = Clone(_cached);
+            PomodoroWidgetSettings snapshot = Clone(_cached);
+
+            // Routed through the shared write chain exactly like Update
+            // (FCFG-05): a direct PersistAsync here could interleave with a
+            // concurrent Update link and File.Replace an older snapshot
+            // over a newer one. Awaiting the link keeps SaveAsync's
+            // contract that the mutation is durable when it returns.
+            lock (s_chainLock)
+            {
+                Task predecessor = s_writeChain;
+                s_writeChain = link = Task.Run(async () =>
+                {
+                    try
+                    {
+                        await predecessor;
+                        await PersistAsync(snapshot);
+                        // Advanced only after the snapshot is on disk, then
+                        // raised, so reloading instances see the new file.
+                        AdvanceVersionAndNotify();
+                    }
+                    catch (Exception ex)
+                    {
+                        App.Log($"[PomodoroSettingsStore] Persist chain failed: {ex.Message}");
+                    }
+                });
+            }
         }
 
-        await PersistAsync(snapshot);
-        AdvanceVersionAndNotify();
+        await link;
     }
 
     /// <summary>
@@ -254,7 +278,11 @@ public sealed class PomodoroSettingsStore
         }
         catch (Exception ex)
         {
+            // Logged then rethrown: the version bump and Changed event that
+            // follow this write in the chain link must only run for a
+            // snapshot that actually reached the disk.
             App.Log($"[PomodoroSettingsStore] Failed to persist '{_storePath}': {ex.Message}");
+            throw;
         }
     }
 
