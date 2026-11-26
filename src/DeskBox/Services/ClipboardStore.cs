@@ -83,6 +83,7 @@ public sealed class ClipboardStore
     internal string ExportDirectory => _exportDirectory;
 
     private bool _hasUnparseableFutureSchema;
+    private bool _requiresPrivateMetadataCommit;
 
     public async Task<ClipboardStoreDocument> LoadAsync()
     {
@@ -108,7 +109,7 @@ public sealed class ClipboardStore
 
         bool migratedInlinePayloads = false;
         bool migratedSensitiveAtRest = false;
-        bool removedUnreadableProtected = false;
+        var migrationCandidates = new ArtifactReferences(doc.Items);
         for (int i = doc.Items.Count - 1; i >= 0; i--)
         {
             ClipboardHistoryItem item = doc.Items[i];
@@ -118,7 +119,6 @@ public sealed class ClipboardStore
                 // Cross-machine or corrupted DPAPI payload: omit gracefully instead of exposing ciphertext.
                 doc.Items.RemoveAt(i);
                 migratedInlinePayloads = true;
-                removedUnreadableProtected = true;
                 continue;
             }
 
@@ -139,56 +139,137 @@ public sealed class ClipboardStore
             }
         }
 
-        if (removedUnreadableProtected || migratedSensitiveAtRest)
-        {
-            PurgeUnreferencedLocalArtifacts(doc);
-        }
-
         if (migratedInlinePayloads)
         {
+            _requiresPrivateMetadataCommit |= migratedSensitiveAtRest;
             try
             {
-                if (migratedSensitiveAtRest)
-                {
-                    // Unlink cleartext primary and backup before saving so ResilientJsonStore
-                    // never rotates portable plaintext secrets into clipboard.json.bak.
-                    ClipboardStorageFileOps.TryDeleteFile(ResilientJsonStore.GetBackupPath(_storePath));
-                    ClipboardStorageFileOps.TryDeleteFile(_storePath);
-                }
-
                 await SaveAsync(doc).ConfigureAwait(false);
+                ArtifactReferences? committed = await PrepareCommittedArtifactCleanupAsync(doc).ConfigureAwait(false);
+                if (committed is not null)
+                {
+                    // Capture may already have written a new, unindexed image.
+                    // Migration only owns the references read before it began.
+                    CleanupCommittedArtifacts(committed, candidates: migrationCandidates);
+                }
             }
             catch
             {
-                // Keep migrated in-memory items usable even if opportunistic compaction fails.
+                // Keep both the original metadata and its payloads recoverable
+                // when opportunistic migration cannot commit.
             }
         }
 
         return doc;
     }
 
-    private void PurgeUnreferencedLocalArtifacts(ClipboardStoreDocument doc)
+    internal sealed class ArtifactReferences
     {
-        if (_hasUnparseableFutureSchema || doc.Version > CurrentVersion)
+        internal HashSet<string> Images { get; } = new(StringComparer.OrdinalIgnoreCase);
+        internal HashSet<string> Thumbnails { get; } = new(StringComparer.OrdinalIgnoreCase);
+        internal HashSet<string> Payloads { get; } = new(StringComparer.OrdinalIgnoreCase);
+        internal List<ClipboardHistoryItem> Items { get; } = [];
+
+        internal ArtifactReferences(IEnumerable<ClipboardHistoryItem> items)
         {
+            foreach (ClipboardHistoryItem item in items)
+            {
+                if (item is null) continue;
+                Items.Add(item);
+                if (!string.IsNullOrWhiteSpace(item.ImageFileName)) Images.Add(item.ImageFileName);
+                if (!string.IsNullOrWhiteSpace(item.ThumbnailFileName)) Thumbnails.Add(item.ThumbnailFileName);
+                if (!string.IsNullOrWhiteSpace(item.TextPayloadFileName)) Payloads.Add(item.TextPayloadFileName);
+                if (!string.IsNullOrWhiteSpace(item.HtmlPayloadFileName)) Payloads.Add(item.HtmlPayloadFileName);
+                if (!string.IsNullOrWhiteSpace(item.RtfPayloadFileName)) Payloads.Add(item.RtfPayloadFileName);
+            }
+        }
+    }
+
+    // Call only after SaveAsync succeeds, while the caller still serializes
+    // metadata changes. Cleanup failure never invalidates the committed primary.
+    internal async Task<ArtifactReferences?> PrepareCommittedArtifactCleanupAsync(ClipboardStoreDocument doc)
+    {
+        if (_hasUnparseableFutureSchema || doc.Version > CurrentVersion || _requiresPrivateMetadataCommit)
+        {
+            return null;
+        }
+
+        try
+        {
+            byte[] primaryBytes = await File.ReadAllBytesAsync(_storePath).ConfigureAwait(false);
+            ClipboardStoreDocument? primary = JsonSerializer.Deserialize(
+                primaryBytes, ClipboardJsonContext.Default.ClipboardStoreDocument);
+            if (primary is null || primary.Version > CurrentVersion || primary.Items is null) return null;
+
+            string backupPath = ResilientJsonStore.GetBackupPath(_storePath);
+            byte[]? backupBytes;
+            try
+            {
+                backupBytes = await File.ReadAllBytesAsync(backupPath).ConfigureAwait(false);
+            }
+            catch (FileNotFoundException)
+            {
+                backupBytes = null;
+            }
+
+            if (backupBytes is not null)
+            {
+                ClipboardStoreDocument? backup = JsonSerializer.Deserialize(
+                    backupBytes, ClipboardJsonContext.Default.ClipboardStoreDocument);
+                if (backup is null || backup.Version > CurrentVersion || backup.Items is null) return null;
+
+                // The old backup remains recoverable until this atomic commit
+                // succeeds. Never delete its referenced payloads in advance.
+                await ClipboardStorageFileOps.WriteMetadataAtomicallyAsync(
+                    backupPath, stream => stream.WriteAsync(primaryBytes).AsTask()).ConfigureAwait(false);
+            }
+
+            // A promoted backup has the same references as the durable primary;
+            // include the live document as well until the caller releases it.
+            return new ArtifactReferences(primary.Items.Concat(doc.Items));
+        }
+        catch (Exception ex)
+        {
+            App.Log($"[ClipboardStore] Artifact cleanup deferred: {ex.Message}");
+            return null;
+        }
+    }
+
+    internal void CleanupCommittedArtifacts(
+        ArtifactReferences committed,
+        IReadOnlyCollection<string>? inFlightMediaFiles = null,
+        ArtifactReferences? candidates = null)
+    {
+        if (inFlightMediaFiles is not null)
+        {
+            committed.Images.UnionWith(inFlightMediaFiles);
+            committed.Thumbnails.UnionWith(inFlightMediaFiles);
+        }
+
+        if (candidates is not null)
+        {
+            DeleteUnreferencedCandidates(ImageDirectory, candidates.Images, committed.Images);
+            DeleteUnreferencedCandidates(ThumbnailDirectory, candidates.Thumbnails, committed.Thumbnails);
+            DeleteUnreferencedCandidates(PayloadDirectory, candidates.Payloads, committed.Payloads);
             return;
         }
 
-        var referencedImages = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var referencedThumbs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var referencedPayloads = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (ClipboardHistoryItem item in doc.Items)
-        {
-            if (!string.IsNullOrWhiteSpace(item.ImageFileName)) referencedImages.Add(item.ImageFileName);
-            if (!string.IsNullOrWhiteSpace(item.ThumbnailFileName)) referencedThumbs.Add(item.ThumbnailFileName);
-            if (!string.IsNullOrWhiteSpace(item.TextPayloadFileName)) referencedPayloads.Add(item.TextPayloadFileName);
-            if (!string.IsNullOrWhiteSpace(item.HtmlPayloadFileName)) referencedPayloads.Add(item.HtmlPayloadFileName);
-            if (!string.IsNullOrWhiteSpace(item.RtfPayloadFileName)) referencedPayloads.Add(item.RtfPayloadFileName);
-        }
+        ClipboardStorageFileOps.DeleteOrphanedFiles(ImageDirectory, committed.Images);
+        ClipboardStorageFileOps.DeleteOrphanedFiles(ThumbnailDirectory, committed.Thumbnails);
+        ClipboardStorageFileOps.DeleteOrphanedFiles(PayloadDirectory, committed.Payloads);
+        CleanupOrphanedDroppedStorage(this, committed.Items);
+    }
 
-        ClipboardStorageFileOps.DeleteOrphanedFiles(ImageDirectory, referencedImages);
-        ClipboardStorageFileOps.DeleteOrphanedFiles(ThumbnailDirectory, referencedThumbs);
-        ClipboardStorageFileOps.DeleteOrphanedFiles(PayloadDirectory, referencedPayloads);
+    private static void DeleteUnreferencedCandidates(
+        string directory, IReadOnlySet<string> candidates, IReadOnlySet<string> committed)
+    {
+        foreach (string leaf in candidates)
+        {
+            if (!committed.Contains(leaf) && string.Equals(Path.GetFileName(leaf), leaf, StringComparison.Ordinal))
+            {
+                ClipboardStorageFileOps.TryDeleteFile(Path.Combine(directory, leaf));
+            }
+        }
     }
 
     public async Task SaveAsync(ClipboardStoreDocument document)
@@ -214,20 +295,37 @@ public sealed class ClipboardStore
 
         ClipboardStoreDocument persistedDocument = BuildPersistedDocument(document);
 
-        await ResilientJsonStore.SaveAsync(
-            _storePath,
-            async tempPath =>
+        if (_requiresPrivateMetadataCommit)
+        {
+            await ClipboardStorageFileOps.WriteMetadataAtomicallyAsync(
+                _storePath, SerializeAsync).ConfigureAwait(false);
+            // The protected primary is already durable. A failure to remove an
+            // old cleartext backup keeps this mode armed for the next save.
+            string backupPath = ResilientJsonStore.GetBackupPath(_storePath);
+            ClipboardStorageFileOps.TryDeleteFile(backupPath);
+            _requiresPrivateMetadataCommit = File.Exists(backupPath);
+            if (_requiresPrivateMetadataCommit)
+            {
+                App.Log("[ClipboardStore] Protected primary committed; plaintext backup retirement and artifact cleanup deferred.");
+            }
+        }
+        else
+        {
+            await ResilientJsonStore.SaveAsync(_storePath, async tempPath =>
             {
                 await using var stream = new FileStream(
                     tempPath,
                     FileMode.Create,
                     FileAccess.Write,
                     FileShare.None);
-                await JsonSerializer.SerializeAsync(
-                    stream,
-                    persistedDocument,
-                    ClipboardJsonContext.Default.ClipboardStoreDocument).ConfigureAwait(false);
+                await SerializeAsync(stream).ConfigureAwait(false);
+                await stream.FlushAsync().ConfigureAwait(false);
+                stream.Flush(flushToDisk: true);
             }).ConfigureAwait(false);
+        }
+
+        Task SerializeAsync(Stream stream) => JsonSerializer.SerializeAsync(
+            stream, persistedDocument, ClipboardJsonContext.Default.ClipboardStoreDocument);
     }
 
     /// <summary>
@@ -470,45 +568,11 @@ public sealed class ClipboardStore
 
         ClipboardStoreDocument doc = await store.LoadAsync().ConfigureAwait(false);
         int removed = doc.Items.RemoveAll(static x => !x.IsPinned);
-        var referencedImages = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var referencedThumbs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var referencedPayloads = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (ClipboardHistoryItem item in doc.Items)
+        await store.SaveAsync(doc).ConfigureAwait(false);
+        ArtifactReferences? committed = await store.PrepareCommittedArtifactCleanupAsync(doc).ConfigureAwait(false);
+        if (committed is not null)
         {
-            if (!string.IsNullOrWhiteSpace(item.ImageFileName))
-            {
-                referencedImages.Add(item.ImageFileName);
-            }
-
-            if (!string.IsNullOrWhiteSpace(item.ThumbnailFileName))
-            {
-                referencedThumbs.Add(item.ThumbnailFileName);
-            }
-
-            if (!string.IsNullOrWhiteSpace(item.TextPayloadFileName))
-            {
-                referencedPayloads.Add(item.TextPayloadFileName);
-            }
-
-            if (!string.IsNullOrWhiteSpace(item.HtmlPayloadFileName))
-            {
-                referencedPayloads.Add(item.HtmlPayloadFileName);
-            }
-
-            if (!string.IsNullOrWhiteSpace(item.RtfPayloadFileName))
-            {
-                referencedPayloads.Add(item.RtfPayloadFileName);
-            }
-        }
-
-        ClipboardStorageFileOps.DeleteOrphanedFiles(store.ImageDirectory, referencedImages);
-        ClipboardStorageFileOps.DeleteOrphanedFiles(store.ThumbnailDirectory, referencedThumbs);
-        ClipboardStorageFileOps.DeleteOrphanedFiles(store.PayloadDirectory, referencedPayloads);
-        CleanupOrphanedDroppedStorage(store, doc.Items);
-
-        if (removed > 0)
-        {
-            await store.SaveAsync(doc).ConfigureAwait(false);
+            store.CleanupCommittedArtifacts(committed);
         }
 
         return removed;
@@ -527,19 +591,13 @@ public sealed class ClipboardStore
 
         ClipboardStoreDocument doc = await store.LoadAsync().ConfigureAwait(false);
         int removed = doc.Items.Count;
-        bool hadObserved = doc.ObservedApps.Count > 0;
         doc.Items.Clear();
         doc.ObservedApps.Clear();
-
-        var empty = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        ClipboardStorageFileOps.DeleteOrphanedFiles(store.ImageDirectory, empty);
-        ClipboardStorageFileOps.DeleteOrphanedFiles(store.ThumbnailDirectory, empty);
-        ClipboardStorageFileOps.DeleteOrphanedFiles(store.PayloadDirectory, empty);
-        CleanupOrphanedDroppedStorage(store, []);
-
-        if (removed > 0 || hadObserved || File.Exists(store.StorePath))
+        await store.SaveAsync(doc).ConfigureAwait(false);
+        ArtifactReferences? committed = await store.PrepareCommittedArtifactCleanupAsync(doc).ConfigureAwait(false);
+        if (committed is not null)
         {
-            await store.SaveAsync(doc).ConfigureAwait(false);
+            store.CleanupCommittedArtifacts(committed);
         }
 
         return removed;
@@ -948,7 +1006,7 @@ public sealed class ClipboardStore
             string newLeaf = newHashHex + ext;
             if (!string.Equals(oldLeaf, newLeaf, StringComparison.OrdinalIgnoreCase))
             {
-                if (!TryMoveMediaLeaf(ImageDirectory, oldLeaf, newLeaf))
+                if (!TryCopyMediaLeaf(ImageDirectory, oldLeaf, newLeaf))
                 {
                     return false;
                 }
@@ -958,7 +1016,7 @@ public sealed class ClipboardStore
                     : oldLeaf;
                 string newThumbLeaf = newHashHex + Path.GetExtension(oldThumbLeaf);
                 bool hasMovedThumb = File.Exists(Path.Combine(ThumbnailDirectory, oldThumbLeaf)) &&
-                    TryMoveMediaLeaf(ThumbnailDirectory, oldThumbLeaf, newThumbLeaf);
+                    TryCopyMediaLeaf(ThumbnailDirectory, oldThumbLeaf, newThumbLeaf);
                 item.ImageFileName = newLeaf;
                 item.ThumbnailFileName = hasMovedThumb || File.Exists(Path.Combine(ThumbnailDirectory, newThumbLeaf))
                     ? newThumbLeaf
@@ -978,7 +1036,7 @@ public sealed class ClipboardStore
         return false;
     }
 
-    private static bool TryMoveMediaLeaf(string directory, string oldLeaf, string newLeaf)
+    private static bool TryCopyMediaLeaf(string directory, string oldLeaf, string newLeaf)
     {
         string source = Path.Combine(directory, oldLeaf);
         string target = Path.Combine(directory, newLeaf);
@@ -990,7 +1048,6 @@ public sealed class ClipboardStore
             }
 
             ClipboardStorageFileOps.CopyRawFileOverwrite(source, target);
-            ClipboardStorageFileOps.TryDeleteFile(source);
             return true;
         }
         catch
@@ -1142,11 +1199,6 @@ public sealed class ClipboardStore
 
         string newFileName = await WriteTextPayloadIfMissingAsync(prefix, extension, plain, encryptWithDpapi: true, CancellationToken.None)
             .ConfigureAwait(false);
-        if (!string.Equals(newFileName, payloadFileName, StringComparison.OrdinalIgnoreCase))
-        {
-            ClipboardStorageFileOps.TryDeleteFile(fullPath);
-        }
-
         return (true, true, newFileName);
     }
 

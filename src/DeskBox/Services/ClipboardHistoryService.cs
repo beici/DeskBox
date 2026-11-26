@@ -51,12 +51,14 @@ public sealed partial class ClipboardHistoryService : IDisposable
     private CancellationTokenSource? _monitoringCts;
     private CancellationTokenSource? _saveDebounceCts;
     private ClipboardStoreDocument? _cachedDocument;
+    private bool _artifactCleanupPending;
     private volatile IReadOnlyList<ClipboardHistoryItem> _itemsSnapshot = Array.Empty<ClipboardHistoryItem>();
     private volatile IReadOnlyList<ClipboardObservedApp> _observedAppsSnapshot = Array.Empty<ClipboardObservedApp>();
     private volatile string? _currentClipboardContentHash;
     private readonly object _inFlightMediaGate = new();
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> _inFlightMediaFiles =
         new(StringComparer.OrdinalIgnoreCase);
+    private int _inFlightDroppedStagingCount;
     private volatile string? _lastExternalCapturedItemId;
     private int _capturePendingCount;
     private int _captureInFlight;
@@ -554,7 +556,7 @@ public sealed partial class ClipboardHistoryService : IDisposable
             item.UpdatedAtUtcTicks = DateTime.UtcNow.Ticks;
 
             _ = await _store.ExternalizeItemPayloadsAsync(item).ConfigureAwait(false);
-            CleanupOrphanedMediaLocked(doc);
+            MarkArtifactCleanupPendingLocked(doc);
             ScheduleSave();
             RaiseHistoryChanged();
             return item;
@@ -577,7 +579,7 @@ public sealed partial class ClipboardHistoryService : IDisposable
                 return false;
             }
 
-            CleanupOrphanedMediaLocked(doc);
+            MarkArtifactCleanupPendingLocked(doc);
             await FlushSaveLockedAsync(doc).ConfigureAwait(false);
             RemoveFromPasteQueue([itemId]);
             RaiseHistoryChanged();
@@ -653,7 +655,7 @@ public sealed partial class ClipboardHistoryService : IDisposable
                 return 0;
             }
 
-            CleanupOrphanedMediaLocked(doc);
+            MarkArtifactCleanupPendingLocked(doc);
             await FlushSaveLockedAsync(doc).ConfigureAwait(false);
             RemoveFromPasteQueue(idSet);
             RaiseHistoryChanged();
@@ -673,7 +675,7 @@ public sealed partial class ClipboardHistoryService : IDisposable
             ClipboardStoreDocument doc = await EnsureLoadedLockedAsync().ConfigureAwait(false);
             var removedIds = doc.Items.Where(x => !x.IsPinned).Select(x => x.Id).ToList();
             int removed = doc.Items.RemoveAll(x => !x.IsPinned);
-            CleanupOrphanedMediaLocked(doc);
+            MarkArtifactCleanupPendingLocked(doc);
             await FlushSaveLockedAsync(doc).ConfigureAwait(false);
             if (removedIds.Count > 0)
             {
@@ -701,7 +703,7 @@ public sealed partial class ClipboardHistoryService : IDisposable
             doc.ObservedApps.Clear();
             _currentClipboardContentHash = null;
             _lastExternalCapturedItemId = null;
-            CleanupOrphanedMediaLocked(doc);
+            MarkArtifactCleanupPendingLocked(doc);
             await FlushSaveLockedAsync(doc).ConfigureAwait(false);
             RaiseHistoryChanged();
             return removed;
@@ -785,7 +787,7 @@ public sealed partial class ClipboardHistoryService : IDisposable
                             StringComparison.Ordinal))
                     {
                         doc.Items.Remove(target);
-                        CleanupOrphanedMediaLocked(doc);
+                        MarkArtifactCleanupPendingLocked(doc);
                         await FlushSaveLockedAsync(doc).ConfigureAwait(false);
                         RemoveFromPasteQueue([itemId]);
                         RaiseHistoryChanged();
@@ -1498,10 +1500,24 @@ public sealed partial class ClipboardHistoryService : IDisposable
             return 0;
         }
 
-        string durableRoot = _store.DroppedDirectory;
-        IReadOnlyList<string> durablePaths = await Task.Run(() =>
-            DropStagingFileOps.PersistTemporaryDroppedFiles(files, durableRoot)).ConfigureAwait(false);
-        return await ImportDroppedFilesAsync((IEnumerable<string>)durablePaths).ConfigureAwait(false);
+        lock (_inFlightMediaGate)
+        {
+            _inFlightDroppedStagingCount++;
+        }
+        try
+        {
+            string durableRoot = _store.DroppedDirectory;
+            IReadOnlyList<string> durablePaths = await Task.Run(() =>
+                DropStagingFileOps.PersistTemporaryDroppedFiles(files, durableRoot)).ConfigureAwait(false);
+            return await ImportDroppedFilesAsync((IEnumerable<string>)durablePaths).ConfigureAwait(false);
+        }
+        finally
+        {
+            lock (_inFlightMediaGate)
+            {
+                _inFlightDroppedStagingCount--;
+            }
+        }
     }
 
     public async Task<int> ImportDroppedFilesAsync(IEnumerable<string> paths)
@@ -2845,60 +2861,39 @@ public sealed partial class ClipboardHistoryService : IDisposable
 
         if (removedAny)
         {
-            CleanupOrphanedMediaLocked(doc);
+            MarkArtifactCleanupPendingLocked(doc);
         }
 
         return removedAny;
     }
 
-    private void CleanupOrphanedMediaLocked(ClipboardStoreDocument doc)
+    private void MarkArtifactCleanupPendingLocked(ClipboardStoreDocument doc)
     {
-        if (doc.Version > ClipboardStore.CurrentVersion)
+        if (doc.Version <= ClipboardStore.CurrentVersion)
         {
-            return;
+            _artifactCleanupPending = true;
+        }
+    }
+
+    private async Task CleanupPendingArtifactsLockedAsync(ClipboardStoreDocument doc)
+    {
+        if (!_artifactCleanupPending) return;
+
+        ClipboardStore.ArtifactReferences? committed = await _store.PrepareCommittedArtifactCleanupAsync(doc)
+            .ConfigureAwait(false);
+        if (committed is null) return;
+
+        // Capture takes this same gate before writing media. Read the leases
+        // after asynchronous backup advancement and hold them through deletion.
+        lock (_inFlightMediaGate)
+        {
+            // Staging has not exposed its final paths to the index yet. Keep
+            // cleanup pending until every concurrent batch has left that gap.
+            if (_inFlightDroppedStagingCount > 0) return;
+            _store.CleanupCommittedArtifacts(committed, _inFlightMediaFiles.Keys.ToArray());
         }
 
-        var referencedImages = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var referencedThumbs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var referencedPayloads = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (ClipboardHistoryItem item in doc.Items)
-        {
-            if (!string.IsNullOrWhiteSpace(item.ImageFileName))
-            {
-                referencedImages.Add(item.ImageFileName);
-            }
-
-            if (!string.IsNullOrWhiteSpace(item.ThumbnailFileName))
-            {
-                referencedThumbs.Add(item.ThumbnailFileName);
-            }
-
-            if (!string.IsNullOrWhiteSpace(item.TextPayloadFileName))
-            {
-                referencedPayloads.Add(item.TextPayloadFileName);
-            }
-
-            if (!string.IsNullOrWhiteSpace(item.HtmlPayloadFileName))
-            {
-                referencedPayloads.Add(item.HtmlPayloadFileName);
-            }
-
-            if (!string.IsNullOrWhiteSpace(item.RtfPayloadFileName))
-            {
-                referencedPayloads.Add(item.RtfPayloadFileName);
-            }
-        }
-
-        foreach (string inFlight in _inFlightMediaFiles.Keys)
-        {
-            referencedImages.Add(inFlight);
-            referencedThumbs.Add(inFlight);
-        }
-
-        ClipboardStorageFileOps.DeleteOrphanedFiles(_store.ImageDirectory, referencedImages);
-        ClipboardStorageFileOps.DeleteOrphanedFiles(_store.ThumbnailDirectory, referencedThumbs);
-        ClipboardStorageFileOps.DeleteOrphanedFiles(_store.PayloadDirectory, referencedPayloads);
-        ClipboardStore.CleanupOrphanedDroppedStorage(_store, doc.Items);
+        _artifactCleanupPending = false;
     }
 
     private async Task<ClipboardStoreDocument> EnsureLoadedLockedAsync()
@@ -2984,6 +2979,7 @@ public sealed partial class ClipboardHistoryService : IDisposable
             if (_cachedDocument is not null)
             {
                 await _store.SaveAsync(_cachedDocument).ConfigureAwait(false);
+                await CleanupPendingArtifactsLockedAsync(_cachedDocument).ConfigureAwait(false);
             }
         }
         catch (Exception ex)
@@ -3002,6 +2998,7 @@ public sealed partial class ClipboardHistoryService : IDisposable
         _saveDebounceCts?.Dispose();
         _saveDebounceCts = null;
         await _store.SaveAsync(doc).ConfigureAwait(false);
+        await CleanupPendingArtifactsLockedAsync(doc).ConfigureAwait(false);
     }
 
     private void OnSettingsChanged()

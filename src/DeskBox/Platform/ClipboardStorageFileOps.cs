@@ -6,6 +6,10 @@ namespace DeskBox.Platform;
 /// </summary>
 internal static class ClipboardStorageFileOps
 {
+    private const int SharingViolationHResult = unchecked((int)0x80070020);
+    private const int UnableToRemoveReplacedFileHResult = unchecked((int)0x80070497);
+    private const int AtomicCommitRetryCount = 2;
+
     public static ReadOnlySpan<byte> DpapiMediaMagic => "DBXDPAPI1\0"u8;
 
     public static bool IsDpapiProtectedMediaFile(string? path)
@@ -97,13 +101,71 @@ internal static class ClipboardStorageFileOps
         string tempPath = $"{targetPath}.{Guid.NewGuid():N}.tmp";
         try
         {
-            await File.WriteAllBytesAsync(tempPath, bytes, cancellationToken).ConfigureAwait(false);
+            await WriteDurableBytesAsync(tempPath, bytes, cancellationToken).ConfigureAwait(false);
             File.Move(tempPath, targetPath, overwrite: true);
         }
         finally
         {
             TryDeleteFile(tempPath);
         }
+    }
+
+    /// <summary>
+    /// Commits metadata without rotating the previous plaintext primary into a
+    /// backup. A failed replace leaves the old primary available for retry; an
+    /// in-place fallback would violate that boundary, so it is never used here.
+    /// </summary>
+    public static async Task WriteMetadataAtomicallyAsync(string targetPath, Func<Stream, Task> writeAsync)
+    {
+        string? directory = Path.GetDirectoryName(targetPath);
+        if (!string.IsNullOrWhiteSpace(directory)) Directory.CreateDirectory(directory);
+        string tempPath = $"{targetPath}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            await using (var stream = new FileStream(
+                tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None,
+                bufferSize: 16384, useAsync: true))
+            {
+                await writeAsync(stream).ConfigureAwait(false);
+                await stream.FlushAsync().ConfigureAwait(false);
+                stream.Flush(flushToDisk: true);
+            }
+
+            for (int attempt = 0; ; attempt++)
+            {
+                try
+                {
+                    if (File.Exists(targetPath))
+                    {
+                        File.Replace(tempPath, targetPath, destinationBackupFileName: null, ignoreMetadataErrors: true);
+                    }
+                    else
+                    {
+                        File.Move(tempPath, targetPath);
+                    }
+                    return;
+                }
+                catch (IOException ex) when (attempt < AtomicCommitRetryCount &&
+                    (ex.HResult is SharingViolationHResult or UnableToRemoveReplacedFileHResult) &&
+                    File.Exists(tempPath))
+                {
+                    await Task.Delay(TimeSpan.FromMilliseconds(50 * (attempt + 1))).ConfigureAwait(false);
+                }
+            }
+        }
+        finally
+        {
+            TryDeleteFile(tempPath);
+        }
+    }
+
+    private static async Task WriteDurableBytesAsync(string path, byte[] bytes, CancellationToken cancellationToken)
+    {
+        await using var stream = new FileStream(
+            path, FileMode.CreateNew, FileAccess.Write, FileShare.None, bufferSize: 16384, useAsync: true);
+        await stream.WriteAsync(bytes, cancellationToken).ConfigureAwait(false);
+        await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
+        stream.Flush(flushToDisk: true);
     }
 
     public static bool TryReadMediaBytes(string? path, out byte[] plainBytes)
@@ -277,7 +339,20 @@ internal static class ClipboardStorageFileOps
             Directory.CreateDirectory(directory);
         }
 
-        File.Copy(sourcePath, destinationPath, overwrite: true);
+        string tempPath = $"{destinationPath}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            File.Copy(sourcePath, tempPath);
+            using (var stream = new FileStream(tempPath, FileMode.Open, FileAccess.Write, FileShare.None))
+            {
+                stream.Flush(flushToDisk: true);
+            }
+            File.Move(tempPath, destinationPath, overwrite: true);
+        }
+        finally
+        {
+            TryDeleteFile(tempPath);
+        }
     }
 
     public static async Task WriteBytesIfMissingAsync(string targetPath, byte[] bytes, CancellationToken cancellationToken = default)
@@ -296,7 +371,7 @@ internal static class ClipboardStorageFileOps
         string tempPath = $"{targetPath}.{Guid.NewGuid():N}.tmp";
         try
         {
-            await File.WriteAllBytesAsync(tempPath, bytes, cancellationToken).ConfigureAwait(false);
+            await WriteDurableBytesAsync(tempPath, bytes, cancellationToken).ConfigureAwait(false);
             if (!File.Exists(targetPath))
             {
                 File.Move(tempPath, targetPath, overwrite: true);
@@ -341,7 +416,12 @@ internal static class ClipboardStorageFileOps
         string tempPath = $"{targetPath}.{Guid.NewGuid():N}.tmp";
         try
         {
-            File.WriteAllText(tempPath, content);
+            using (var stream = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                byte[] bytes = System.Text.Encoding.UTF8.GetBytes(content);
+                stream.Write(bytes);
+                stream.Flush(flushToDisk: true);
+            }
             File.Move(tempPath, targetPath, overwrite: true);
         }
         finally
@@ -536,7 +616,8 @@ internal static class ClipboardStorageFileOps
             foreach (string file in Directory.EnumerateFiles(directoryPath, "*", SearchOption.TopDirectoryOnly))
             {
                 string name = Path.GetFileName(file);
-                if (!referencedFileNames.Contains(name) && TryDeleteFile(file))
+                if (!referencedFileNames.Contains(name) &&
+                    !IsPendingWriteForReferencedFile(name, referencedFileNames) && TryDeleteFile(file))
                 {
                     deleted++;
                 }
@@ -548,6 +629,16 @@ internal static class ClipboardStorageFileOps
         }
 
         return deleted;
+    }
+
+    private static bool IsPendingWriteForReferencedFile(string name, IReadOnlySet<string> referencedFileNames)
+    {
+        if (!name.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase)) return false;
+        string stem = Path.GetFileNameWithoutExtension(name);
+        int separator = stem.LastIndexOf('.');
+        return separator > 0 &&
+            Guid.TryParseExact(stem.AsSpan(separator + 1), "N", out _) &&
+            referencedFileNames.Contains(stem[..separator]);
     }
 
     public static void CleanupOldFiles(string directoryPath, TimeSpan maxAge)
