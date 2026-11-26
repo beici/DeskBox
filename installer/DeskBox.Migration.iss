@@ -1,4 +1,4 @@
-[Code]
+﻿[Code]
 const
   DeskBoxAppCompatLayersKey = 'Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers';
 

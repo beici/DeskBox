@@ -1,4 +1,4 @@
-[Code]
+﻿[Code]
 const
   DeskBoxProcessName = 'DeskBox.exe';
   DeskBoxDataSettingsPath = '{localappdata}\DeskBox\data\settings.json';
