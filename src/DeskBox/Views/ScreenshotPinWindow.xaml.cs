@@ -191,6 +191,11 @@ public sealed partial class ScreenshotPinWindow : Window
             stream.Seek(0);
             var image = new BitmapImage();
             await image.SetSourceAsync(stream);
+            if (_closed)
+            {
+                return;
+            }
+
             PinImage.Source = image;
         }
         catch (Exception ex)

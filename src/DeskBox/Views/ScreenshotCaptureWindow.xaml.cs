@@ -258,6 +258,11 @@ public sealed partial class ScreenshotCaptureWindow : Window
     /// </summary>
     internal async Task InitializeAsync()
     {
+        if (_isClosed)
+        {
+            return;
+        }
+
         long captureStartedTicks = Environment.TickCount64;
         Win32Helper.RECT monitor = _monitorRect;
         var capture = await Task.Run(() =>
@@ -269,6 +274,11 @@ public sealed partial class ScreenshotCaptureWindow : Window
                 Math.Max(1, monitor.Bottom - monitor.Top));
             return (Targets: targets, Frame: pixels);
         });
+        if (_isClosed)
+        {
+            return;
+        }
+
         _selectionTargets = capture.Targets;
         CapturedFrame? frozenFrame = capture.Frame;
         long captureElapsedMs = Environment.TickCount64 - captureStartedTicks;
@@ -282,6 +292,10 @@ public sealed partial class ScreenshotCaptureWindow : Window
             _frozenFrame = frame;
             frameText = $"{frame.Width}x{frame.Height}";
             await LoadFrozenImageAsync(frame);
+            if (_isClosed)
+            {
+                return;
+            }
         }
 
         Win32Helper.SetWindowPos(
@@ -447,6 +461,17 @@ public sealed partial class ScreenshotCaptureWindow : Window
     {
         _isClosed = true;
         CancelPointerOverlayUpdate();
+        _frozenFrame = null;
+        _annotationSourcePixels = null;
+        try
+        {
+            FrozenScreenImage.Source = null;
+        }
+        catch (Exception ex)
+        {
+            App.Log($"[Screenshot] Frozen image release failed: {ex.Message}");
+        }
+
         App.Log($"[Screenshot] Close reason={_closeReason}");
     }
 
@@ -459,6 +484,11 @@ public sealed partial class ScreenshotCaptureWindow : Window
         {
             await pixels.WriteAsync(frame.Pixels);
         }
+        if (_isClosed)
+        {
+            return;
+        }
+
         image.Invalidate();
         FrozenScreenImage.Source = image;
         _annotationSourcePixels = null;
