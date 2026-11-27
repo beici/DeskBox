@@ -39,32 +39,44 @@ internal static class ChildProcessJob
             {
                 if (s_jobHandle == IntPtr.Zero)
                 {
-                    s_jobHandle = CreateJobObjectW(IntPtr.Zero, null);
-                    if (s_jobHandle == IntPtr.Zero)
+                    IntPtr jobHandle = CreateJobObjectW(IntPtr.Zero, null);
+                    if (jobHandle == IntPtr.Zero)
                     {
                         return false;
                     }
 
-                    var limits = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+                    try
                     {
-                        BasicLimitInformation = new JOBOBJECT_BASIC_LIMIT_INFORMATION
+                        var limits = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION
                         {
-                            LimitFlags =
-                                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE |
-                                JOB_OBJECT_LIMIT_BREAKAWAY_OK
-                        }
-                    };
+                            BasicLimitInformation = new JOBOBJECT_BASIC_LIMIT_INFORMATION
+                            {
+                                LimitFlags =
+                                    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE |
+                                    JOB_OBJECT_LIMIT_BREAKAWAY_OK
+                            }
+                        };
 
-                    if (!SetInformationJobObject(
-                            s_jobHandle,
-                            JobObjectExtendedLimitInformation,
-                            ref limits,
-                            (uint)Marshal.SizeOf<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>()))
+                        if (!SetInformationJobObject(
+                                jobHandle,
+                                JobObjectExtendedLimitInformation,
+                                ref limits,
+                                (uint)Marshal.SizeOf<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>()))
+                        {
+                            return false;
+                        }
+
+                        // Publish only a fully configured job. Failed setup must
+                        // leave later calls free to retry lifetime protection.
+                        s_jobHandle = jobHandle;
+                        jobHandle = IntPtr.Zero;
+                    }
+                    finally
                     {
-                        // Keep the harmless empty job rather than leaking a
-                        // fresh handle per call; assignment below still
-                        // isolates nothing extra, matching old behavior.
-                        return false;
+                        if (jobHandle != IntPtr.Zero)
+                        {
+                            _ = CloseHandle(jobHandle);
+                        }
                     }
                 }
 
@@ -91,6 +103,10 @@ internal static class ChildProcessJob
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool AssignProcessToJobObject(IntPtr hJob, IntPtr hProcess);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CloseHandle(IntPtr hObject);
 
     [StructLayout(LayoutKind.Sequential)]
     private struct JOBOBJECT_BASIC_LIMIT_INFORMATION
