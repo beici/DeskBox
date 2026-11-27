@@ -17,22 +17,23 @@ public sealed class CustomWidgetAiMonitorGenerationContractTests
             StringComparison.Ordinal);
         int latest = source.IndexOf("_latest = snapshot;", StringComparison.Ordinal);
         int publish = source.IndexOf("SnapshotUpdated?.Invoke(snapshot);", latest, StringComparison.Ordinal);
-        int publishGuard = source.LastIndexOf(
-            "if (Interlocked.Read(ref _configMutationGeneration) != startGen)",
-            latest,
-            StringComparison.Ordinal);
-        int eventGuard = source.LastIndexOf(
-            "if (Interlocked.Read(ref _configMutationGeneration) == startGen)",
-            publish,
-            StringComparison.Ordinal);
+        int publishLock = source.LastIndexOf("lock (_configMutationLock)", latest, StringComparison.Ordinal);
+        int ledger = source.IndexOf("CustomWidgetAiWalletLedger.Shared.RecordObservation(", publishLock, StringComparison.Ordinal);
+        int flush = source.IndexOf("CustomWidgetAiWalletLedger.Shared.FlushIfDirty();", ledger, StringComparison.Ordinal);
 
         Assert.True(whenAll >= 0);
         Assert.True(firstGuard > whenAll);
-        Assert.True(publishGuard >= 0 && publishGuard < latest);
-        Assert.True(publish > latest && eventGuard > latest && eventGuard < publish);
-        Assert.True(source.IndexOf(
-            "CustomWidgetAiWalletLedger.Shared.FlushIfDirty();",
-            firstGuard,
-            StringComparison.Ordinal) > firstGuard);
+        Assert.True(publishLock >= 0 && publishLock < ledger);
+        Assert.True(ledger > publishLock && flush > ledger);
+        Assert.True(publish > latest);
+        Assert.Contains("private readonly object _configMutationLock = new();", source, StringComparison.Ordinal);
+
+        int callback = source.IndexOf("EventHandler onConfigChanged", StringComparison.Ordinal);
+        int callbackLock = source.IndexOf("lock (_configMutationLock)", callback, StringComparison.Ordinal);
+        int callbackIncrement = source.IndexOf(
+            "Interlocked.Increment(ref _configMutationGeneration);",
+            callbackLock,
+            StringComparison.Ordinal);
+        Assert.True(callback >= 0 && callbackLock > callback && callbackIncrement > callbackLock);
     }
 }

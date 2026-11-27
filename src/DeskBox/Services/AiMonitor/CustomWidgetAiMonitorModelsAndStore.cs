@@ -1133,8 +1133,13 @@ public sealed class CustomWidgetAiMonitorSource
                 return;
             }
 
-            _cloudCache.Clear();
-            _cloudRawBodyCache.Clear();
+            lock (_configMutationLock)
+            {
+                Interlocked.Increment(ref _configMutationGeneration);
+                _cloudCache.Clear();
+                _cloudRawBodyCache.Clear();
+            }
+
             if (!_subscribers.IsEmpty)
             {
                 _ = RefreshNowAsync(forceCloudRefresh: true);
@@ -1218,21 +1223,24 @@ public sealed class CustomWidgetAiMonitorSource
             entry.ProviderId.Equals(CustomWidgetAiMonitorEngine.ProviderCodex, StringComparison.OrdinalIgnoreCase) ||
             entry.ProviderId.Equals(CustomWidgetAiMonitorEngine.ProviderGeminiCli, StringComparison.OrdinalIgnoreCase))
         {
-            Interlocked.Increment(ref _configMutationGeneration);
-            Interlocked.Increment(ref _suppressCredentialEventCount);
-            try
+            lock (_configMutationLock)
             {
-                CustomWidgetAiMonitorPreferencesStore.Shared.Upsert(new AiMonitorProviderPreference(
-                    ProviderId: entry.ProviderId,
-                    Enabled: entry.Enabled,
-                    PlanTier: entry.PlanTier,
-                    Region: normalizedRegion,
-                    ApiKey: string.IsNullOrWhiteSpace(entry.ApiKey) ? null : entry.ApiKey.Trim(),
-                    CustomEndpoint: string.IsNullOrWhiteSpace(entry.CustomEndpoint) ? null : entry.CustomEndpoint.Trim()));
-            }
-            finally
-            {
-                Interlocked.Decrement(ref _suppressCredentialEventCount);
+                Interlocked.Increment(ref _configMutationGeneration);
+                Interlocked.Increment(ref _suppressCredentialEventCount);
+                try
+                {
+                    CustomWidgetAiMonitorPreferencesStore.Shared.Upsert(new AiMonitorProviderPreference(
+                        ProviderId: entry.ProviderId,
+                        Enabled: entry.Enabled,
+                        PlanTier: entry.PlanTier,
+                        Region: normalizedRegion,
+                        ApiKey: string.IsNullOrWhiteSpace(entry.ApiKey) ? null : entry.ApiKey.Trim(),
+                        CustomEndpoint: string.IsNullOrWhiteSpace(entry.CustomEndpoint) ? null : entry.CustomEndpoint.Trim()));
+                }
+                finally
+                {
+                    Interlocked.Decrement(ref _suppressCredentialEventCount);
+                }
             }
 
             await RefreshNowAsync(forceCloudRefresh: false, waitIfBusy: true);
@@ -1271,29 +1279,32 @@ public sealed class CustomWidgetAiMonitorSource
             return (false, snap.ErrorMessage, snap);
         }
 
-        Interlocked.Increment(ref _configMutationGeneration);
-        Interlocked.Increment(ref _suppressCredentialEventCount);
-        try
+        lock (_configMutationLock)
         {
-            CustomWidgetAiMonitorPreferencesStore.Shared.Upsert(new AiMonitorProviderPreference(
-                ProviderId: entry.ProviderId,
-                Enabled: entry.Enabled,
-                PlanTier: entry.PlanTier,
-                Region: normalizedRegion,
-                ApiKey: string.IsNullOrWhiteSpace(entry.ApiKey) ? null : entry.ApiKey.Trim(),
-                CustomEndpoint: string.IsNullOrWhiteSpace(entry.CustomEndpoint) ? null : entry.CustomEndpoint.Trim()));
-        }
-        finally
-        {
-            Interlocked.Decrement(ref _suppressCredentialEventCount);
-        }
-
-        if (snap.ErrorMessage is null)
-        {
-            _cloudCache[entry.ProviderId] = snap;
-            if (!string.IsNullOrEmpty(rawBody))
+            Interlocked.Increment(ref _configMutationGeneration);
+            Interlocked.Increment(ref _suppressCredentialEventCount);
+            try
             {
-                _cloudRawBodyCache[entry.ProviderId] = (rawBody, candidateEntry.Region, fetchedAt);
+                CustomWidgetAiMonitorPreferencesStore.Shared.Upsert(new AiMonitorProviderPreference(
+                    ProviderId: entry.ProviderId,
+                    Enabled: entry.Enabled,
+                    PlanTier: entry.PlanTier,
+                    Region: normalizedRegion,
+                    ApiKey: string.IsNullOrWhiteSpace(entry.ApiKey) ? null : entry.ApiKey.Trim(),
+                    CustomEndpoint: string.IsNullOrWhiteSpace(entry.CustomEndpoint) ? null : entry.CustomEndpoint.Trim()));
+            }
+            finally
+            {
+                Interlocked.Decrement(ref _suppressCredentialEventCount);
+            }
+
+            if (snap.ErrorMessage is null)
+            {
+                _cloudCache[entry.ProviderId] = snap;
+                if (!string.IsNullOrEmpty(rawBody))
+                {
+                    _cloudRawBodyCache[entry.ProviderId] = (rawBody, candidateEntry.Region, fetchedAt);
+                }
             }
         }
         await RefreshNowAsync(forceCloudRefresh: false, waitIfBusy: true);
@@ -1315,25 +1326,32 @@ public sealed class CustomWidgetAiMonitorSource
         return (true, detail, snap);
     }
 
+    // Configuration invalidation and refresh publication share this boundary:
+    // a refresh that lost its generation cannot mutate the ledger or publish
+    // _latest while a preference/credential change is being committed.
+    private readonly object _configMutationLock = new();
     private long _configMutationGeneration;
 
     public async Task SetProviderMonitorEnabledAsync(string providerId, bool enabled)
     {
-        Interlocked.Increment(ref _configMutationGeneration);
-        Interlocked.Increment(ref _suppressCredentialEventCount);
-        try
+        lock (_configMutationLock)
         {
-            CustomWidgetAiMonitorPreferencesStore.Shared.SetProviderMonitorEnabled(providerId, enabled);
-        }
-        finally
-        {
-            Interlocked.Decrement(ref _suppressCredentialEventCount);
-        }
+            Interlocked.Increment(ref _configMutationGeneration);
+            Interlocked.Increment(ref _suppressCredentialEventCount);
+            try
+            {
+                CustomWidgetAiMonitorPreferencesStore.Shared.SetProviderMonitorEnabled(providerId, enabled);
+            }
+            finally
+            {
+                Interlocked.Decrement(ref _suppressCredentialEventCount);
+            }
 
-        if (!enabled)
-        {
-            _cloudCache.TryRemove(providerId, out _);
-            _cloudRawBodyCache.TryRemove(providerId, out _);
+            if (!enabled)
+            {
+                _cloudCache.TryRemove(providerId, out _);
+                _cloudRawBodyCache.TryRemove(providerId, out _);
+            }
         }
 
         await RefreshNowAsync(forceCloudRefresh: enabled, waitIfBusy: true);
@@ -1341,20 +1359,23 @@ public sealed class CustomWidgetAiMonitorSource
 
     public async Task RemoveCredentialAsync(string providerId)
     {
-        Interlocked.Increment(ref _configMutationGeneration);
-        Interlocked.Increment(ref _suppressCredentialEventCount);
-        try
+        lock (_configMutationLock)
         {
-            CustomWidgetAiMonitorPreferencesStore.Shared.RemoveMonitorKeyOrHideProvider(
-                providerId,
-                CustomWidgetAiCredentialStore.Shared);
+            Interlocked.Increment(ref _configMutationGeneration);
+            Interlocked.Increment(ref _suppressCredentialEventCount);
+            try
+            {
+                CustomWidgetAiMonitorPreferencesStore.Shared.RemoveMonitorKeyOrHideProvider(
+                    providerId,
+                    CustomWidgetAiCredentialStore.Shared);
+            }
+            finally
+            {
+                Interlocked.Decrement(ref _suppressCredentialEventCount);
+            }
+            _cloudCache.TryRemove(providerId, out _);
+            _cloudRawBodyCache.TryRemove(providerId, out _);
         }
-        finally
-        {
-            Interlocked.Decrement(ref _suppressCredentialEventCount);
-        }
-        _cloudCache.TryRemove(providerId, out _);
-        _cloudRawBodyCache.TryRemove(providerId, out _);
         await RefreshNowAsync(forceCloudRefresh: false, waitIfBusy: true);
     }
 
@@ -1491,103 +1512,103 @@ public sealed class CustomWidgetAiMonitorSource
                     culture);
 
                 CustomWidgetAiProviderSnapshot[] cloudResults = await Task.WhenAll(cloudTasks);
-                if (Interlocked.Read(ref _configMutationGeneration) != startGen)
-                {
-                    return _latest;
-                }
-
-                if (shouldFetchCloud &&
-                    cloudResults.Any(static cp => cp.IsConfigured && cp.ErrorMessage is null))
-                {
-                    _lastCloudFetchUtc = now;
-                }
-
-                DateOnly localToday = DateOnly.FromDateTime(now.ToLocalTime().DateTime);
-                for (int i = 0; i < cloudResults.Length; i++)
+                lock (_configMutationLock)
                 {
                     if (Interlocked.Read(ref _configMutationGeneration) != startGen)
                     {
                         return _latest;
                     }
 
-                    CustomWidgetAiProviderSnapshot cp = cloudResults[i];
-                    if (cp.BillingKind == AiProviderBillingKind.WalletBalance &&
-                        cp.HasLiveData &&
-                        cp.ErrorMessage is null &&
-                        cp.WalletFormatted != "∞")
+                    if (shouldFetchCloud &&
+                        cloudResults.Any(static cp => cp.IsConfigured && cp.ErrorMessage is null))
                     {
-                        double todaySpend = CustomWidgetAiWalletLedger.Shared.RecordObservation(
-                            cp.Id,
-                            localToday,
-                            cp.WalletBalance,
-                            cp.CurrencySymbol);
-                        if (todaySpend > 0.004)
+                        _lastCloudFetchUtc = now;
+                    }
+
+                    if (Interlocked.Read(ref _configMutationGeneration) != startGen)
+                    {
+                        return _latest;
+                    }
+
+                    DateOnly localToday = DateOnly.FromDateTime(now.ToLocalTime().DateTime);
+                    for (int i = 0; i < cloudResults.Length; i++)
+                    {
+                        CustomWidgetAiProviderSnapshot cp = cloudResults[i];
+                        if (cp.BillingKind == AiProviderBillingKind.WalletBalance &&
+                            cp.HasLiveData &&
+                            cp.ErrorMessage is null &&
+                            cp.WalletFormatted != "∞")
                         {
-                            cloudResults[i] = cp with { WalletTodaySpend = todaySpend };
+                            double todaySpend = CustomWidgetAiWalletLedger.Shared.RecordObservation(
+                                cp.Id,
+                                localToday,
+                                cp.WalletBalance,
+                                cp.CurrencySymbol);
+                            if (todaySpend > 0.004)
+                            {
+                                cloudResults[i] = cp with { WalletTodaySpend = todaySpend };
+                            }
                         }
                     }
-                }
-                if (Interlocked.Read(ref _configMutationGeneration) != startGen)
-                {
-                    return _latest;
-                }
+                    if (Interlocked.Read(ref _configMutationGeneration) != startGen)
+                    {
+                        return _latest;
+                    }
 
-                CustomWidgetAiWalletLedger.Shared.FlushIfDirty();
+                    CustomWidgetAiWalletLedger.Shared.FlushIfDirty();
 
-                IReadOnlyDictionary<DateOnly, double> walletDailyUsd =
-                    CustomWidgetAiWalletLedger.Shared.GetDailyUsdSpendRange(localToday.AddDays(-29), localToday);
+                    IReadOnlyDictionary<DateOnly, double> walletDailyUsd =
+                        CustomWidgetAiWalletLedger.Shared.GetDailyUsdSpendRange(localToday.AddDays(-29), localToday);
 
-                CustomWidgetAiLocalSummary localSummary = CustomWidgetAiMonitorEngine.BuildLocalSummary(
-                    _claudeCache.Values,
-                    codexSessions,
-                    claudeFiles,
-                    codexFiles,
-                    now,
-                    geminiSessions,
-                    geminiFiles,
-                    walletDailyUsd);
+                    CustomWidgetAiLocalSummary localSummary = CustomWidgetAiMonitorEngine.BuildLocalSummary(
+                        _claudeCache.Values,
+                        codexSessions,
+                        claudeFiles,
+                        codexFiles,
+                        now,
+                        geminiSessions,
+                        geminiFiles,
+                        walletDailyUsd);
 
-                var all = new List<CustomWidgetAiProviderSnapshot>(10)
-                {
-                    claudeSnap,
-                    codexSnap,
-                    geminiSnap
-                };
-                all.AddRange(cloudResults);
+                    var all = new List<CustomWidgetAiProviderSnapshot>(10)
+                    {
+                        claudeSnap,
+                        codexSnap,
+                        geminiSnap
+                    };
+                    all.AddRange(cloudResults);
 
-                List<CustomWidgetAiProviderSnapshot> active = all
-                    .Where(static p => p.IsConfigured)
-                    .ToList();
+                    List<CustomWidgetAiProviderSnapshot> active = all
+                        .Where(static p => p.IsConfigured)
+                        .ToList();
 
-                var snapshot = new CustomWidgetAiMonitorSnapshot(
-                    AllProviders: all,
-                    ActiveProviders: active,
-                    LocalSummary: localSummary,
-                    UpdatedAt: now);
+                    var snapshot = new CustomWidgetAiMonitorSnapshot(
+                        AllProviders: all,
+                        ActiveProviders: active,
+                        LocalSummary: localSummary,
+                        UpdatedAt: now);
 
-                if (Interlocked.Read(ref _configMutationGeneration) != startGen)
-                {
-                    return _latest;
-                }
+                    if (Interlocked.Read(ref _configMutationGeneration) != startGen)
+                    {
+                        return _latest;
+                    }
 
-                if (_subscribers.IsEmpty)
-                {
-                    _claudeCache.Clear();
-                    _codexCache.Clear();
-                    _geminiCache.Clear();
-                }
+                    if (_subscribers.IsEmpty)
+                    {
+                        _claudeCache.Clear();
+                        _codexCache.Clear();
+                        _geminiCache.Clear();
+                    }
 
-                if (Interlocked.Read(ref _configMutationGeneration) != startGen)
-                {
-                    return _latest;
-                }
+                    if (Interlocked.Read(ref _configMutationGeneration) != startGen)
+                    {
+                        return _latest;
+                    }
 
-                _latest = snapshot;
-                if (Interlocked.Read(ref _configMutationGeneration) == startGen)
-                {
+                    _latest = snapshot;
                     SnapshotUpdated?.Invoke(snapshot);
+                    return snapshot;
                 }
-                return snapshot;
             });
         }
         finally
