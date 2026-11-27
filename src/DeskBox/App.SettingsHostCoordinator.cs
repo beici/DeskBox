@@ -951,7 +951,7 @@ public partial class App
         if (!string.IsNullOrWhiteSpace(protocolUri))
         {
             DeskBoxProtocolActivationService.StorePendingProtocolUri(protocolUri);
-            Log($"[Protocol] Forwarded deskbox:// URI to running instance uri={protocolUri}");
+            Log("[Protocol] Forwarded deskbox:// URI to running instance.");
         }
 
         string? pendingUpdateResult = TryGetUpdateInstallOutcome(commandLineArgs);

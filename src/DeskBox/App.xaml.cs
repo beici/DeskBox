@@ -662,7 +662,7 @@ public partial class App : Application
                 if (!string.IsNullOrWhiteSpace(protocolUri))
                 {
                     DeskBoxProtocolActivationService.StorePendingProtocolUri(protocolUri);
-                    Log($"[Protocol] Forwarded deskbox:// URI to running instance uri={protocolUri}");
+                    Log("[Protocol] Forwarded deskbox:// URI to running instance.");
                 }
 
                 // The updater restarts the app with the update-result
