@@ -449,6 +449,11 @@ public sealed partial class GlanceWidgetViewModel
 
     private async Task<IReadOnlyList<GlanceAgendaItem>> LoadGridAgendaAsync(IReadOnlyList<GlanceCalendarDay> days)
     {
+        if (_isDisposed || _lifetimeToken.IsCancellationRequested)
+        {
+            return [];
+        }
+
         _agendaDirtyWhileInactive = false;
         _todoWidgetsSignature = _agendaSource.GetEnabledWidgetsSignature();
         if (!UsesTodoAgenda || days.Count == 0)
@@ -466,7 +471,14 @@ public sealed partial class GlanceWidgetViewModel
 
         try
         {
-            return await _agendaSource.GetAsync(start, end, includeOverdueBefore: today, _lifetimeCts.Token);
+            IReadOnlyList<GlanceAgendaItem> agenda = await _agendaSource.GetAsync(
+                start,
+                end,
+                includeOverdueBefore: today,
+                _lifetimeToken);
+            return _isDisposed || _lifetimeToken.IsCancellationRequested
+                ? []
+                : agenda;
         }
         catch (OperationCanceledException)
         {

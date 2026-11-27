@@ -32,6 +32,7 @@ public sealed partial class GlanceWidgetViewModel : ObservableObject, IDisposabl
     private readonly DispatcherQueueTimer _clockTimer;
     private readonly DispatcherQueueTimer _rotationTimer;
     private readonly CancellationTokenSource _lifetimeCts = new();
+    private readonly CancellationToken _lifetimeToken;
     private GlanceWidgetData _settings = new();
     private IReadOnlyList<GlanceImageInfo> _images = [];
     private GlanceImageInfo? _currentImage;
@@ -47,7 +48,7 @@ public sealed partial class GlanceWidgetViewModel : ObservableObject, IDisposabl
     private bool _isCompact;
     private bool _onlineRefreshCompletedForSession;
     private CancellationTokenSource? _onlineRefreshCts;
-    private bool _isDisposed;
+    private volatile bool _isDisposed;
     private double _availableWidth = 360;
     private double _availableHeight = 260;
     private int _currentIndex = -1;
@@ -74,6 +75,7 @@ public sealed partial class GlanceWidgetViewModel : ObservableObject, IDisposabl
         }
 
         Config = config;
+        _lifetimeToken = _lifetimeCts.Token;
         _localizationService = localizationService;
         _store = store ?? GlanceWidgetStore.ForWidget(config.Id);
         _imageService = imageService ?? new GlanceImageService();
@@ -594,9 +596,20 @@ public sealed partial class GlanceWidgetViewModel : ObservableObject, IDisposabl
 
     private async Task ReloadSettingsAsync()
     {
+        if (_isDisposed)
+        {
+            return;
+        }
+
         GlanceBackgroundSource previousSource = _settings.BackgroundSource;
         GlanceOnlineImageCategory previousOnlineCategory = _settings.OnlineImageCategory;
-        _settings = await _store.LoadAsync();
+        GlanceWidgetData loadedSettings = await _store.LoadAsync();
+        if (_isDisposed)
+        {
+            return;
+        }
+
+        _settings = loadedSettings;
         if (previousSource != _settings.BackgroundSource ||
             previousOnlineCategory != _settings.OnlineImageCategory)
         {
@@ -607,7 +620,17 @@ public sealed partial class GlanceWidgetViewModel : ObservableObject, IDisposabl
         UpdateDateAndTime();
         EnsureCurrentMonthForWeekStrip();
         await UpdateCalendarAsync();
+        if (_isDisposed)
+        {
+            return;
+        }
+
         await ReloadImagesAsync(refreshOnline: false);
+        if (_isDisposed)
+        {
+            return;
+        }
+
         UpdateTimers();
         if (IsOnlineSource(_settings.BackgroundSource) && !_onlineRefreshCompletedForSession)
         {
@@ -617,13 +640,24 @@ public sealed partial class GlanceWidgetViewModel : ObservableObject, IDisposabl
 
     private async Task ReloadImagesAsync(bool refreshOnline)
     {
+        if (_isDisposed)
+        {
+            return;
+        }
+
         IsLoading = true;
         try
         {
             string? previousId = CurrentImage?.Id;
-            _images = refreshOnline
-                ? await _imageService.RefreshOnlineImagesAsync(_settings, _lifetimeCts.Token)
-                : await _imageService.GetAvailableImagesAsync(_settings, _lifetimeCts.Token);
+            IReadOnlyList<GlanceImageInfo> loadedImages = refreshOnline
+                ? await _imageService.RefreshOnlineImagesAsync(_settings, _lifetimeToken)
+                : await _imageService.GetAvailableImagesAsync(_settings, _lifetimeToken);
+            if (_isDisposed || _lifetimeToken.IsCancellationRequested)
+            {
+                return;
+            }
+
+            _images = loadedImages;
             _images = _images.Where(image => File.Exists(image.LocalPath)).ToArray();
             RaiseImageCollectionProperties();
             if (_images.Count == 0)
@@ -647,11 +681,16 @@ public sealed partial class GlanceWidgetViewModel : ObservableObject, IDisposabl
             CurrentImage = _images[_currentIndex];
             StatusText = string.Empty;
         }
-        catch (OperationCanceledException) when (_isDisposed || _lifetimeCts.IsCancellationRequested)
+        catch (OperationCanceledException) when (_isDisposed || _lifetimeToken.IsCancellationRequested)
         {
         }
         catch (Exception ex)
         {
+            if (_isDisposed)
+            {
+                return;
+            }
+
             App.Log($"[GlanceWidgetViewModel] Image reload failed: {ex}");
             StatusText = _localizationService.T(IsOnlineSource(_settings.BackgroundSource)
                 ? "Glance.Status.OnlineFallback"
@@ -659,8 +698,11 @@ public sealed partial class GlanceWidgetViewModel : ObservableObject, IDisposabl
         }
         finally
         {
-            IsLoading = false;
-            UpdateRotationTimer();
+            if (!_isDisposed)
+            {
+                IsLoading = false;
+                UpdateRotationTimer();
+            }
         }
     }
 
@@ -684,7 +726,13 @@ public sealed partial class GlanceWidgetViewModel : ObservableObject, IDisposabl
             BackgroundSource = requestedSource,
             OnlineImageCategory = requestedCategory
         };
-        var refreshCts = CancellationTokenSource.CreateLinkedTokenSource(_lifetimeCts.Token);
+        var refreshCts = CancellationTokenSource.CreateLinkedTokenSource(_lifetimeToken);
+        if (_isDisposed || refreshCts.IsCancellationRequested)
+        {
+            refreshCts.Dispose();
+            return;
+        }
+
         _onlineRefreshCts = refreshCts;
         bool showLoading = _images.Count == 0;
         if (showLoading)
@@ -761,7 +809,13 @@ public sealed partial class GlanceWidgetViewModel : ObservableObject, IDisposabl
                 }
                 else
                 {
-                    _dispatcherQueue.TryEnqueue(() => IsLoading = false);
+                    _dispatcherQueue.TryEnqueue(() =>
+                    {
+                        if (!_isDisposed)
+                        {
+                            IsLoading = false;
+                        }
+                    });
                 }
             }
             if (ReferenceEquals(_onlineRefreshCts, refreshCts))
@@ -1008,6 +1062,11 @@ public sealed partial class GlanceWidgetViewModel : ObservableObject, IDisposabl
 
     private async Task RebuildCalendarDays()
     {
+        if (_isDisposed || _lifetimeToken.IsCancellationRequested)
+        {
+            return;
+        }
+
         // Every style surfaces "what's today" (traditional date, festival,
         // holiday, agenda), so the 42-day grid is always materialized; it is a
         // handful of records and keeps all faces in sync from one source.
@@ -1020,7 +1079,12 @@ public sealed partial class GlanceWidgetViewModel : ObservableObject, IDisposabl
             GlanceCalendarMonth month = await _calendarSource.GetMonthAsync(
                 requestedMonth,
                 culture,
-                _lifetimeCts.Token);
+                _lifetimeToken);
+            if (_isDisposed || _lifetimeToken.IsCancellationRequested)
+            {
+                return;
+            }
+
             DateOnly currentMonth = new(today.Year, today.Month, 1);
             DateOnly traditionalTitleDate = requestedMonth == currentMonth
                 ? today
@@ -1041,6 +1105,11 @@ public sealed partial class GlanceWidgetViewModel : ObservableObject, IDisposabl
                 culture);
             GlanceCalendarDay[] days = month.Days.ToArray();
             IReadOnlyList<GlanceAgendaItem> agenda = await LoadGridAgendaAsync(days);
+            if (_isDisposed || _lifetimeToken.IsCancellationRequested)
+            {
+                return;
+            }
+
             ApplyAgendaCounts(days, agenda);
             if (loadVersion != _calendarLoadVersion || requestedMonth != _displayedCalendarMonth)
             {
@@ -1076,7 +1145,7 @@ public sealed partial class GlanceWidgetViewModel : ObservableObject, IDisposabl
             OnPropertyChanged(nameof(CalendarDays));
             UpdateDayInfo(days);
         }
-        catch (OperationCanceledException) when (_lifetimeCts.IsCancellationRequested)
+        catch (OperationCanceledException) when (_lifetimeToken.IsCancellationRequested)
         {
         }
     }
@@ -1210,7 +1279,13 @@ public sealed partial class GlanceWidgetViewModel : ObservableObject, IDisposabl
         }
         else
         {
-            _dispatcherQueue.TryEnqueue(() => _ = ReloadSettingsAsync());
+            _dispatcherQueue.TryEnqueue(() =>
+            {
+                if (!_isDisposed)
+                {
+                    _ = ReloadSettingsAsync();
+                }
+            });
         }
     }
 
@@ -1223,6 +1298,11 @@ public sealed partial class GlanceWidgetViewModel : ObservableObject, IDisposabl
 
         _dispatcherQueue.TryEnqueue(() =>
         {
+            if (_isDisposed)
+            {
+                return;
+            }
+
             UpdateDateAndTime();
             OnPropertyChanged(nameof(CalendarLanguage));
             RaiseStyleProperties();
