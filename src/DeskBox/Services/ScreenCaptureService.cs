@@ -171,7 +171,10 @@ internal static class ScreenCaptureService
     /// (QuickCaptureService thumbnail writer idiom: temp file + File.Move).
     /// DPI is written as 96 so viewers do not rescale the capture.
     /// </summary>
-    public static async Task<bool> TryEncodePngAsync(CapturedFrame frame, string targetPath)
+    public static async Task<bool> TryEncodePngAsync(
+        CapturedFrame frame,
+        string targetPath,
+        CancellationToken cancellationToken = default)
     {
         if (frame.Width <= 0 || frame.Height <= 0 || frame.Pixels.Length == 0)
         {
@@ -180,6 +183,7 @@ internal static class ScreenCaptureService
 
         try
         {
+            cancellationToken.ThrowIfCancellationRequested();
             string? directory = Path.GetDirectoryName(targetPath);
             if (!string.IsNullOrEmpty(directory))
             {
@@ -196,7 +200,7 @@ internal static class ScreenCaptureService
                     // disposing it closes the file, so the move below always
                     // runs against a fully flushed, closed file.
                     using IRandomAccessStream randomAccessStream = outputStream.AsRandomAccessStream();
-                    encoded = await TryEncodePngToStreamAsync(frame, randomAccessStream);
+                    encoded = await TryEncodePngToStreamAsync(frame, randomAccessStream, cancellationToken);
                 }
 
                 if (!encoded)
@@ -204,6 +208,7 @@ internal static class ScreenCaptureService
                     return false;
                 }
 
+                cancellationToken.ThrowIfCancellationRequested();
                 // Overwriting move: a re-save over an existing file must
                 // replace its content, never silently keep the old bytes.
                 File.Move(tempPath, targetPath, overwrite: true);
@@ -214,6 +219,10 @@ internal static class ScreenCaptureService
             }
 
             return true;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -238,7 +247,10 @@ internal static class ScreenCaptureService
     /// the overlay (screen went fully black) — see the round-2 screenshot
     /// defect. Do not reintroduce a <c>using</c> on the target here.
     /// </remarks>
-    internal static async Task<bool> TryEncodePngToStreamAsync(CapturedFrame frame, IRandomAccessStream target)
+    internal static async Task<bool> TryEncodePngToStreamAsync(
+        CapturedFrame frame,
+        IRandomAccessStream target,
+        CancellationToken cancellationToken = default)
     {
         if (frame.Width <= 0 || frame.Height <= 0 || frame.Pixels.Length == 0)
         {
@@ -247,6 +259,7 @@ internal static class ScreenCaptureService
 
         try
         {
+            cancellationToken.ThrowIfCancellationRequested();
             BitmapEncoder encoder = await BitmapEncoder.CreateAsync(
                 BitmapEncoder.PngEncoderId,
                 target);
@@ -259,7 +272,12 @@ internal static class ScreenCaptureService
                 96,
                 frame.Pixels);
             await encoder.FlushAsync();
+            cancellationToken.ThrowIfCancellationRequested();
             return true;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {

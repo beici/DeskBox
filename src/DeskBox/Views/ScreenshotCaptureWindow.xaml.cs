@@ -95,6 +95,7 @@ public sealed partial class ScreenshotCaptureWindow : Window
     private byte[]? _annotationSourcePixels;
     private Win32Helper.RECT _annotationSourceRect;
     private bool _isClosed;
+    private readonly CancellationTokenSource _exportCancellation = new();
     // Forensics only: the overlay's happy path leaves no other trace, so a
     // "screen went black" report needs the exit reason beside the open line.
     private string _closeReason = "system";
@@ -460,6 +461,7 @@ public sealed partial class ScreenshotCaptureWindow : Window
     private void ScreenshotCaptureWindow_Closed(object sender, WindowEventArgs args)
     {
         _isClosed = true;
+        _exportCancellation.Cancel();
         CancelPointerOverlayUpdate();
         _frozenFrame = null;
         _annotationSourcePixels = null;
@@ -1562,8 +1564,9 @@ public sealed partial class ScreenshotCaptureWindow : Window
         SetCaptureBusy(true);
         try
         {
-            CapturedFrame? pinned = await BuildExportFrameAsync();
-            if (pinned is not { } frame)
+            CancellationToken cancellationToken = _exportCancellation.Token;
+            CapturedFrame? pinned = await BuildExportFrameAsync(cancellationToken);
+            if (_isClosed || pinned is not { } frame)
             {
                 return;
             }
@@ -1572,15 +1575,27 @@ public sealed partial class ScreenshotCaptureWindow : Window
             App.Current.ScreenshotPins.Add(pin);
             pin.PinClosed += (_, _) => App.Current.ScreenshotPins.Remove(pin);
             await pin.InitializeAsync(frame, _selectedRect.Left, _selectedRect.Top, _dpiScale);
+            if (_isClosed)
+            {
+                pin.Close();
+                return;
+            }
+
             App.Log(
                 $"[Screenshot] Pinned mode={GetCaptureMode()} size={frame.Width}x{frame.Height}");
             _closeReason = "pin";
             Close();
         }
+        catch (OperationCanceledException) when (_exportCancellation.IsCancellationRequested)
+        {
+        }
         catch (Exception ex)
         {
             App.Log($"[Screenshot] Pin failed: {ex}");
-            SelectionHintText.Text = _localization.T("Screenshot.SaveFailed");
+            if (!_isClosed)
+            {
+                SelectionHintText.Text = _localization.T("Screenshot.SaveFailed");
+            }
         }
         finally
         {
@@ -1821,8 +1836,9 @@ public sealed partial class ScreenshotCaptureWindow : Window
 
     // ----------------------------------------------------------------- export
 
-    private async Task<CapturedFrame?> BuildExportFrameAsync()
+    private async Task<CapturedFrame?> BuildExportFrameAsync(CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         if (_frozenFrame is not { } frozen)
         {
             return null;
@@ -1846,8 +1862,10 @@ public sealed partial class ScreenshotCaptureWindow : Window
             selectedRect.Left - monitorRect.Left,
             selectedRect.Top - monitorRect.Top,
             width,
-            height));
-        if (frame.Width <= 0 || frame.Height <= 0)
+            height),
+            cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (_isClosed || frame.Width <= 0 || frame.Height <= 0)
         {
             return null;
         }
@@ -1862,6 +1880,11 @@ public sealed partial class ScreenshotCaptureWindow : Window
         // to get wrong, no question about whether RenderTargetBitmap keeps its
         // transparency, and no reliance on an occluded element still being
         // rendered. Every mature capture tool works this way for the same reason.
+        if (_isClosed)
+        {
+            return null;
+        }
+
         CapturedFrame annotated = AnnotationLayer.RenderToFrame(frame, _dpiScale);
         App.Log(
             $"[Screenshot] Annotations rasterized size={annotated.Width}x{annotated.Height} " +
@@ -1878,10 +1901,11 @@ public sealed partial class ScreenshotCaptureWindow : Window
         SetCaptureBusy(true);
         try
         {
-            CapturedFrame? exported = await BuildExportFrameAsync();
-            if (exported is not { } frame)
+            CancellationToken cancellationToken = _exportCancellation.Token;
+            CapturedFrame? exported = await BuildExportFrameAsync(cancellationToken);
+            if (_isClosed || exported is not { } frame)
             {
-                throw new InvalidOperationException("Empty capture frame.");
+                return;
             }
 
             if (copyToClipboard)
@@ -1894,15 +1918,35 @@ public sealed partial class ScreenshotCaptureWindow : Window
                 // DataPackage keeps the native stream alive; the managed
                 // wrapper is collected with the package.
                 var stream = new InMemoryRandomAccessStream();
-                if (!await ScreenCaptureService.TryEncodePngToStreamAsync(frame, stream))
+                if (_isClosed)
+                {
+                    return;
+                }
+
+                if (!await ScreenCaptureService.TryEncodePngToStreamAsync(frame, stream, cancellationToken))
                 {
                     throw new InvalidOperationException("PNG encode failed.");
+                }
+
+                if (_isClosed)
+                {
+                    return;
                 }
 
                 stream.Seek(0);
                 var dataPackage = new DataPackage();
                 dataPackage.SetBitmap(RandomAccessStreamReference.CreateFromStream(stream));
-                await CopyBitmapWithRetryAsync(dataPackage);
+                if (_isClosed)
+                {
+                    return;
+                }
+
+                await CopyBitmapWithRetryAsync(dataPackage, cancellationToken);
+                if (_isClosed)
+                {
+                    return;
+                }
+
                 App.Log($"[Screenshot] Copied mode={GetCaptureMode()}");
                 _closeReason = "copy";
                 Close();
@@ -1913,24 +1957,40 @@ public sealed partial class ScreenshotCaptureWindow : Window
                 _hwnd,
                 $"DeskBox-{DateTime.Now:yyyyMMdd-HHmmss}",
                 [".png"]);
-            if (destinationPath is null)
+            if (_isClosed || destinationPath is null)
             {
                 return;
             }
 
-            if (!await ScreenCaptureService.TryEncodePngAsync(frame, destinationPath))
+            if (_isClosed)
+            {
+                return;
+            }
+
+            if (!await ScreenCaptureService.TryEncodePngAsync(frame, destinationPath, cancellationToken))
             {
                 throw new InvalidOperationException($"PNG write failed for '{destinationPath}'.");
+            }
+
+            if (_isClosed)
+            {
+                return;
             }
 
             App.Log($"[Screenshot] Saved mode={GetCaptureMode()} path={destinationPath}");
             _closeReason = "save";
             Close();
         }
+        catch (OperationCanceledException) when (_exportCancellation.IsCancellationRequested)
+        {
+        }
         catch (Exception ex)
         {
             App.Log($"[Screenshot] Export failed: {ex}");
-            SelectionHintText.Text = _localization.T("Screenshot.SaveFailed");
+            if (!_isClosed)
+            {
+                SelectionHintText.Text = _localization.T("Screenshot.SaveFailed");
+            }
         }
         finally
         {

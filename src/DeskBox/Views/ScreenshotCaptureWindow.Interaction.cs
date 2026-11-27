@@ -87,7 +87,9 @@ public sealed partial class ScreenshotCaptureWindow
         ResetButton.IsEnabled = !busy;
     }
 
-    private static async Task CopyBitmapWithRetryAsync(DataPackage package)
+    private static async Task CopyBitmapWithRetryAsync(
+        DataPackage package,
+        CancellationToken cancellationToken)
     {
         const int clipboardCannotOpen = unchecked((int)0x800401D0);
         const int maximumAttempts = 4;
@@ -95,6 +97,7 @@ public sealed partial class ScreenshotCaptureWindow
         {
             try
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 DeskBoxClipboardWriteScope.MarkWrite(hasImage: true);
                 Clipboard.SetContent(package);
                 Clipboard.Flush();
@@ -102,7 +105,9 @@ public sealed partial class ScreenshotCaptureWindow
             }
             catch (Exception ex) when (ex.HResult == clipboardCannotOpen && attempt + 1 < maximumAttempts)
             {
-                await Task.Delay(TimeSpan.FromMilliseconds(40 * (attempt + 1)));
+                await Task.Delay(
+                    TimeSpan.FromMilliseconds(40 * (attempt + 1)),
+                    cancellationToken);
             }
         }
     }
