@@ -731,7 +731,9 @@ public sealed partial class TodoWidgetContent
         }
         catch (Exception ex)
         {
-            App.Log($"[Todo] Failed to launch URL '{uri}': {ex.Message}");
+            App.Log(
+                $"[Todo] Failed to launch URL (exception={ex.GetType().Name}, " +
+                $"hresult=0x{ex.HResult:X8}).");
         }
     }
 

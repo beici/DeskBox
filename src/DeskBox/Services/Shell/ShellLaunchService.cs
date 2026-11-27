@@ -160,14 +160,14 @@ public static class ShellLaunchService
             if (result is not (FileService.OpenItemResult.OpenedOrHandled
                 or FileService.OpenItemResult.ShortcutDeleted))
             {
-                App.Log(
-                    $"[ShellLaunch] Detached open completed with result={result} " +
-                    $"path='{path}'");
+                App.Log($"[ShellLaunch] Detached open completed with result={result}.");
             }
         }
         catch (Exception ex)
         {
-            App.Log($"[ShellLaunch] Detached open failed for '{path}': {ex.Message}");
+            App.Log(
+                $"[ShellLaunch] Detached open failed " +
+                $"(exception={ex.GetType().Name}, hresult=0x{ex.HResult:X8}).");
         }
     }
 
@@ -211,7 +211,8 @@ public static class ShellLaunchService
             {
                 App.Log(
                     "[ShellLaunch] WinRT DisplayApplicationPicker failed; " +
-                    $"falling back to SHOpenWithDialog for '{filePath}': {ex.Message}");
+                    $"falling back to SHOpenWithDialog (exception={ex.GetType().Name}, " +
+                    $"hresult=0x{ex.HResult:X8}).");
             }
         }
 
@@ -440,7 +441,9 @@ public static class ShellLaunchService
         }
         catch (Exception ex)
         {
-            App.Log($"[ShellLaunch] Reveal in Explorer failed for '{path}': {ex.Message}");
+            App.Log(
+                $"[ShellLaunch] Reveal in Explorer failed " +
+                $"(exception={ex.GetType().Name}, hresult=0x{ex.HResult:X8}).");
         }
     }
 
