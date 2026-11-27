@@ -560,7 +560,8 @@ public sealed partial class QuickCaptureService
         try
         {
             await EnsureLoadedCoreAsync();
-            var item = _data!.Items.FirstOrDefault(entry => string.Equals(entry.Id, itemId, StringComparison.Ordinal));
+            QuickCaptureStoreData candidate = Clone(_data!);
+            var item = candidate.Items.FirstOrDefault(entry => string.Equals(entry.Id, itemId, StringComparison.Ordinal));
             if (item is null || item.IsDeleted || item.IsPinned == isPinned)
             {
                 return false;
@@ -569,7 +570,7 @@ public sealed partial class QuickCaptureService
             item.IsPinned = isPinned;
             if (isPinned)
             {
-                foreach (var existing in _data.Items.Where(entry => entry.IsPinned && entry != item))
+                foreach (var existing in candidate.Items.Where(entry => entry.IsPinned && entry != item))
                 {
                     existing.PinnedSortOrder++;
                 }
@@ -581,9 +582,9 @@ public sealed partial class QuickCaptureService
                 item.PinnedSortOrder = -1;
             }
 
-            NormalizePinnedSortOrders(_data.Items);
+            NormalizePinnedSortOrders(candidate.Items);
             item.UpdatedAt = DateTimeOffset.UtcNow;
-            await SaveCoreAsync();
+            await SaveCandidateCoreAsync(candidate);
             return true;
         }
         finally
@@ -606,7 +607,8 @@ public sealed partial class QuickCaptureService
         try
         {
             await EnsureLoadedCoreAsync();
-            var targets = _data!.Items
+            QuickCaptureStoreData candidate = Clone(_data!);
+            var targets = candidate.Items
                 .Where(item => !item.IsDeleted && selectedIds.Contains(item.Id) && item.IsPinned != isPinned)
                 .OrderBy(item => item.SortOrder)
                 .ToList();
@@ -627,7 +629,7 @@ public sealed partial class QuickCaptureService
             {
                 var targetIdSet = targets.Select(item => item.Id).ToHashSet(StringComparer.Ordinal);
                 var pinnedOrder = targets
-                    .Concat(_data.Items
+                    .Concat(candidate.Items
                         .Where(item => item.IsPinned && !targetIdSet.Contains(item.Id))
                         .OrderBy(item => item.PinnedSortOrder))
                     .ToList();
@@ -637,8 +639,8 @@ public sealed partial class QuickCaptureService
                 }
             }
 
-            NormalizePinnedSortOrders(_data.Items);
-            await SaveCoreAsync();
+            NormalizePinnedSortOrders(candidate.Items);
+            await SaveCandidateCoreAsync(candidate);
             return targets.Count;
         }
         finally
@@ -2436,6 +2438,19 @@ public sealed partial class QuickCaptureService
         {
             Changed?.Invoke();
         }
+    }
+
+    private async Task SaveCandidateCoreAsync(QuickCaptureStoreData candidate)
+    {
+        // Keep the published in-memory snapshot unchanged until the candidate
+        // is durable, so a failed pin operation can be retried with the same request.
+        var prunedTombstoneIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        PruneExcessTombstonesCore(candidate, prunedTombstoneIds);
+        await _store.SaveAsync(candidate);
+        _data = candidate;
+        _dataTrusted = _loadTrustedSource;
+        _pendingPrunedTombstoneIds.UnionWith(prunedTombstoneIds);
+        Changed?.Invoke();
     }
 
     private bool PruneExcessTombstonesCore(
