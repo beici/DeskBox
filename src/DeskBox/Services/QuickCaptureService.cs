@@ -71,6 +71,7 @@ public sealed partial class QuickCaptureService
     private readonly QuickCaptureStore _store;
     private readonly Func<string, Task<bool>>? _recycleAttachmentFileAsync;
     private readonly SemaphoreSlim _gate = new(1, 1);
+    private readonly MarkdownDocumentService _markdownDocumentService = new();
     private readonly object _thumbnailTaskLock = new();
     private readonly Dictionary<string, Task<string?>> _thumbnailTasks = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, UndoAttachmentLease> _undoProtectedAttachmentsByItemId =
@@ -2249,6 +2250,61 @@ public sealed partial class QuickCaptureService
             item.AppearancePreset = NormalizeAppearancePreset(appearancePreset);
             item.UpdatedAt = DateTimeOffset.UtcNow;
             await SaveCoreAsync();
+            return new QuickCaptureWriteResult(true, wasTruncated, Clone(item));
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    public async Task<QuickCaptureWriteResult> ToggleMarkdownTaskWithResultAsync(
+        string itemId,
+        int taskIndex)
+    {
+        if (string.IsNullOrWhiteSpace(itemId) || taskIndex < 0)
+        {
+            return new QuickCaptureWriteResult(false, false, null);
+        }
+
+        await _gate.WaitAsync();
+        try
+        {
+            await EnsureLoadedCoreAsync();
+            QuickCaptureStoreData candidate = Clone(_data!);
+            QuickCaptureItem? item = candidate.Items.FirstOrDefault(entry =>
+                string.Equals(entry.Id, itemId, StringComparison.Ordinal) && !entry.IsDeleted);
+            if (item is null ||
+                NormalizeContentFormat(item.ContentFormat) != TextContentFormat.Markdown ||
+                !_markdownDocumentService.TryToggleTask(item.Body, taskIndex, out string updatedBody))
+            {
+                return new QuickCaptureWriteResult(false, false, null);
+            }
+
+            string normalizedBody = NormalizeBody(updatedBody, TextContentFormat.Markdown);
+            normalizedBody = await ExtractInlineMarkdownImagesAsync(
+                item.Id,
+                normalizedBody,
+                TextContentFormat.Markdown,
+                item.Attachments);
+            normalizedBody = TruncateBody(normalizedBody, out bool wasTruncated);
+            item.Tags = QuickCaptureTagParser.MergeInlineTags(
+                item.Tags,
+                item.Title,
+                item.Body,
+                item.Title,
+                normalizedBody);
+            item.Body = normalizedBody;
+            if (item.Type != QuickCaptureItemType.Image)
+            {
+                item.Type = TryDetectUrl(normalizedBody, out string? url)
+                    ? QuickCaptureItemType.Link
+                    : QuickCaptureItemType.Text;
+                item.Url = url;
+            }
+
+            item.UpdatedAt = DateTimeOffset.UtcNow;
+            await SaveCandidateCoreAsync(candidate);
             return new QuickCaptureWriteResult(true, wasTruncated, Clone(item));
         }
         finally

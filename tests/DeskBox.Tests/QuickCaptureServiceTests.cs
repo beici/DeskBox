@@ -147,6 +147,45 @@ public sealed class QuickCaptureServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task ToggleMarkdownTaskWithResultAsync_ConcurrentTogglesUseLatestSavedBody()
+    {
+        var service = CreateService();
+        QuickCaptureItem item = await service.AddDetailedItemAsync(
+            "Checklist",
+            "- [ ] First\n- [ ] Second",
+            QuickCaptureAppearancePreset.Mint,
+            TextContentFormat.Markdown);
+
+        QuickCaptureWriteResult[] results = await Task.WhenAll(
+            service.ToggleMarkdownTaskWithResultAsync(item.Id, 0),
+            service.ToggleMarkdownTaskWithResultAsync(item.Id, 1));
+
+        Assert.All(results, result => Assert.True(result.Saved));
+        QuickCaptureItem saved = Assert.Single((await service.GetDataAsync()).Items);
+        Assert.Equal("- [x] First\n- [x] Second", saved.Body);
+        Assert.Equal(TextContentFormat.Markdown, saved.ContentFormat);
+        Assert.Equal(QuickCaptureAppearancePreset.Mint, saved.AppearancePreset);
+    }
+
+    [Fact]
+    public async Task ToggleMarkdownTaskWithResultAsync_RejectsInvalidOrNonMarkdownTargets()
+    {
+        var service = CreateService();
+        QuickCaptureItem plainText = await service.AddItemAsync("plain text");
+        QuickCaptureItem markdown = await service.AddDetailedItemAsync(
+            "Checklist",
+            "- [ ] First",
+            QuickCaptureAppearancePreset.Default,
+            TextContentFormat.Markdown);
+
+        Assert.False((await service.ToggleMarkdownTaskWithResultAsync(plainText.Id, 0)).Saved);
+        Assert.False((await service.ToggleMarkdownTaskWithResultAsync(markdown.Id, -1)).Saved);
+        Assert.False((await service.ToggleMarkdownTaskWithResultAsync(markdown.Id, 1)).Saved);
+        Assert.Equal("- [ ] First", Assert.Single(
+            (await service.GetDataAsync()).Items, item => item.Id == markdown.Id).Body);
+    }
+
+    [Fact]
     public async Task GetDataAsync_MigratesLegacyInlineDataImagesOnlyOnce()
     {
         string encoded = Convert.ToBase64String([9, 8, 7]);

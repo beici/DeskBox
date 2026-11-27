@@ -86,6 +86,7 @@ public sealed partial class QuickCapturePopoutWindow : Window
     private bool _shutdownFlushed;
     private bool _isSubclassInstalled;
     private bool _isClosed;
+    private int _markdownToggleGeneration;
     private long _imageLoadVersion;
     private int _copyFeedbackVersion;
     private DoubleTappedEventHandler? _readerDoubleTappedHandler;
@@ -1246,23 +1247,71 @@ public sealed partial class QuickCapturePopoutWindow : Window
         object? sender,
         MarkdownTaskToggleRequestedEventArgs e)
     {
-        if (_item is null ||
-            _contentFormat != TextContentFormat.Markdown ||
-            !_markdownService.TryToggleTask(_item.Body, e.TaskIndex, out string updated))
+        if (_item is null || _contentFormat != TextContentFormat.Markdown)
         {
             return;
         }
 
-        QuickCaptureWriteResult res = await _quickCaptureService.UpdateItemDetailsWithResultAsync(
-            _item.Id,
-            _item.Title,
-            updated,
-            _appearancePreset,
-            _contentFormat);
+        int generation = ++_markdownToggleGeneration;
+        QuickCaptureWriteResult res;
+        try
+        {
+            res = await _quickCaptureService.ToggleMarkdownTaskWithResultAsync(
+                _item.Id,
+                e.TaskIndex);
+        }
+        catch (Exception)
+        {
+            await ResyncMarkdownToggleFailureAsync(generation);
+            return;
+        }
+
+        if (_isClosed || generation != _markdownToggleGeneration)
+        {
+            return;
+        }
+
         if (res.Saved && res.Item is not null)
         {
             _item = res.Item;
+            _appearancePreset = res.Item.AppearancePreset;
+            _contentFormat = res.Item.ContentFormat;
+            ApplyLocalizedText();
+            ApplyMaterialSurface();
+            RefreshAttachments();
             RefreshPresentation();
+        }
+        else
+        {
+            await ResyncMarkdownToggleFailureAsync(generation);
+        }
+    }
+
+    private async Task ResyncMarkdownToggleFailureAsync(int generation)
+    {
+        if (_isClosed || generation != _markdownToggleGeneration)
+        {
+            return;
+        }
+
+        try
+        {
+            await LoadItemAsync(initialLoad: false);
+        }
+        catch (Exception)
+        {
+            if (!_isClosed && generation == _markdownToggleGeneration)
+            {
+                App.Log("[QuickCapturePopout] Markdown task toggle resync failed");
+                ShowSaveFailure();
+            }
+
+            return;
+        }
+
+        if (!_isClosed && generation == _markdownToggleGeneration)
+        {
+            ShowSaveFailure();
         }
     }
 
