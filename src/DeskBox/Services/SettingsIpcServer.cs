@@ -439,8 +439,31 @@ public sealed class SettingsIpcServer : IAsyncDisposable
                     }
                     else
                     {
-                        // Batch R11: bounded concurrent dispatch.
-                        _ = Task.Run(() => RunBoundedDispatchAsync(envelope, stream));
+                        // Acquire capacity before creating a worker so the gate
+                        // bounds admitted tasks as well as active dispatches.
+                        await _dispatchGate.WaitAsync(_cts.Token);
+                        try
+                        {
+                            _ = Task.Run(async () =>
+                            {
+                                try
+                                {
+                                    await RunDispatchWithAcquiredSlotAsync(envelope, stream);
+                                }
+                                catch (OperationCanceledException) when (_disposed || _cts.IsCancellationRequested)
+                                {
+                                }
+                                catch (Exception ex)
+                                {
+                                    App.Log($"[SettingsIpc] Concurrent dispatch failed for {envelope.Method}: {ex.Message}");
+                                }
+                            });
+                        }
+                        catch
+                        {
+                            _dispatchGate.Release();
+                            throw;
+                        }
                     }
                 }
                 // Client→server events have no consumer yet; batch 3d routes them.
@@ -468,9 +491,16 @@ public sealed class SettingsIpcServer : IAsyncDisposable
         }
     }
 
-    private async Task RunBoundedDispatchAsync(SettingsIpcEnvelope envelope, NamedPipeServerStream origin)
+    private async Task RunBoundedDispatchAsync(
+        SettingsIpcEnvelope envelope,
+        NamedPipeServerStream origin)
     {
         await _dispatchGate.WaitAsync(_cts.Token).ConfigureAwait(false);
+        await RunDispatchWithAcquiredSlotAsync(envelope, origin).ConfigureAwait(false);
+    }
+
+    private async Task RunDispatchWithAcquiredSlotAsync(SettingsIpcEnvelope envelope, NamedPipeServerStream origin)
+    {
         try
         {
             bool ok;
