@@ -10,8 +10,9 @@ namespace DeskBox.Helpers;
 /// aborting the owning thread unsafe: <see cref="System.Threading.Thread.Abort"/>
 /// cannot be delivered while the thread is inside the native call. The only
 /// sanctioned move is to stop waiting — declare the operation dead once it
-/// has shown no Shell progress for the whole inactivity window, abandon the
-/// thread (a counted, logged, bounded leak), and surface a retryable failure.
+/// has shown no Shell progress for the whole inactivity window, leave the
+/// unabortable operation running with its bounded runner capacity reserved,
+/// and surface a retryable failure.
 ///
 /// Progress is whatever the call site can observe: for shell transfers every
 /// <c>IFileOperationProgressSink</c> callback (StartOperations, Pre/Post item,

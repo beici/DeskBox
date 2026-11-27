@@ -6,9 +6,8 @@ using DeskBox.Helpers;
 /// Watchdog semantics for STA Shell operations (feedback 455): an operation
 /// that keeps showing Shell progress must never be abandoned no matter how
 /// long it runs; only total silence for the whole inactivity window may be
-/// declared dead, after which the unabortable thread leaks by design while
-/// the worker slot is released (rebuilt) and the caller gets a retryable
-/// failure.
+/// declared dead, after which the caller gets a retryable failure while the
+/// unabortable operation keeps its worker slot until it actually completes.
 /// </summary>
 public sealed class StaOperationWatchdogTests
 {
@@ -201,11 +200,11 @@ public sealed class StaOperationWatchdogTests
     }
 
     [Fact]
-    public async Task RunAsync_Watchdog_AbandonsSilentOperation_RebuildsWorker_AndCountsAbandonment()
+    public async Task RunAsync_Watchdog_RetainsWorkerSlotUntilAbandonedOperationCompletes()
     {
         var runner = new BoundedStaOperationRunner(
             maxConcurrency: 1,
-            maxQueued: 0,
+            maxQueued: 1,
             queueTimeout: TimeSpan.FromSeconds(5),
             threadName: "test silent STA");
         long clock = 0;
@@ -214,13 +213,22 @@ public sealed class StaOperationWatchdogTests
             () => Volatile.Read(ref clock),
             pollInterval: TimeSpan.FromMilliseconds(10));
         var release = new ManualResetEventSlim(false);
+        var operationCompleted = new ManualResetEventSlim(false);
+        var queuedOperationStarted = new ManualResetEventSlim(false);
         long abandonmentsBefore = BoundedStaOperationRunner.TotalAbandonedOperations;
 
         Task<StaOperationResult<int>> silent = runner.RunAsync(
             () =>
             {
-                release.Wait();
-                return 0;
+                try
+                {
+                    release.Wait();
+                    throw new InvalidOperationException("late worker failure");
+                }
+                finally
+                {
+                    operationCompleted.Set();
+                }
             },
             CancellationToken.None,
             watchdog);
@@ -235,31 +243,54 @@ public sealed class StaOperationWatchdogTests
                 Interlocked.Add(ref clock, 100);
                 await Task.Delay(15);
             }
+
+            StaOperationAbandonedException exception =
+                await Assert.ThrowsAsync<StaOperationAbandonedException>(
+                    () => silent);
+            Assert.Equal(
+                abandonmentsBefore + 1,
+                BoundedStaOperationRunner.TotalAbandonedOperations);
+            Assert.Equal(
+                abandonmentsBefore + 1,
+                exception.ProcessAbandonmentCount);
+            Assert.True(exception.IdleDuration >= watchdog.InactivityTimeout);
+            Assert.Equal("test silent STA", exception.WorkerName);
+            Assert.Contains("worker slot remains occupied", exception.Message, StringComparison.Ordinal);
+            Assert.Contains("time out in the bounded queue", exception.Message, StringComparison.Ordinal);
+
+            // The abandoned call still owns the only slot. A concurrent retry
+            // may queue, but it must not enter its operation body yet.
+            Task<StaOperationResult<int>> queued = runner.RunAsync(
+                () =>
+                {
+                    queuedOperationStarted.Set();
+                    return 7;
+                },
+                CancellationToken.None);
+            await Task.Delay(50);
+            Assert.False(queued.IsCompleted);
+            Assert.False(queuedOperationStarted.IsSet);
+
+            // The old operation still owns both the worker and admission
+            // permits, so maxQueued=1 rejects a second queued request.
+            StaOperationResult<int> rejected = await runner.RunAsync(
+                () => 8,
+                CancellationToken.None);
+            Assert.False(rejected.Started);
+
+            // Once the old operation really returns, its continuation releases
+            // both permits and the queued request can start on a rebuilt worker.
+            release.Set();
+            Assert.True(operationCompleted.Wait(TimeSpan.FromSeconds(5)));
+            StaOperationResult<int> resumed = await queued;
+            Assert.True(resumed.Started);
+            Assert.True(queuedOperationStarted.IsSet);
+            Assert.Equal(7, resumed.Value);
         }
         finally
         {
             release.Set();
         }
-
-        StaOperationAbandonedException exception =
-            await Assert.ThrowsAsync<StaOperationAbandonedException>(
-                () => silent);
-        Assert.Equal(
-            abandonmentsBefore + 1,
-            BoundedStaOperationRunner.TotalAbandonedOperations);
-        Assert.Equal(
-            abandonmentsBefore + 1,
-            exception.ProcessAbandonmentCount);
-        Assert.True(exception.IdleDuration >= watchdog.InactivityTimeout);
-        Assert.Equal("test silent STA", exception.WorkerName);
-
-        // The abandoned worker's slot was released: with maxConcurrency 1 a
-        // fresh call must start immediately on a rebuilt worker.
-        StaOperationResult<int> rebuilt = await runner.RunAsync(
-            () => 7,
-            CancellationToken.None);
-        Assert.True(rebuilt.Started);
-        Assert.Equal(7, rebuilt.Value);
     }
 
     /// <summary>
@@ -276,7 +307,8 @@ public sealed class StaOperationWatchdogTests
             "src/DeskBox/Services/FileService.ShellTransfer.cs"));
 
         Assert.Contains("processAbandonments=", runner, StringComparison.Ordinal);
-        Assert.Contains("leaks by design", runner, StringComparison.Ordinal);
+        Assert.Contains("worker slot remains occupied", runner, StringComparison.Ordinal);
+        Assert.Contains("completedTask.Exception", runner, StringComparison.Ordinal);
         // The shell transfer bridges liveness through its progress sink.
         Assert.Contains("_watchdog?.Pulse();", transfer, StringComparison.Ordinal);
         Assert.Contains(

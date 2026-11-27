@@ -13,9 +13,9 @@ internal readonly record struct StaOperationResult<T>(
 /// A watchdog declared the underlying native Shell operation dead after it
 /// showed no progress for the whole inactivity window. The STA thread itself
 /// could not be aborted (COM STA affinity: native Shell calls cannot be
-/// safely aborted from another thread), so it was abandoned — it keeps
-/// leaking until it ever returns, and the abandonment is counted and logged.
-/// The failure is retryable: a fresh worker is built for the next request.
+/// safely aborted from another thread), so the caller receives a retryable
+/// failure while the worker slot remains occupied until the operation returns.
+/// Later requests may time out in the bounded queue or be rejected when it is full.
 /// </summary>
 internal sealed class StaOperationAbandonedException : TimeoutException
 {
@@ -28,8 +28,10 @@ internal sealed class StaOperationAbandonedException : TimeoutException
             $"The STA Shell operation '{workerName}' was abandoned after " +
             $"{(long)idleDuration.TotalMilliseconds}ms without Shell progress " +
             $"(threshold {(long)inactivityTimeout.TotalMilliseconds}ms; " +
-            $"process abandonment #{processAbandonmentCount}). The worker " +
-            $"thread is left to leak by design; retry the operation.")
+            $"process abandonment #{processAbandonmentCount}). The native call " +
+            $"cannot be aborted, so its worker slot remains occupied until it " +
+            $"actually returns. Later requests may time out in the bounded " +
+            $"queue or be rejected when it is full.")
     {
         IdleDuration = idleDuration;
         InactivityTimeout = inactivityTimeout;
@@ -51,9 +53,10 @@ internal sealed class StaOperationAbandonedException : TimeoutException
 /// calls and the waiting queue are bounded. A cancelled caller must not release
 /// a running call's slot: native Shell calls cannot be safely aborted. The
 /// one sanctioned exception is an opted-in <see cref="StaOperationWatchdog"/>:
-/// it declares the operation dead only after no Shell progress for the whole
-/// inactivity window, then abandons the (unabortable) thread and releases the
-/// slot so the next request gets a fresh worker.
+/// it lets the caller stop waiting after a full inactivity window, but the
+/// unabortable operation keeps its worker slot until it actually completes.
+/// Requests stay bounded: they queue up to the configured limit, then time out
+/// or are rejected while all worker slots remain occupied.
 /// </summary>
 internal sealed class BoundedStaOperationRunner
 {
@@ -109,47 +112,50 @@ internal sealed class BoundedStaOperationRunner
             return new(false);
         }
 
+        Stopwatch queueStopwatch = Stopwatch.StartNew();
+        bool workerPermitAcquired = false;
         try
         {
-            Stopwatch queueStopwatch = Stopwatch.StartNew();
             if (!await _workers.WaitAsync(_queueTimeout, cancellationToken).ConfigureAwait(false))
             {
                 return new(false, QueueWait: queueStopwatch.Elapsed);
             }
 
+            workerPermitAcquired = true;
             TimeSpan queueWait = queueStopwatch.Elapsed;
+            var permitLease = new PermitLease(_workers, _admission);
             try
             {
                 // Do not WaitAsync(cancellationToken) here: the worker owns the
                 // capacity until the underlying native operation really ends.
-                // A watchdog abandonment is the only sanctioned release: it
-                // fires when the operation has been silent for its whole
-                // inactivity window, and frees the slot for a rebuilt worker.
+                // A watchdog only releases its caller; the operation keeps the
+                // slot until its completion task settles.
                 T value = watchdog is null
                     ? await RunOnStaAsync(operation, cancellationToken).ConfigureAwait(false)
-                    : await RunOnStaWithWatchdogAsync(operation, cancellationToken, watchdog)
+                    : await RunOnStaWithWatchdogAsync(operation, cancellationToken, watchdog, permitLease)
                         .ConfigureAwait(false);
                 return new(true, value, queueWait);
             }
             finally
             {
-                _workers.Release();
+                permitLease.ReleaseIfOwned();
             }
         }
         finally
         {
-            _admission.Release();
+            if (!workerPermitAcquired)
+            {
+                _admission.Release();
+            }
         }
     }
 
     private async Task<T> RunOnStaWithWatchdogAsync<T>(
         Func<T> operation,
         CancellationToken cancellationToken,
-        StaOperationWatchdog watchdog)
+        StaOperationWatchdog watchdog,
+        PermitLease permitLease)
     {
-        // The abandoned thread's late completion lands on an unreferenced
-        // task; nothing observes it, so a zombie that eventually unwinds
-        // cannot corrupt the caller that already received the failure.
         (Task<T> Completion, Thread Worker, WarmStaWorker PoolWorker) started = StartOnSta(
             () =>
             {
@@ -176,14 +182,23 @@ internal sealed class BoundedStaOperationRunner
                 continue;
             }
 
+            // Close the race where the operation completed just after the
+            // first completion check and before the watchdog verdict.
+            if (started.Completion.IsCompleted)
+            {
+                return await started.Completion.ConfigureAwait(false);
+            }
+
             started.PoolWorker.MarkAbandoned();
+            permitLease.ReleaseWhenCompleted(started.Completion);
             long count = Interlocked.Increment(ref s_abandonedOperations);
             App.Log(
                 $"[StaRunner] Watchdog abandoned worker={_threadName}: no Shell " +
                 $"progress for {(long)idleDuration.TotalMilliseconds}ms " +
                 $"(threshold={(long)watchdog.InactivityTimeout.TotalMilliseconds}ms). " +
-                $"The STA thread cannot be aborted and now leaks by design; the " +
-                $"worker slot is released for a fresh thread. " +
+                $"The STA thread cannot be aborted; its worker slot remains " +
+                $"occupied until the operation returns, so later requests may " +
+                $"time out in the bounded queue or be rejected when it is full. " +
                 $"processAbandonments={count}");
             throw new StaOperationAbandonedException(
                 idleDuration,
@@ -296,6 +311,59 @@ internal sealed class BoundedStaOperationRunner
             _idleWorkers.Remove(worker);
             worker.InIdlePool = false;
             return true;
+        }
+    }
+
+    /// <summary>
+    /// Owns the admission and worker permits acquired for one operation, and
+    /// transfers both exactly once to the underlying completion when a caller
+    /// times out on an unabortable operation.
+    /// </summary>
+    private sealed class PermitLease(
+        SemaphoreSlim workers,
+        SemaphoreSlim admission)
+    {
+        // 0 = RunAsync owns the permit, 1 = completion owns it, 2 = released.
+        private int _state;
+
+        internal void ReleaseIfOwned()
+        {
+            if (Interlocked.CompareExchange(ref _state, 2, 0) == 0)
+            {
+                workers.Release();
+                admission.Release();
+            }
+        }
+
+        internal void ReleaseWhenCompleted(Task completion)
+        {
+            if (Interlocked.CompareExchange(ref _state, 1, 0) != 0)
+            {
+                throw new InvalidOperationException("The worker slot is no longer owned by this operation.");
+            }
+
+            _ = completion.ContinueWith(
+                static (completedTask, state) =>
+                {
+                    // A caller may already have received the watchdog
+                    // exception. Observe any late worker failure before
+                    // returning the permit.
+                    _ = completedTask.Exception;
+                    ((PermitLease)state!).ReleaseTransferred();
+                },
+                this,
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+        }
+
+        private void ReleaseTransferred()
+        {
+            if (Interlocked.CompareExchange(ref _state, 2, 1) == 1)
+            {
+                workers.Release();
+                admission.Release();
+            }
         }
     }
 
