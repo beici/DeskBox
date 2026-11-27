@@ -1,3 +1,4 @@
+using DeskBox.Helpers;
 using System.Runtime.InteropServices;
 
 namespace DeskBox.Platform;
@@ -37,7 +38,6 @@ internal readonly record struct GhostPurgePassOutcome(
 /// </summary>
 internal static unsafe partial class DesktopIconPositionInterop
 {
-    private const uint CoInitApartmentThreaded = 0x2;
     private const uint ClsctxInprocServer = 0x1;
     private const uint ClsctxLocalServer = 0x4;
     private const int CsidlDesktop = 0x0000;
@@ -59,6 +59,11 @@ internal static unsafe partial class DesktopIconPositionInterop
     private const uint LvmGetEditControl = 0x1000 + 24;
     private const uint SmtoAbortIfHung = 0x0002;
     private const int BoundsTolerancePx = 64;
+    private static readonly BoundedStaOperationRunner s_staOperationRunner = new(
+        maxConcurrency: 1,
+        maxQueued: 2,
+        queueTimeout: TimeSpan.FromMilliseconds(250),
+        threadName: "DeskBox.DesktopIconPosition");
 
     private static readonly int[] RestorePollDelaysMs = [80, 140, 220, 320, 450];
     internal static readonly int[] GhostPurgePollDelaysMs = [100, 300, 750];
@@ -139,12 +144,6 @@ internal static unsafe partial class DesktopIconPositionInterop
         public uint Type;
         public StrRetUnion Data;
     }
-
-    [LibraryImport("ole32.dll")]
-    private static partial int CoInitializeEx(nint pvReserved, uint dwCoInit);
-
-    [LibraryImport("ole32.dll")]
-    private static partial void CoUninitialize();
 
     [LibraryImport("ole32.dll")]
     private static partial int CoCreateInstance(
@@ -232,7 +231,6 @@ internal static unsafe partial class DesktopIconPositionInterop
 
         var targetSet = new HashSet<string>(normalizedPaths, StringComparer.OrdinalIgnoreCase);
         return RunBoundedSta(
-            "DeskBox.DesktopIconCapture",
             timeoutMs,
             () => CaptureOnStaThread(targetSet),
             fallback: new Dictionary<string, DesktopIconPoint>(StringComparer.OrdinalIgnoreCase));
@@ -251,7 +249,6 @@ internal static unsafe partial class DesktopIconPositionInterop
             desiredPositionsByPath,
             StringComparer.OrdinalIgnoreCase);
         return RunBoundedSta(
-            "DeskBox.DesktopIconRestore",
             timeoutMs,
             () => RestoreOnStaThread(snapshot, timeoutMs),
             fallback: new HashSet<string>(StringComparer.OrdinalIgnoreCase));
@@ -843,7 +840,6 @@ internal static unsafe partial class DesktopIconPositionInterop
                             previouslyPurged,
                             StringComparer.OrdinalIgnoreCase);
                         return RunBoundedSta(
-                            "DeskBox.DesktopGhostPurge",
                             timeoutMs: 1400,
                             () => PurgeGhostDesktopItemsOnStaThread(
                                 stillMissing,
@@ -1402,43 +1398,42 @@ internal static unsafe partial class DesktopIconPositionInterop
         TryNormalizeDirectoryPath(path);
 
     private static T RunBoundedSta<T>(
-        string threadName,
         int timeoutMs,
         Func<T> action,
         T fallback)
     {
-        var completion = new TaskCompletionSource<T>(
-            TaskCreationOptions.RunContinuationsAsynchronously);
-        var worker = new Thread(() =>
+        using var cancellation = new CancellationTokenSource();
+        Task<StaOperationResult<T>> operation = s_staOperationRunner.RunAsync(
+            action,
+            cancellation.Token);
+        try
         {
-            int initHr = CoInitializeEx(0, CoInitApartmentThreaded);
-            bool shouldUninit = initHr is 0 or 1;
-            try
-            {
-                completion.TrySetResult(action());
-            }
-            catch
-            {
-                completion.TrySetResult(fallback);
-            }
-            finally
-            {
-                if (shouldUninit)
+            StaOperationResult<T> result = operation.WaitAsync(
+                    TimeSpan.FromMilliseconds(Math.Max(150, timeoutMs)))
+                .GetAwaiter()
+                .GetResult();
+            return result.Started && result.Value is T value ? value : fallback;
+        }
+        catch (TimeoutException)
+        {
+            // Cancels work that has not started. A running COM call cannot be
+            // aborted, so the runner retains its single worker slot until it exits.
+            cancellation.Cancel();
+            _ = operation.ContinueWith(
+                static completed =>
                 {
-                    CoUninitialize();
-                }
-            }
-        })
+                    _ = completed.Exception;
+                },
+                CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+            return fallback;
+        }
+        catch
         {
-            IsBackground = true,
-            Name = threadName,
-        };
-        worker.SetApartmentState(ApartmentState.STA);
-        worker.Start();
-
-        return completion.Task.Wait(Math.Max(150, timeoutMs))
-            ? completion.Task.Result
-            : fallback;
+            cancellation.Cancel();
+            return fallback;
+        }
     }
 
     private static Dictionary<string, DesktopIconPoint> CaptureOnStaThread(
