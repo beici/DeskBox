@@ -35,6 +35,11 @@ public static class ExplorerQuickAccessHelper
     /// a hung <c>pintohome</c> cannot leave a settings toggle stuck forever.
     /// </summary>
     private static readonly TimeSpan ShellStaOperationTimeout = TimeSpan.FromSeconds(15);
+    private static readonly BoundedStaOperationRunner ShellStaRunner = new(
+        maxConcurrency: 1,
+        maxQueued: 2,
+        queueTimeout: ShellStaOperationTimeout,
+        threadName: "DeskBox QuickAccess");
 
     public static Task<QuickAccessStateResult> GetQuickAccessPinStateAsync(string folderPath)
     {
@@ -232,34 +237,54 @@ public static class ExplorerQuickAccessHelper
         return true;
     }
 
-    private static Task<T> RunShellStaAsync<T>(Func<T> action, string operationName)
+    private static async Task<T> RunShellStaAsync<T>(Func<T> action, string operationName)
     {
-        var completion = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
-
-        var thread = new Thread(() =>
-        {
-            var stopwatch = Stopwatch.StartNew();
-            try
+        using var cancellation = new CancellationTokenSource();
+        Task<StaOperationResult<T>> operation = ShellStaRunner.RunAsync(
+            () =>
             {
-                T result = action();
-                LogShellTiming(operationName, stopwatch.Elapsed);
-                completion.TrySetResult(result);
-            }
-            catch (Exception ex)
-            {
-                stopwatch.Stop();
-                App.Log($"[QuickAccess] {operationName} failed after {stopwatch.ElapsedMilliseconds}ms: {ex}");
-                completion.TrySetException(ex);
-            }
-        })
-        {
-            IsBackground = true,
-            Name = $"DeskBox QuickAccess {operationName}"
-        };
+                var stopwatch = Stopwatch.StartNew();
+                try
+                {
+                    T result = action();
+                    LogShellTiming(operationName, stopwatch.Elapsed);
+                    return result;
+                }
+                catch (Exception ex)
+                {
+                    stopwatch.Stop();
+                    App.Log(
+                        $"[QuickAccess] {operationName} failed after {stopwatch.ElapsedMilliseconds}ms: {ex}");
+                    throw;
+                }
+            },
+            cancellation.Token);
 
-        thread.SetApartmentState(ApartmentState.STA);
-        thread.Start();
-        return completion.Task.WaitAsync(ShellStaOperationTimeout);
+        try
+        {
+            StaOperationResult<T> result = await operation
+                .WaitAsync(ShellStaOperationTimeout)
+                .ConfigureAwait(false);
+            if (!result.Started)
+            {
+                throw new TimeoutException(
+                    $"Quick Access {operationName} could not start because the bounded Shell STA queue is full or timed out.");
+            }
+
+            return result.Value!;
+        }
+        catch (TimeoutException)
+        {
+            // Cancel requests that have not started. The runner keeps ownership
+            // of the worker slot for any native Shell operation already running.
+            cancellation.Cancel();
+            _ = operation.ContinueWith(
+                static completed => { _ = completed.Exception; },
+                CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+            throw;
+        }
     }
 
     private static void LogShellTiming(string operationName, TimeSpan elapsed)

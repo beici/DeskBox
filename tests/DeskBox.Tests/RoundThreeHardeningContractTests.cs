@@ -142,7 +142,7 @@ public sealed class RoundThreeHardeningContractTests
             source,
             StringComparison.Ordinal);
         Assert.Contains(
-            "return completion.Task.WaitAsync(ShellStaOperationTimeout);",
+            ".WaitAsync(ShellStaOperationTimeout)",
             source,
             StringComparison.Ordinal);
         Assert.DoesNotContain("return completion.Task;", source, StringComparison.Ordinal);
