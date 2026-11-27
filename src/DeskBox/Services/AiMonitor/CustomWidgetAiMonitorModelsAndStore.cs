@@ -1128,13 +1128,13 @@ public sealed class CustomWidgetAiMonitorSource
     {
         EventHandler onConfigChanged = (_, _) =>
         {
-            if (Volatile.Read(ref _suppressCredentialEventCount) > 0)
-            {
-                return;
-            }
-
             lock (_configMutationLock)
             {
+                if (Volatile.Read(ref _suppressCredentialEventCount) > 0)
+                {
+                    return;
+                }
+
                 Interlocked.Increment(ref _configMutationGeneration);
                 _cloudCache.Clear();
                 _cloudRawBodyCache.Clear();
