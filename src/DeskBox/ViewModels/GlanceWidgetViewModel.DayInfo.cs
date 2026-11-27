@@ -246,6 +246,30 @@ public sealed partial class GlanceWidgetViewModel
         return $"{value.ToString(culture.DateTimeFormat.MonthDayPattern, culture)} {value.ToString("dddd", culture)}";
     }
 
+    internal string FormatCalendarDayAutomationName(DateOnly date, GlanceCalendarDay? day)
+    {
+        CultureInfo culture = GetCulture();
+        DateTime value = date.ToDateTime(TimeOnly.MinValue);
+        var parts = new List<string> { value.ToString("D", culture) };
+        string summary = day is null ? string.Empty : FormatDaySummary(day);
+        if (!string.IsNullOrWhiteSpace(summary))
+        {
+            parts.Add(summary);
+        }
+
+        if (day?.AgendaCount > 0)
+        {
+            parts.Add(string.Format(culture, _localizationService.T("Glance.Agenda.Count"), day.AgendaCount));
+        }
+
+        if (date == DateOnly.FromDateTime(DateTime.Today))
+        {
+            parts.Add(_localizationService.T("Todo.Filter.Today"));
+        }
+
+        return string.Join(", ", parts);
+    }
+
     internal string FormatAgendaTime(GlanceAgendaItem item)
     {
         DateOnly today = DateOnly.FromDateTime(DateTime.Today);

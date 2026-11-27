@@ -12,7 +12,7 @@ namespace DeskBox.Controls.WidgetContents;
 
 /// <summary>
 /// Today card, week strip and month-calendar interactions (day detail flyout,
-/// hover-revealed navigation). Visuals are built in code like the month grid:
+/// keyboard-visible navigation). Visuals are built in code like the month grid:
 /// fixed, small element counts that are reused across refreshes.
 /// </summary>
 public sealed partial class GlanceWidgetContent
@@ -21,11 +21,10 @@ public sealed partial class GlanceWidgetContent
     private readonly Dictionary<uint, SolidColorBrush> _agendaColorBrushes = new();
     private WeekDayCellVisual[]? _weekCells;
     private Flyout? _dayDetailFlyout;
-    private bool _isCalendarPointerInside;
 
     private sealed class WeekDayCellVisual
     {
-        public required Grid Root { get; init; }
+        public required Button Root { get; init; }
         public required TextBlock WeekdayText { get; init; }
         public required Border TodayPill { get; init; }
         public required TextBlock DayText { get; init; }
@@ -35,36 +34,23 @@ public sealed partial class GlanceWidgetContent
         public DateOnly Date { get; set; }
     }
 
-    private void CalendarSurfaceRoot_PointerEntered(object sender, PointerRoutedEventArgs e)
-    {
-        _isCalendarPointerInside = true;
-        UpdateCalendarNavigationVisibility();
-    }
-
-    private void CalendarSurfaceRoot_PointerExited(object sender, PointerRoutedEventArgs e)
-    {
-        _isCalendarPointerInside = false;
-        UpdateCalendarNavigationVisibility();
-    }
-
     /// <summary>
-    /// Month arrows stay out of the way in the current month until hovered,
-    /// and remain visible while browsing another month.
+    /// Keep month navigation visible so keyboard users can identify its focus.
     /// </summary>
     private void UpdateCalendarNavigationVisibility()
     {
-        bool revealed = _isCalendarPointerInside || !_viewModel.IsDisplayingCurrentMonth;
-        double opacity = revealed ? 1 : 0;
         if (CalendarPreviousMonthButton is not null)
         {
-            CalendarPreviousMonthButton.Opacity = opacity;
-            CalendarPreviousMonthButton.IsHitTestVisible = revealed;
+            CalendarPreviousMonthButton.Opacity = 1;
+            CalendarPreviousMonthButton.IsHitTestVisible = true;
+            CalendarPreviousMonthButton.IsTabStop = true;
         }
 
         if (CalendarNextMonthButton is not null)
         {
-            CalendarNextMonthButton.Opacity = opacity;
-            CalendarNextMonthButton.IsHitTestVisible = revealed;
+            CalendarNextMonthButton.Opacity = 1;
+            CalendarNextMonthButton.IsHitTestVisible = true;
+            CalendarNextMonthButton.IsTabStop = true;
         }
     }
 
@@ -291,9 +277,20 @@ public sealed partial class GlanceWidgetContent
                 Width = new GridLength(1, GridUnitType.Star)
             });
 
-            var root = new Grid { RowSpacing = 2, Background = TransparentBrush };
-            root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-            root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            var content = new Grid { RowSpacing = 2, Background = TransparentBrush };
+            content.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            content.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            var root = new Button
+            {
+                Padding = new Thickness(0),
+                Background = TransparentBrush,
+                BorderThickness = new Thickness(0),
+                CornerRadius = new CornerRadius(8),
+                HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                VerticalContentAlignment = VerticalAlignment.Stretch,
+                IsTabStop = false,
+                Content = content
+            };
 
             var weekday = new TextBlock
             {
@@ -303,7 +300,7 @@ public sealed partial class GlanceWidgetContent
                 MaxLines = 1,
                 IsTextSelectionEnabled = false
             };
-            root.Children.Add(weekday);
+            content.Children.Add(weekday);
 
             var dayHost = new Grid { MinHeight = 34, Margin = new Thickness(2, 0, 2, 0) };
             Grid.SetRow(dayHost, 1);
@@ -365,7 +362,7 @@ public sealed partial class GlanceWidgetContent
             dayHost.Children.Add(stack);
             dayHost.Children.Add(badge);
             dayHost.Children.Add(dot);
-            root.Children.Add(dayHost);
+            content.Children.Add(dayHost);
 
             Grid.SetColumn(root, column);
             WeekStripDaysGrid.Children.Add(root);
@@ -379,14 +376,21 @@ public sealed partial class GlanceWidgetContent
                 HolidayBadge = badge,
                 AgendaDot = dot
             };
-            root.Tapped += (_, args) =>
+            root.GotFocus += (_, _) =>
+            {
+                _focusedCalendarDate = visual.Date;
+                UpdateWeekStripRovingTabStop();
+            };
+            root.Click += (_, _) =>
             {
                 if (visual.Date != default)
                 {
-                    args.Handled = true;
+                    _focusedCalendarDate = visual.Date;
+                    UpdateWeekStripRovingTabStop();
                     ShowDayDetail(visual.Root, visual.Date);
                 }
             };
+            root.KeyDown += (_, args) => HandleWeekStripCellKeyDown(visual, args);
             cells[column] = visual;
         }
 
@@ -448,8 +452,60 @@ public sealed partial class GlanceWidgetContent
             cell.AgendaDot.Visibility = day?.AgendaCount > 0 ? Visibility.Visible : Visibility.Collapsed;
             AutomationProperties.SetName(
                 cell.Root,
-                day is null ? string.Empty : _viewModel.FormatDayDetailTitle(day.Date));
+                day is null ? string.Empty : _viewModel.FormatCalendarDayAutomationName(day.Date, day));
+            cell.Root.IsEnabled = day is not null;
         }
+
+        UpdateWeekStripRovingTabStop();
+    }
+
+    private void UpdateWeekStripRovingTabStop()
+    {
+        if (_weekCells is null)
+        {
+            return;
+        }
+
+        if (!_weekCells.Any(cell => cell.Date == _focusedCalendarDate && cell.Root.IsEnabled))
+        {
+            _focusedCalendarDate = _weekCells.FirstOrDefault(cell => cell.Date != default && cell.Root.IsEnabled)?.Date ?? default;
+        }
+
+        foreach (WeekDayCellVisual cell in _weekCells)
+        {
+            cell.Root.IsTabStop = cell.Date != default && cell.Date == _focusedCalendarDate;
+        }
+    }
+
+    private void HandleWeekStripCellKeyDown(WeekDayCellVisual cell, KeyRoutedEventArgs args)
+    {
+        WeekDayCellVisual[]? cells = _weekCells;
+        if (cells is null ||
+            cell.Date == default ||
+            args.Key is not (Windows.System.VirtualKey.Left or Windows.System.VirtualKey.Right))
+        {
+            return;
+        }
+
+        int index = Array.IndexOf(cells, cell);
+        bool reverseHorizontal = cell.Root.FlowDirection == FlowDirection.RightToLeft;
+        int indexOffset = args.Key switch
+        {
+            Windows.System.VirtualKey.Left => reverseHorizontal ? 1 : -1,
+            Windows.System.VirtualKey.Right => reverseHorizontal ? -1 : 1,
+            _ => 0
+        };
+        int neighborIndex = index + indexOffset;
+        if (index < 0 || neighborIndex < 0 || neighborIndex >= cells.Length ||
+            cells[neighborIndex].Date == default || !cells[neighborIndex].Root.IsEnabled)
+        {
+            return;
+        }
+
+        args.Handled = true;
+        _focusedCalendarDate = cells[neighborIndex].Date;
+        UpdateWeekStripRovingTabStop();
+        cells[neighborIndex].Root.Focus(FocusState.Keyboard);
     }
 
     private static readonly SolidColorBrush OnAccentFallbackBrush = new(Microsoft.UI.Colors.White);

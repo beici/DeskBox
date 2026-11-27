@@ -423,8 +423,6 @@
                                     Background="Transparent"
                                     Loaded="CalendarSurfaceRoot_Loaded"
                                     Unloaded="CalendarSurfaceRoot_Unloaded"
-                                    PointerEntered="CalendarSurfaceRoot_PointerEntered"
-                                    PointerExited="CalendarSurfaceRoot_PointerExited"
                                     PointerWheelChanged="CalendarSurfaceRoot_PointerWheelChanged">
                                     <Grid.RowDefinitions>
                                         <RowDefinition Height="29" />
@@ -483,9 +481,7 @@
                                         <Button
                                             x:Name="CalendarPreviousMonthButton"
                                             Grid.Column="2"
-                                            IsHitTestVisible="False"
-                                            IsTabStop="False"
-                                            Opacity="0"
+                                            Opacity="1"
                                             Width="26"
                                             Height="25"
                                             MinWidth="26"
@@ -501,9 +497,7 @@
                                         <Button
                                             x:Name="CalendarNextMonthButton"
                                             Grid.Column="3"
-                                            IsHitTestVisible="False"
-                                            IsTabStop="False"
-                                            Opacity="0"
+                                            Opacity="1"
                                             Width="26"
                                             Height="25"
                                             MinWidth="26"

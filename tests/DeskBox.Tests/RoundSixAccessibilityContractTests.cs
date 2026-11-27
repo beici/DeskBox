@@ -102,6 +102,61 @@ public sealed class RoundSixAccessibilityContractTests
     }
 
     [Fact]
+    public void GlanceCalendar_ExposesKeyboardReachableDatesAndAccessibleNames()
+    {
+        string calendar = StripCommentLines(
+            ReadRepositoryFile("src/DeskBox/Controls/WidgetContents/GlanceWidgetContent.xaml.cs"));
+        string faces = StripCommentLines(
+            ReadRepositoryFile("src/DeskBox/Controls/WidgetContents/GlanceWidgetContent.Faces.cs"));
+        string viewModel = StripCommentLines(
+            ReadRepositoryFile("src/DeskBox/ViewModels/GlanceWidgetViewModel.DayInfo.cs"));
+
+        Assert.Contains("private DateOnly _focusedCalendarDate", calendar, StringComparison.Ordinal);
+        Assert.Contains("var cellRoot = new Button", calendar, StringComparison.Ordinal);
+        Assert.Contains("cellRoot.GotFocus +=", calendar, StringComparison.Ordinal);
+        Assert.Contains("cellRoot.Click +=", calendar, StringComparison.Ordinal);
+        Assert.Contains("cellRoot.KeyDown +=", calendar, StringComparison.Ordinal);
+        Assert.Contains("AutomationProperties.SetName(", calendar, StringComparison.Ordinal);
+        Assert.Contains(
+            "_viewModel.FormatCalendarDayAutomationName(date, day)",
+            calendar,
+            StringComparison.Ordinal);
+        Assert.Contains("cell.Root.IsTabStop =", calendar, StringComparison.Ordinal);
+        Assert.Contains("VirtualKey.Up => -CalendarColumnCount", calendar, StringComparison.Ordinal);
+        Assert.Contains("VirtualKey.Down => CalendarColumnCount", calendar, StringComparison.Ordinal);
+        Assert.Contains(
+            "bool reverseHorizontal = cell.Root.FlowDirection == FlowDirection.RightToLeft",
+            calendar,
+            StringComparison.Ordinal);
+        Assert.Contains("_pendingCalendarFocusDate = date", calendar, StringComparison.Ordinal);
+        Assert.Contains("RestorePendingCalendarFocus();", calendar, StringComparison.Ordinal);
+        Assert.Contains(
+            "date < MinCalendarMonth || date >= MaxCalendarMonth.AddMonths(1)",
+            calendar,
+            StringComparison.Ordinal);
+        Assert.Contains("CalendarPreviousMonthButton.IsTabStop = true", calendar, StringComparison.Ordinal);
+        Assert.Contains("CalendarNextMonthButton.IsTabStop = true", calendar, StringComparison.Ordinal);
+
+        Assert.Contains("root.GotFocus +=", faces, StringComparison.Ordinal);
+        Assert.Contains("var root = new Button", faces, StringComparison.Ordinal);
+        Assert.Contains("root.Click +=", faces, StringComparison.Ordinal);
+        Assert.Contains("root.KeyDown +=", faces, StringComparison.Ordinal);
+        Assert.Contains("_viewModel.FormatCalendarDayAutomationName(day.Date, day)", faces, StringComparison.Ordinal);
+        Assert.Contains(
+            "bool reverseHorizontal = cell.Root.FlowDirection == FlowDirection.RightToLeft",
+            faces,
+            StringComparison.Ordinal);
+        Assert.Contains("private const int WeekStripDayCount = 7", faces, StringComparison.Ordinal);
+        Assert.Contains("cells[neighborIndex].Root.Focus(FocusState.Keyboard)", faces, StringComparison.Ordinal);
+        Assert.Contains("neighborIndex >= cells.Length", faces, StringComparison.Ordinal);
+
+        Assert.Contains("value.ToString(\"D\", culture)", viewModel, StringComparison.Ordinal);
+        Assert.Contains("FormatDaySummary(day)", viewModel, StringComparison.Ordinal);
+        Assert.Contains("Glance.Agenda.Count", viewModel, StringComparison.Ordinal);
+        Assert.Contains("Todo.Filter.Today", viewModel, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void SearchResultRows_ExposeSelectionItemPattern()
     {
         string peer = StripCommentLines(

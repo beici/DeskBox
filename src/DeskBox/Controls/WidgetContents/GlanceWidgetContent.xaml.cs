@@ -43,6 +43,8 @@ public sealed partial class GlanceWidgetContent : UserControl, IDisposable
     private Storyboard? _transitionStoryboard;
     private TextBlock[]? _calendarWeekdayLabels;
     private CalendarDayCellVisual[]? _calendarCellVisuals;
+    private DateOnly _focusedCalendarDate = DateOnly.FromDateTime(DateTime.Today);
+    private DateOnly? _pendingCalendarFocusDate;
     private bool _isAActive;
     private bool _isLoaded;
     private bool _isCalendarWheelGestureActive;
@@ -70,7 +72,7 @@ public sealed partial class GlanceWidgetContent : UserControl, IDisposable
 
     private sealed class CalendarDayCellVisual
     {
-        public required Grid Root { get; init; }
+        public required Button Root { get; init; }
         public required Border TodayPill { get; init; }
         public required StackPanel TextStack { get; init; }
         public required TextBlock PrimaryText { get; init; }
@@ -227,6 +229,7 @@ public sealed partial class GlanceWidgetContent : UserControl, IDisposable
             _isCalendarWheelGestureActive = false;
             _calendarWeekdayLabels = null;
             _calendarCellVisuals = null;
+            _pendingCalendarFocusDate = null;
             Bindings.Update();
             UpdateTraditionalCalendarTitleVisibility();
             return;
@@ -261,7 +264,6 @@ public sealed partial class GlanceWidgetContent : UserControl, IDisposable
 
     private void CalendarSurfaceRoot_Unloaded(object sender, RoutedEventArgs e)
     {
-        _isCalendarPointerInside = false;
         _calendarWeekdayLabels = null;
         _calendarCellVisuals = null;
         UpdateTraditionalCalendarTitleVisibility();
@@ -332,12 +334,23 @@ public sealed partial class GlanceWidgetContent : UserControl, IDisposable
                 int row = index / CalendarColumnCount;
                 int column = index % CalendarColumnCount;
 
-                var cellRoot = new Grid
+                var cellContent = new Grid
+                {
+                    Background = TransparentBrush,
+                    CornerRadius = new CornerRadius(6)
+                };
+                var cellRoot = new Button
                 {
                     MinWidth = 26,
                     MinHeight = 22,
+                    Padding = new Thickness(0),
                     Background = TransparentBrush,
-                    CornerRadius = new CornerRadius(6)
+                    BorderThickness = new Thickness(0),
+                    CornerRadius = new CornerRadius(6),
+                    HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                    VerticalContentAlignment = VerticalAlignment.Stretch,
+                    IsTabStop = false,
+                    Content = cellContent
                 };
 
                 var todayPill = new Border
@@ -404,10 +417,10 @@ public sealed partial class GlanceWidgetContent : UserControl, IDisposable
                     Visibility = Visibility.Collapsed
                 };
 
-                cellRoot.Children.Add(todayPill);
-                cellRoot.Children.Add(textStack);
-                cellRoot.Children.Add(holidayBadge);
-                cellRoot.Children.Add(agendaDot);
+                cellContent.Children.Add(todayPill);
+                cellContent.Children.Add(textStack);
+                cellContent.Children.Add(holidayBadge);
+                cellContent.Children.Add(agendaDot);
                 Grid.SetRow(cellRoot, row);
                 Grid.SetColumn(cellRoot, column);
                 daysGrid.Children.Add(cellRoot);
@@ -433,22 +446,18 @@ public sealed partial class GlanceWidgetContent : UserControl, IDisposable
                     visual.IsPointerOver = false;
                     UpdateCalendarCellBackground(visual);
                 };
-                cellRoot.Tapped += async (_, args) =>
+                cellRoot.GotFocus += (_, _) =>
                 {
-                    if (visual.Date == default)
-                    {
-                        return;
-                    }
-
-                    args.Handled = true;
-                    if (!visual.IsCurrentMonth)
-                    {
-                        await NavigateToCalendarMonthAsync(new DateOnly(visual.Date.Year, visual.Date.Month, 1));
-                        return;
-                    }
-
-                    ShowDayDetail(visual.Root, visual.Date);
+                    _focusedCalendarDate = visual.Date;
+                    UpdateCalendarRovingTabStop();
                 };
+                cellRoot.Click += async (_, _) =>
+                {
+                    _focusedCalendarDate = visual.Date;
+                    UpdateCalendarRovingTabStop();
+                    await ActivateCalendarDateAsync(visual);
+                };
+                cellRoot.KeyDown += (_, args) => HandleCalendarCellKeyDown(visual, args);
 
                 cells[index] = visual;
             }
@@ -497,6 +506,8 @@ public sealed partial class GlanceWidgetContent : UserControl, IDisposable
         if (CalendarPreviousMonthButton is not null)
         {
             CalendarPreviousMonthButton.IsEnabled = displayedMonth > MinCalendarMonth;
+            CalendarPreviousMonthButton.IsTabStop = true;
+            CalendarPreviousMonthButton.IsHitTestVisible = true;
             string previousMonth = _viewModel.FormatPreviousMonth();
             ToolTipService.SetToolTip(CalendarPreviousMonthButton, previousMonth);
             AutomationProperties.SetName(CalendarPreviousMonthButton, previousMonth);
@@ -505,6 +516,8 @@ public sealed partial class GlanceWidgetContent : UserControl, IDisposable
         if (CalendarNextMonthButton is not null)
         {
             CalendarNextMonthButton.IsEnabled = displayedMonth < MaxCalendarMonth;
+            CalendarNextMonthButton.IsTabStop = true;
+            CalendarNextMonthButton.IsHitTestVisible = true;
             string nextMonth = _viewModel.FormatNextMonth();
             ToolTipService.SetToolTip(CalendarNextMonthButton, nextMonth);
             AutomationProperties.SetName(CalendarNextMonthButton, nextMonth);
@@ -545,6 +558,10 @@ public sealed partial class GlanceWidgetContent : UserControl, IDisposable
             cell.IsCurrentMonth = day?.IsCurrentMonth ??
                 (date.Year == displayedMonth.Year && date.Month == displayedMonth.Month);
             cell.IsToday = decoration.IsToday;
+            cell.Root.IsEnabled = date >= MinCalendarMonth && date < MaxCalendarMonth.AddMonths(1);
+            AutomationProperties.SetName(
+                cell.Root,
+                _viewModel.FormatCalendarDayAutomationName(date, day));
             if (Math.Abs(cell.Root.MinHeight - itemHeight) >= 0.1)
             {
                 cell.Root.MinHeight = itemHeight;
@@ -591,6 +608,7 @@ public sealed partial class GlanceWidgetContent : UserControl, IDisposable
         }
 
         ApplyCalendarWeekRows(_calendarCellVisuals);
+        UpdateCalendarRovingTabStop();
         if (CalendarTodayButton is not null)
         {
             CalendarTodayButton.Visibility = _viewModel.IsDisplayingCurrentMonth
@@ -599,6 +617,8 @@ public sealed partial class GlanceWidgetContent : UserControl, IDisposable
             ToolTipService.SetToolTip(CalendarTodayButton, _viewModel.FormatBackToToday());
             AutomationProperties.SetName(CalendarTodayButton, _viewModel.FormatBackToToday());
         }
+
+        RestorePendingCalendarFocus();
 
         UpdateTraditionalCalendarTitleVisibility();
     }
@@ -629,6 +649,128 @@ public sealed partial class GlanceWidgetContent : UserControl, IDisposable
                     ? Visibility.Visible
                     : Visibility.Collapsed;
             }
+        }
+    }
+
+    private void UpdateCalendarRovingTabStop()
+    {
+        if (_calendarCellVisuals is null)
+        {
+            return;
+        }
+
+        if (!_calendarCellVisuals.Any(cell =>
+                cell.Date == _focusedCalendarDate &&
+                cell.Root.Visibility == Visibility.Visible &&
+                cell.Root.IsEnabled) &&
+            _pendingCalendarFocusDate is null)
+        {
+            _focusedCalendarDate = _calendarCellVisuals.FirstOrDefault(cell =>
+                    cell.IsCurrentMonth &&
+                    cell.Root.Visibility == Visibility.Visible &&
+                    cell.Root.IsEnabled)?.Date
+                ?? _calendarCellVisuals.FirstOrDefault(cell =>
+                    cell.Root.Visibility == Visibility.Visible &&
+                    cell.Root.IsEnabled)?.Date
+                ?? default;
+        }
+
+        foreach (CalendarDayCellVisual cell in _calendarCellVisuals)
+        {
+            cell.Root.IsTabStop =
+                cell.Date == _focusedCalendarDate &&
+                cell.Root.Visibility == Visibility.Visible &&
+                cell.Root.IsEnabled;
+        }
+    }
+
+    private void HandleCalendarCellKeyDown(CalendarDayCellVisual cell, KeyRoutedEventArgs args)
+    {
+        bool reverseHorizontal = cell.Root.FlowDirection == FlowDirection.RightToLeft;
+        int dayOffset = args.Key switch
+        {
+            Windows.System.VirtualKey.Left => reverseHorizontal ? 1 : -1,
+            Windows.System.VirtualKey.Right => reverseHorizontal ? -1 : 1,
+            Windows.System.VirtualKey.Up => -CalendarColumnCount,
+            Windows.System.VirtualKey.Down => CalendarColumnCount,
+            _ => 0
+        };
+        if (dayOffset == 0)
+        {
+            return;
+        }
+
+        args.Handled = true;
+        _ = FocusCalendarDateAsync(cell.Date.AddDays(dayOffset));
+    }
+
+    private async Task ActivateCalendarDateAsync(CalendarDayCellVisual cell)
+    {
+        if (!cell.IsCurrentMonth)
+        {
+            await FocusCalendarDateAsync(cell.Date);
+            return;
+        }
+
+        ShowDayDetail(cell.Root, cell.Date);
+    }
+
+    private async Task FocusCalendarDateAsync(DateOnly date)
+    {
+        if (date < MinCalendarMonth || date >= MaxCalendarMonth.AddMonths(1))
+        {
+            return;
+        }
+
+        if (_isCalendarNavigationInProgress &&
+            (date.Year != _viewModel.DisplayedCalendarMonth.Year ||
+             date.Month != _viewModel.DisplayedCalendarMonth.Month))
+        {
+            return;
+        }
+
+        _focusedCalendarDate = date;
+        if (date.Year != _viewModel.DisplayedCalendarMonth.Year ||
+            date.Month != _viewModel.DisplayedCalendarMonth.Month)
+        {
+            _pendingCalendarFocusDate = date;
+            await NavigateToCalendarMonthAsync(new DateOnly(date.Year, date.Month, 1));
+            if (_viewModel.DisplayedCalendarMonth.Year != date.Year ||
+                _viewModel.DisplayedCalendarMonth.Month != date.Month)
+            {
+                _pendingCalendarFocusDate = null;
+                return;
+            }
+        }
+
+        if (_calendarCellVisuals is null)
+        {
+            return;
+        }
+
+        UpdateCalendarRovingTabStop();
+        Button? target = _calendarCellVisuals.FirstOrDefault(cell =>
+            cell.Date == date && cell.Root.Visibility == Visibility.Visible && cell.Root.IsEnabled)?.Root;
+        if (target is not null)
+        {
+            _pendingCalendarFocusDate = null;
+            target.Focus(FocusState.Programmatic);
+        }
+    }
+
+    private void RestorePendingCalendarFocus()
+    {
+        if (_pendingCalendarFocusDate is not { } date || _calendarCellVisuals is null)
+        {
+            return;
+        }
+
+        Button? target = _calendarCellVisuals.FirstOrDefault(cell =>
+            cell.Date == date && cell.Root.Visibility == Visibility.Visible && cell.Root.IsEnabled)?.Root;
+        if (target is not null)
+        {
+            _pendingCalendarFocusDate = null;
+            target.Focus(FocusState.Programmatic);
         }
     }
 
