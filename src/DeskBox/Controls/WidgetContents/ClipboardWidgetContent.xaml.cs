@@ -2873,8 +2873,7 @@ public sealed partial class ClipboardWidgetContent : UserControl, IDisposable
                 _peekLoadCts = null;
             }
 
-            peekLoadCts.Cancel();
-            peekLoadCts.Dispose();
+            CancelAndDisposePeekLoadCts(peekLoadCts);
 
             if (ReferenceEquals(_activePeekFlyout, popover))
             {
@@ -3020,20 +3019,66 @@ public sealed partial class ClipboardWidgetContent : UserControl, IDisposable
 
     private void ClosePeekFlyout()
     {
-        _peekLoadCts?.Cancel();
-        _peekLoadCts?.Dispose();
-        _peekLoadCts = null;
-
-        if (_activePeekFlyout is { } popover)
+        DeskBox.Views.WidgetEditorPopoverWindow? popover = _activePeekFlyout;
+        CancellationTokenSource? peekLoadCts = _peekLoadCts;
+        try
         {
-            _activePeekFlyout = null;
-            popover.ClosePopover(restoreOwnerForeground: true);
+            if (popover is null)
+            {
+                if (peekLoadCts is not null && ReferenceEquals(_peekLoadCts, peekLoadCts))
+                {
+                    _peekLoadCts = null;
+                    CancelAndDisposePeekLoadCts(peekLoadCts);
+                }
+            }
+            else
+            {
+                _activePeekFlyout = null;
+                try
+                {
+                    // ClosePopover raises PopoverClosed synchronously. That callback
+                    // owns cancellation and disposal for this active popover.
+                    popover.ClosePopover(restoreOwnerForeground: true);
+                }
+                finally
+                {
+                    // If closing failed before PopoverClosed ran, the CTS is now
+                    // orphaned and must be released here. A completed callback has
+                    // already cleared the field, so this will not double-dispose it.
+                    if (peekLoadCts is not null && ReferenceEquals(_peekLoadCts, peekLoadCts))
+                    {
+                        _peekLoadCts = null;
+                        CancelAndDisposePeekLoadCts(peekLoadCts);
+                    }
+                }
+            }
         }
-
-        if (_peekItem is { } item)
+        finally
         {
-            item.SetPeekSelected(false);
-            _peekItem = null;
+            if (_peekItem is { } item)
+            {
+                item.SetPeekSelected(false);
+                _peekItem = null;
+            }
+        }
+    }
+
+    private static void CancelAndDisposePeekLoadCts(CancellationTokenSource peekLoadCts)
+    {
+        try
+        {
+            peekLoadCts.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+        catch (Exception ex)
+        {
+            App.Log($"[ClipboardWidgetContent] Peek load cancellation failed: {ex.Message}");
+        }
+        finally
+        {
+            peekLoadCts.Dispose();
         }
     }
 
