@@ -565,6 +565,30 @@ public sealed class MemoryArchitectureLongTermTests
         Assert.DoesNotContain("fRecursive = true", shellNotifySource, StringComparison.Ordinal);
         Assert.Contains("fRecursive = false", shellNotifySource, StringComparison.Ordinal);
 
+        int notifyHandlerStart = shellNotifySource.IndexOf(
+            "private unsafe void OnShellNotificationMessage(",
+            StringComparison.Ordinal);
+        int notifyHandlerEnd = shellNotifySource.IndexOf(
+            "private static unsafe ReadOnlySpan<char> TryReadPidlPath(",
+            notifyHandlerStart,
+            StringComparison.Ordinal);
+        Assert.True(notifyHandlerStart >= 0 && notifyHandlerEnd > notifyHandlerStart);
+        string notifyHandler = shellNotifySource[notifyHandlerStart..notifyHandlerEnd];
+        int lockCall = notifyHandler.IndexOf("SHChangeNotification_Lock(", StringComparison.Ordinal);
+        int tryStart = notifyHandler.IndexOf("try", lockCall, StringComparison.Ordinal);
+        int emptySnapshotGuard = notifyHandler.IndexOf("if (snapshot.Length == 0 || pppidl == IntPtr.Zero)", StringComparison.Ordinal);
+        int emptySnapshotReturn = notifyHandler.IndexOf("return;", emptySnapshotGuard, StringComparison.Ordinal);
+        int finallyStart = notifyHandler.IndexOf("finally", emptySnapshotReturn, StringComparison.Ordinal);
+        int unlockCall = notifyHandler.IndexOf("SHChangeNotification_Unlock(hLock)", finallyStart, StringComparison.Ordinal);
+        Assert.True(
+            lockCall >= 0 &&
+            tryStart > lockCall &&
+            emptySnapshotGuard > tryStart &&
+            emptySnapshotReturn > emptySnapshotGuard &&
+            finallyStart > emptySnapshotReturn &&
+            unlockCall > finallyStart,
+            "Every successful shell notification lock must protect empty-snapshot returns with the unlock finally.");
+
         var (userDesktop, publicDesktop) = FileService.GetDesktopPaths();
         if (!string.IsNullOrWhiteSpace(userDesktop))
         {

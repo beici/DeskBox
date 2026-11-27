@@ -723,29 +723,24 @@ internal sealed class ShellChangeNotificationService
 
     private unsafe void OnShellNotificationMessage(UIntPtr wParam, IntPtr lParam)
     {
-        Subscription[] snapshot = Volatile.Read(ref _subscriptions);
-        if (snapshot.Length == 0)
-        {
-            return;
-        }
-
         IntPtr hLock = SHChangeNotification_Lock(
             (IntPtr)(ulong)wParam,
             (uint)((ulong)lParam & 0xFFFFFFFF),
             out IntPtr pppidl,
             out int rawEvent);
-        if (hLock == IntPtr.Zero || pppidl == IntPtr.Zero)
+        if (hLock == IntPtr.Zero)
         {
-            if (hLock != IntPtr.Zero)
-            {
-                _ = SHChangeNotification_Unlock(hLock);
-            }
-
             return;
         }
 
         try
         {
+            Subscription[] snapshot = Volatile.Read(ref _subscriptions);
+            if (snapshot.Length == 0 || pppidl == IntPtr.Zero)
+            {
+                return;
+            }
+
             int eventMask = rawEvent & SubscribedShellEvents;
             if (eventMask == 0)
             {
