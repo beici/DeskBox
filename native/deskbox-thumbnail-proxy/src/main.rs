@@ -25,7 +25,10 @@ mod windows_proxy {
 
     use windows::{
         Win32::{
-            Foundation::{COLORREF, HANDLE, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM},
+            Foundation::{
+                COLORREF, HANDLE, HWND, LPARAM, LRESULT, POINT, SIZE, WAIT_FAILED, WAIT_OBJECT_0,
+                WAIT_TIMEOUT, WPARAM,
+            },
             Graphics::Gdi::{
                 AC_SRC_ALPHA, AC_SRC_OVER, AlphaBlend, BI_RGB, BITMAP, BITMAPINFO, BLENDFUNCTION,
                 CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits,
@@ -40,7 +43,6 @@ mod windows_proxy {
                 LibraryLoader::{
                     GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
                 },
-                Threading::GetCurrentThreadId,
             },
             UI::{
                 Controls::{IImageList, ILD_TRANSPARENT, SetWindowTheme},
@@ -67,11 +69,12 @@ mod windows_proxy {
                     ASFW_ANY, AllowSetForegroundWindow, AppendMenuW, CallNextHookEx,
                     CreatePopupMenu, CreateWindowExW, DefWindowProcW, DeleteMenu, DestroyIcon,
                     DestroyMenu, DestroyWindow, DispatchMessageW, EnumWindows, GetClassNameW,
-                    GetIconInfo, GetMenuItemCount, GetMenuItemInfoW, GetMessageW,
-                    GetWindowThreadProcessId, HICON, HMENU, HWND_NOTOPMOST, HWND_TOPMOST, ICONINFO,
+                    GetIconInfo, GetMenuItemCount, GetMenuItemInfoW, GetWindowThreadProcessId,
+                    HICON, HHOOK, HMENU, HWND_NOTOPMOST, HWND_TOPMOST, ICONINFO,
                     InsertMenuItemW, LWA_ALPHA, MENUITEMINFOW, MF_BYPOSITION, MF_SEPARATOR,
                     MFT_SEPARATOR, MFT_STRING, MIIM_FTYPE, MIIM_ID, MIIM_STRING, MSG,
-                    MSLLHOOKSTRUCT, PM_REMOVE, PeekMessageW, PostMessageW, PostThreadMessageW,
+                    MSLLHOOKSTRUCT, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx,
+                    PM_NOREMOVE, PM_REMOVE, PeekMessageW, PostMessageW, QS_ALLINPUT,
                     RegisterClassW, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
                     SetForegroundWindow, SetLayeredWindowAttributes, SetWindowPos,
                     SetWindowsHookExW, ShowWindow, TPM_RETURNCMD, TrackPopupMenuEx,
@@ -117,6 +120,10 @@ mod windows_proxy {
     const CONTEXT_MENU_EXIT_FAILED_CANCELLED: i32 = 7;
     const CONTEXT_MENU_EXIT_FAILED_ACCESS_DENIED: i32 = 8;
     const CONTEXT_MENU_INVOKE_GRACE: Duration = Duration::from_millis(2000);
+    const MENU_MOUSE_HOOK_START_TIMEOUT: Duration = Duration::from_secs(2);
+    const MENU_MOUSE_HOOK_START_CLEANUP_TIMEOUT: Duration = Duration::from_millis(100);
+    const MENU_MOUSE_HOOK_STOP_TIMEOUT: Duration = Duration::from_secs(2);
+    const MENU_MOUSE_HOOK_PUMP_POLL: Duration = Duration::from_millis(50);
     // windows-rs does not generate this mask; the value is from shobjidl_core.
     const CMIC_MASK_UNICODE: u32 = 0x0004_0000;
     const CONTEXT_MENU_SERVER_MAX_MENUS: u32 = 50;
@@ -295,25 +302,62 @@ mod windows_proxy {
         }
     }
 
-    /// Owns the menu mouse hook from a dedicated thread. Low-level hook
-    /// callbacks are serviced by the installing thread's message pump, so that
-    /// thread must never block: while it does, the system stops delivering
-    /// mouse input to the hook and the whole desktop input pipeline stutters
-    /// (measured: injected events stop reaching the callback and the first
-    /// pending call waits for the entire blocked span).
-    struct MouseHookGuard {
-        thread_id: u32,
+    struct MenuMouseHook(HHOOK);
+
+    impl Drop for MenuMouseHook {
+        fn drop(&mut self) {
+            // SAFETY: The hook handle is created and owned by this worker.
+            unsafe {
+                let _ = UnhookWindowsHookEx(self.0);
+            }
+        }
+    }
+
+    /// Shared cancellation state. The worker's finite message wait polls this
+    /// flag, so shutdown does not depend on thread-message delivery.
+    struct MouseHookControl {
+        cancelled: AtomicBool,
+    }
+
+    impl MouseHookControl {
+        fn new() -> Self {
+            Self {
+                cancelled: AtomicBool::new(false),
+            }
+        }
+
+        fn request_cancel(&self) {
+            self.cancelled.store(true, Ordering::Release);
+        }
+    }
+
+    /// Owns the worker's cancellation path and bounds how long callers wait.
+    /// Dropping JoinHandle detaches; it cannot provide a timed join. The worker
+    /// retains the shared control and unhooks itself before reporting done.
+    struct MouseHookWorker {
+        control: Arc<MouseHookControl>,
         done: mpsc::Receiver<()>,
+        join: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl MouseHookWorker {
+        fn cancel_and_wait(&mut self, timeout: Duration) {
+            self.control.request_cancel();
+            let _ = self.done.recv_timeout(timeout);
+            // JoinHandle::join has no timeout. The worker is self-cleaning and
+            // retains its control Arc if a native call outlasts our wait.
+            drop(self.join.take());
+        }
+    }
+
+    /// Owns the menu mouse hook from a dedicated thread.
+    struct MouseHookGuard {
+        worker: MouseHookWorker,
     }
 
     impl Drop for MouseHookGuard {
         fn drop(&mut self) {
-            // SAFETY: Posting WM_QUIT to the hook thread ends its pump; the
-            // thread unhooks itself before acknowledging.
-            unsafe {
-                let _ = PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
-            }
-            let _ = self.done.recv_timeout(Duration::from_secs(2));
+            self.worker.cancel_and_wait(MENU_MOUSE_HOOK_STOP_TIMEOUT);
         }
     }
 
@@ -366,12 +410,27 @@ mod windows_proxy {
     }
 
     fn install_menu_mouse_hook() -> Option<MouseHookGuard> {
-        let (ready_sender, ready_receiver) = mpsc::channel::<Option<u32>>();
+        // A rendezvous makes successful readiness an ownership transfer; a
+        // timeout closes the handoff and cancels any worker that raced with it.
+        let (ready_sender, ready_receiver) = mpsc::sync_channel::<Option<()>>(0);
         let (done_sender, done_receiver) = mpsc::channel::<()>();
-        std::thread::Builder::new()
+        let control = Arc::new(MouseHookControl::new());
+        let worker_control = Arc::clone(&control);
+        let join = std::thread::Builder::new()
             .name("menu-mouse-hook".to_string())
             .spawn(move || {
-                let thread_id = unsafe { GetCurrentThreadId() };
+                let mut message = MSG::default();
+                // Create the message queue before installing the hook or
+                // declaring the worker ready.
+                unsafe {
+                    let _ = PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE);
+                }
+
+                if worker_control.cancelled.load(Ordering::Acquire) {
+                    let _ = done_sender.send(());
+                    return;
+                }
+
                 let hook = (|| {
                     // SAFETY: The module handle stays valid for the process
                     // lifetime and the hook procedure lives in it.
@@ -386,32 +445,84 @@ mod windows_proxy {
                         .ok()
                     }
                 })();
-                let _ = ready_sender.send(hook.map(|_| thread_id));
 
                 if let Some(hook) = hook {
-                    let mut message = MSG::default();
-                    // SAFETY: A blocking GetMessage wait is what services
-                    // low-level hook callbacks on this thread; it returns
-                    // false only for WM_QUIT, after which the hook is removed.
-                    while unsafe { GetMessageW(&mut message, None, 0, 0) }.as_bool() {
-                        unsafe { DispatchMessageW(&message) };
+                    let hook = MenuMouseHook(hook);
+                    if worker_control.cancelled.load(Ordering::Acquire)
+                        || ready_sender.send(Some(())).is_err()
+                    {
+                        // The caller timed out and dropped the ready receiver;
+                        // cancellation also covers time spent installing the
+                        // hook, so this worker never enters an unowned pump.
+                        drop(hook);
+                        let _ = done_sender.send(());
+                        return;
                     }
-                    // SAFETY: The hook was installed by this thread.
-                    unsafe {
-                        let _ = UnhookWindowsHookEx(hook);
+
+                    // The finite wait services low-level hook callbacks and
+                    // checks cancellation even when no thread message arrives.
+                    loop {
+                        if worker_control.cancelled.load(Ordering::Acquire) {
+                            break;
+                        }
+
+                        let wait = unsafe {
+                            MsgWaitForMultipleObjectsEx(
+                                None,
+                                MENU_MOUSE_HOOK_PUMP_POLL.as_millis() as u32,
+                                QS_ALLINPUT,
+                                MWMO_INPUTAVAILABLE,
+                            )
+                        };
+                        if wait == WAIT_TIMEOUT {
+                            continue;
+                        }
+                        if wait == WAIT_FAILED {
+                            break;
+                        }
+                        if wait != WAIT_OBJECT_0 {
+                            break;
+                        }
+
+                        let mut quit = false;
+                        while unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() }
+                        {
+                            if message.message == WM_QUIT
+                                || worker_control.cancelled.load(Ordering::Acquire)
+                            {
+                                quit = true;
+                                break;
+                            }
+                            unsafe { DispatchMessageW(&message) };
+                        }
+                        if quit {
+                            break;
+                        }
                     }
+                    drop(hook);
+                } else {
+                    let _ = ready_sender.send(None);
                 }
 
                 let _ = done_sender.send(());
             })
             .ok()?;
+        let mut worker = MouseHookWorker {
+            control,
+            done: done_receiver,
+            join: Some(join),
+        };
 
-        match ready_receiver.recv_timeout(Duration::from_secs(2)) {
-            Ok(Some(thread_id)) => Some(MouseHookGuard {
-                thread_id,
-                done: done_receiver,
-            }),
-            _ => None,
+        match ready_receiver.recv_timeout(MENU_MOUSE_HOOK_START_TIMEOUT) {
+            Ok(Some(())) => Some(MouseHookGuard { worker }),
+            Ok(None) | Err(_) => {
+                // Close the rendezvous, then cancel the worker. If a ready
+                // handoff raced with the timeout, the same cancellation tears
+                // down its hook. A delayed native install checks on return.
+                drop(ready_receiver);
+                worker.cancel_and_wait(MENU_MOUSE_HOOK_START_CLEANUP_TIMEOUT);
+                None
+            }
         }
     }
 

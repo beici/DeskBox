@@ -324,8 +324,8 @@ public sealed class ShellContextMenuCompatibilityContractTests
             "\"menu-mouse-hook\"",
             native,
             StringComparison.Ordinal);
-        Assert.Contains("PostThreadMessageW", native, StringComparison.Ordinal);
-        Assert.Contains("GetMessageW", native, StringComparison.Ordinal);
+        Assert.Contains("MsgWaitForMultipleObjectsEx", native, StringComparison.Ordinal);
+        Assert.Contains("PeekMessageW", native, StringComparison.Ordinal);
         Assert.Contains(
             "drop(_mouse_hook)",
             native,
@@ -369,6 +369,84 @@ public sealed class ShellContextMenuCompatibilityContractTests
         Assert.Contains("IsDarkMenuExpected", proxy, StringComparison.Ordinal);
         Assert.Contains("MenuThemeToken()}", proxy, StringComparison.Ordinal);
         Assert.Contains("ArgumentList.Add(MenuThemeToken())", proxy, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void NativeMenu_MouseHookOwnsWorkerAcrossStartupTimeoutAndShutdown()
+    {
+        string native = ReadRepositoryFile(
+            "native/deskbox-thumbnail-proxy/src/main.rs");
+        int start = native.IndexOf("struct MenuMouseHook(HHOOK)", StringComparison.Ordinal);
+        Assert.True(start >= 0);
+        int end = native.IndexOf("fn menu_theme_api()", start, StringComparison.Ordinal);
+        Assert.True(end > start);
+        string lifecycle = native[start..end];
+
+        // A worker must create its thread queue before installing the hook and
+        // publishing readiness. Shutdown uses a bounded pump poll instead of
+        // depending on PostThreadMessage/WM_QUIT delivery.
+        int queueInitialization = lifecycle.IndexOf(
+            "PeekMessageW(", StringComparison.Ordinal);
+        int hookInstall = lifecycle.IndexOf(
+            "SetWindowsHookExW(", StringComparison.Ordinal);
+        int readyPublication = lifecycle.IndexOf(
+            "ready_sender.send(Some(()))", StringComparison.Ordinal);
+        Assert.True(queueInitialization >= 0 &&
+                    queueInitialization < hookInstall &&
+                    hookInstall < readyPublication);
+        Assert.Contains("PM_NOREMOVE", lifecycle, StringComparison.Ordinal);
+        Assert.Contains("cancelled: AtomicBool", lifecycle, StringComparison.Ordinal);
+        Assert.Contains(
+            "cancelled.store(true, Ordering::Release)",
+            lifecycle,
+            StringComparison.Ordinal);
+        Assert.Contains("JoinHandle<()>", lifecycle, StringComparison.Ordinal);
+
+        // Startup and shutdown waits are bounded. Cancellation is polled by a
+        // finite message wait, so shutdown needs no WM_QUIT post or retry loop.
+        Assert.Contains("sync_channel::<Option<()>>(0)", lifecycle, StringComparison.Ordinal);
+        Assert.Contains(
+            "recv_timeout(MENU_MOUSE_HOOK_START_TIMEOUT)",
+            lifecycle,
+            StringComparison.Ordinal);
+        Assert.Contains(
+            "self.done.recv_timeout(timeout)",
+            lifecycle,
+            StringComparison.Ordinal);
+        Assert.Contains("MENU_MOUSE_HOOK_STOP_TIMEOUT", lifecycle, StringComparison.Ordinal);
+        Assert.Contains("MENU_MOUSE_HOOK_START_CLEANUP_TIMEOUT", lifecycle, StringComparison.Ordinal);
+        Assert.Contains("MsgWaitForMultipleObjectsEx(", lifecycle, StringComparison.Ordinal);
+        Assert.Contains("MENU_MOUSE_HOOK_PUMP_POLL", lifecycle, StringComparison.Ordinal);
+        Assert.Contains("wait == WAIT_TIMEOUT", lifecycle, StringComparison.Ordinal);
+        Assert.Contains("wait == WAIT_FAILED", lifecycle, StringComparison.Ordinal);
+        Assert.Contains("wait != WAIT_OBJECT_0", lifecycle, StringComparison.Ordinal);
+        Assert.Contains(
+            "ready_sender.send(Some(())).is_err()",
+            lifecycle,
+            StringComparison.Ordinal);
+        Assert.Contains("struct MenuMouseHook(HHOOK)", lifecycle, StringComparison.Ordinal);
+        Assert.Contains("UnhookWindowsHookEx(self.0)", lifecycle, StringComparison.Ordinal);
+        Assert.DoesNotContain("PostThreadMessageW", lifecycle, StringComparison.Ordinal);
+        Assert.Contains("drop(hook)", lifecycle, StringComparison.Ordinal);
+        Assert.Contains("drop(self.join.take())", lifecycle, StringComparison.Ordinal);
+        Assert.DoesNotContain(".join()", lifecycle, StringComparison.Ordinal);
+        Assert.DoesNotContain(".recv()", lifecycle, StringComparison.Ordinal);
+        Assert.DoesNotContain("request_stop_and_join", lifecycle, StringComparison.Ordinal);
+
+        int finalHookRelease = lifecycle.LastIndexOf("drop(hook)", StringComparison.Ordinal);
+        Assert.True(finalHookRelease >= 0);
+        int doneAfterHookRelease = lifecycle.IndexOf(
+            "done_sender.send(())", finalHookRelease, StringComparison.Ordinal);
+        Assert.True(doneAfterHookRelease > finalHookRelease);
+
+        int receiverDrop = lifecycle.IndexOf(
+            "drop(ready_receiver)", StringComparison.Ordinal);
+        Assert.True(receiverDrop >= 0);
+        int timeoutCancel = lifecycle.IndexOf(
+            "worker.cancel_and_wait(MENU_MOUSE_HOOK_START_CLEANUP_TIMEOUT)",
+            receiverDrop,
+            StringComparison.Ordinal);
+        Assert.True(timeoutCancel > receiverDrop);
     }
 
     [Fact]
