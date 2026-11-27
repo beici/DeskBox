@@ -75,6 +75,7 @@ public sealed partial class MusicWidgetContent : UserControl, IDisposable
     private MenuFlyout? _sourceFlyout;
     private int _sourceFlyoutGeneration;
     private readonly PointerEventHandler _rootPointerPressedHandler;
+    private readonly KeyRoutedEventHandler _rootKeyDownHandler;
     private readonly PointerEventHandler _inlineVolumePointerPressedHandler;
     private uint _lastInlineVolumePressedPointerId;
     private long _lastInlineVolumePressedTick;
@@ -95,10 +96,15 @@ public sealed partial class MusicWidgetContent : UserControl, IDisposable
 
         InitializeComponent();
         _rootPointerPressedHandler = RootGrid_PointerPressed;
+        _rootKeyDownHandler = RootGrid_KeyDown;
         _inlineVolumePointerPressedHandler = InlineVolumePanel_PointerPressedHandled;
         RootGrid.AddHandler(
             UIElement.PointerPressedEvent,
             _rootPointerPressedHandler,
+            handledEventsToo: true);
+        RootGrid.AddHandler(
+            UIElement.KeyDownEvent,
+            _rootKeyDownHandler,
             handledEventsToo: true);
         Loaded += MusicWidgetContent_Loaded;
         Unloaded += MusicWidgetContent_Unloaded;
@@ -407,6 +413,36 @@ public sealed partial class MusicWidgetContent : UserControl, IDisposable
         CloseSourceFlyout();
         ViewModel.ToggleLyricsView();
         e.Handled = true;
+    }
+
+    private void LyricsToggleButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (ViewModel is null)
+        {
+            return;
+        }
+
+        HideInlineVolumePanelIfLoaded();
+        CloseSourceFlyout();
+        ViewModel.ToggleLyricsView();
+    }
+
+    private void RootGrid_KeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        if (e.Key != Windows.System.VirtualKey.Escape || ViewModel?.IsLyricsViewOpen != true)
+        {
+            return;
+        }
+
+        ViewModel.CloseLyricsView();
+        e.Handled = true;
+        _ = DispatcherQueue.TryEnqueue(() =>
+        {
+            if (!_isDisposed && LyricsToggleButton.Visibility == Visibility.Visible)
+            {
+                LyricsToggleButton.Focus(FocusState.Programmatic);
+            }
+        });
     }
 
     private void InlineLyricRow_PointerEntered(object sender, PointerRoutedEventArgs e)
@@ -823,6 +859,7 @@ public sealed partial class MusicWidgetContent : UserControl, IDisposable
         DetachLyricsScrollViewer();
         DetachInlineVolumePointerHandler();
         RootGrid.RemoveHandler(UIElement.PointerPressedEvent, _rootPointerPressedHandler);
+        RootGrid.RemoveHandler(UIElement.KeyDownEvent, _rootKeyDownHandler);
         CloseSourceFlyout();
         ResetAlbumArtMotion();
         StopAllTextMarquees();

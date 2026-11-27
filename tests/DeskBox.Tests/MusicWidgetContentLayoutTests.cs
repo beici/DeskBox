@@ -340,14 +340,24 @@ public sealed class MusicWidgetContentLayoutTests
         string settingsXaml = File.ReadAllText(TestPaths.FromRepository(
             "src/DeskBox/Views/SettingsWindow.xaml"));
 
-        // Redundant lyrics icon buttons are removed from all four layouts;
-        // entering the frosted lyrics overlay happens directly by tapping the
-        // inline lyric row or album/vinyl artwork.
+        // Per-layout duplicates stay removed; one shared toggle remains above
+        // the overlay and gives every layout the same keyboard/UIA entry point.
         Assert.DoesNotContain("MinimalLyricsButton", musicXaml, StringComparison.Ordinal);
-        Assert.DoesNotContain("LyricsToggleButton", musicXaml, StringComparison.Ordinal);
         Assert.DoesNotContain("RecordLyricsButton", musicXaml, StringComparison.Ordinal);
         Assert.DoesNotContain("RecordHorizontalLyricsButton", musicXaml, StringComparison.Ordinal);
-        Assert.DoesNotContain("LyricsToggleButton_Click", musicXaml, StringComparison.Ordinal);
+        Assert.Equal(1, CountOccurrences(musicXaml, "x:Name=\"LyricsToggleButton\""));
+        int lyricsOverlayIndex = musicXaml.IndexOf("x:Name=\"LyricsOverlayPanel\"", StringComparison.Ordinal);
+        int lyricsToggleIndex = musicXaml.IndexOf("x:Name=\"LyricsToggleButton\"", StringComparison.Ordinal);
+        Assert.True(lyricsToggleIndex > lyricsOverlayIndex);
+        Assert.Contains("AutomationProperties.Name=\"{x:Bind ViewModel.LyricsToggleTooltip, Mode=OneWay}\"", musicXaml, StringComparison.Ordinal);
+        Assert.Contains("IsChecked=\"{x:Bind ViewModel.IsLyricsViewOpen, Mode=OneWay}\"", musicXaml, StringComparison.Ordinal);
+        Assert.Contains("Visibility=\"{x:Bind ViewModel.LyricsToggleVisibility, Mode=OneWay}\"", musicXaml, StringComparison.Ordinal);
+        Assert.Contains("Click=\"LyricsToggleButton_Click\"", musicXaml, StringComparison.Ordinal);
+        Assert.Contains("LyricsToggleButton_Click", musicCode, StringComparison.Ordinal);
+        Assert.Contains("ViewModel.ToggleLyricsView()", musicCode, StringComparison.Ordinal);
+        Assert.Contains("e.Key != Windows.System.VirtualKey.Escape", musicCode, StringComparison.Ordinal);
+        Assert.Contains("LyricsToggleButton.Focus(FocusState.Programmatic)", musicCode, StringComparison.Ordinal);
+        Assert.Contains("RootGrid.RemoveHandler(UIElement.KeyDownEvent, _rootKeyDownHandler)", musicCode, StringComparison.Ordinal);
 
         // Cover / MinimalLayout: left-aligned lyric floats over the cover scrim outside MinimalControlPanel
         int lyricRowIndex = musicXaml.IndexOf("x:Name=\"MinimalLyricRow\"", StringComparison.Ordinal);

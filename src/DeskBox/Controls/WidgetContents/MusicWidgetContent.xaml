@@ -2373,6 +2373,28 @@
             </Grid>
         </Grid>
 
+        <ToggleButton
+            x:Name="LyricsToggleButton"
+            Width="30"
+            Height="30"
+            MinWidth="30"
+            MinHeight="30"
+            Margin="8"
+            Padding="0"
+            HorizontalAlignment="Right"
+            VerticalAlignment="Top"
+            Background="Transparent"
+            BorderBrush="Transparent"
+            BorderThickness="0"
+            UseSystemFocusVisuals="True"
+            AutomationProperties.Name="{x:Bind ViewModel.LyricsToggleTooltip, Mode=OneWay}"
+            IsChecked="{x:Bind ViewModel.IsLyricsViewOpen, Mode=OneWay}"
+            Click="LyricsToggleButton_Click"
+            ToolTipService.ToolTip="{x:Bind ViewModel.LyricsToggleTooltip, Mode=OneWay}"
+            Visibility="{x:Bind ViewModel.LyricsToggleVisibility, Mode=OneWay}">
+            <TextBlock FontSize="17" Text="&#x266B;" />
+        </ToggleButton>
+
         <Border
             x:Name="InlineVolumePanel" x:Load="{x:Bind IsInlineVolumeLoaded}" Loaded="InlineVolumePanel_Loaded"
             Visibility="Collapsed"
