@@ -21,6 +21,7 @@ public sealed partial class TodoAttachmentViewModel : ObservableObject
     private readonly string _cacheScope;
     private BitmapImage? _thumbnail;
     private bool _thumbnailLoadAttempted;
+    private int _thumbnailGeneration;
 
     public TodoAttachmentViewModel(TodoAttachment attachment, string cacheScope = PreviewCacheScope)
     {
@@ -85,25 +86,34 @@ public sealed partial class TodoAttachmentViewModel : ObservableObject
         }
 
         _thumbnailLoadAttempted = true;
+        int loadGeneration = Volatile.Read(ref _thumbnailGeneration);
         try
         {
             string previewPath = ResolvePreviewSourcePath(FilePath);
-            Thumbnail = await IconHelper.GetIconAsync(
+            BitmapImage? loadedThumbnail = await IconHelper.GetIconAsync(
                 previewPath,
                 decodePixelWidth: PreviewDecodePixelWidth,
                 cacheScope: _cacheScope);
+            if (loadGeneration == Volatile.Read(ref _thumbnailGeneration))
+            {
+                Thumbnail = loadedThumbnail;
+            }
         }
         finally
         {
             // A freshly captured image can briefly be unavailable while its
             // managed copy is being committed. Keep the placeholder retryable
             // when virtualization presents the item again.
-            _thumbnailLoadAttempted = Thumbnail is not null;
+            if (loadGeneration == Volatile.Read(ref _thumbnailGeneration))
+            {
+                _thumbnailLoadAttempted = Thumbnail is not null;
+            }
         }
     }
 
     public void ReleaseThumbnail()
     {
+        Interlocked.Increment(ref _thumbnailGeneration);
         Thumbnail = null;
         _thumbnailLoadAttempted = false;
     }
