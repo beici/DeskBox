@@ -707,15 +707,27 @@ public sealed partial class FileSurfaceContent
             string[] batchPaths = batch.Files.Select(static f => f.Path).ToArray();
             try
             {
-                FileDropIntent intent = payload.IsInternalReorder
-                    ? ResolveElevatedInternalFolderIntent(batchPaths, targetPath)
-                    : ResolveSurfaceDropIntent(
+                FileDropIntent intent;
+                if (payload.IsInternalReorder)
+                {
+                    intent = ResolveElevatedInternalFolderIntent(batchPaths, targetPath);
+                }
+                else
+                {
+                    DesktopOutboundDropCoordinator.DropOriginPolicySnapshot dropPolicy =
+                        await ProbeDropOriginPolicyForCommitAsync(
+                            batchPaths,
+                            targetPath,
+                            "navigation-drop-origin-policy");
+                    intent = ResolveSurfaceDropIntent(
                         e.DataView,
                         e.AllowedOperations,
                         forceCopy: containsTemp,
                         destinationFolderPath: targetPath,
                         sourcePathsOverride: batchPaths,
-                        probeBudget: PathOriginClassifier.DefaultDropProbeBudget);
+                        precomputedSourcePolicy: dropPolicy.SourcePolicy,
+                        precomputedSameVolume: dropPolicy.SameVolume);
+                }
                 if (intent == FileDropIntent.None)
                 {
                     return;

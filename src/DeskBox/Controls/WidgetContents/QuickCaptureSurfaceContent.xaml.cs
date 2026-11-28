@@ -137,10 +137,6 @@ public sealed partial class QuickCaptureSurfaceContent :
             throw;
         }
         ResponsiveContentGrid.DataContext = ViewModel;
-        if (DragDropPermissionService.IsCurrentProcessElevatedCached())
-        {
-            ItemsList.CanDragItems = false;
-        }
         ViewModel.PropertyChanged += ViewModel_PropertyChanged;
         if (config.Metadata.TryGetValue(WidgetMetadataKeys.QuickCaptureMasterPaneWidth, out string? persisted) &&
             double.TryParse(persisted, NumberStyles.Float, CultureInfo.InvariantCulture, out double width))
@@ -3142,64 +3138,69 @@ public sealed partial class QuickCaptureSurfaceContent :
         }
     }
 
-    private void ItemsList_DragItemsStarting(
-        object sender,
-        DragItemsStartingEventArgs e)
+    private async void QuickCaptureItem_DragStarting(
+        UIElement sender,
+        DragStartingEventArgs e)
     {
-        QuickCaptureItemViewModel[] eventItems = e.Items
-            .OfType<QuickCaptureItemViewModel>()
-            .ToArray();
-        IReadOnlyList<QuickCaptureItemViewModel> selectedItems =
-            _pendingPointerDragItems.Length > 1
-                ? _pendingPointerDragItems
-                : ItemsList.SelectedItems
-                    .OfType<QuickCaptureItemViewModel>()
-                    .ToArray();
-        _pendingPointerDragItems = [];
-        IReadOnlyList<QuickCaptureItemViewModel> draggedItems =
-            QuickCaptureDragPackage.ResolveDraggedItems(
-                eventItems,
-                selectedItems);
-        QuickCaptureItemViewModel? draggedItem = draggedItems.Count == 1
-            ? draggedItems[0]
-            : null;
-        bool canReorder = draggedItem is not null &&
-                          (ViewModel.SelectedView is
-                              QuickCaptureViewMode.Records or QuickCaptureViewMode.Pinned) &&
-                          !ViewModel.HasSearchText;
-        if (!QuickCaptureDragPackage.TryPrepare(
-                e.Data,
-                draggedItems,
-                _localizationService))
-        {
-            e.Cancel = true;
-            ResetInternalQuickCaptureDrag();
-            return;
-        }
-
+        DragOperationDeferral deferral = e.GetDeferral();
         try
         {
+            QuickCaptureItemViewModel? draggedItem =
+                ((e.OriginalSource ?? sender) as FrameworkElement)?.DataContext as QuickCaptureItemViewModel ??
+                (sender as FrameworkElement)?.DataContext as QuickCaptureItemViewModel;
+            if (draggedItem is null || IsInteractiveQuickCaptureSource(e.OriginalSource))
+            {
+                e.Cancel = true;
+                ResetInternalQuickCaptureDrag();
+                return;
+            }
+
+            IReadOnlyList<QuickCaptureItemViewModel> selectedItems =
+                _pendingPointerDragItems.Length > 1
+                    ? _pendingPointerDragItems
+                    : ItemsList.SelectedItems
+                        .OfType<QuickCaptureItemViewModel>()
+                        .ToArray();
+            _pendingPointerDragItems = [];
+            IReadOnlyList<QuickCaptureItemViewModel> draggedItems =
+                QuickCaptureDragPackage.ResolveDraggedItems(
+                    [draggedItem],
+                    selectedItems);
+            QuickCaptureItemViewModel? reorderItem = draggedItems.Count == 1
+                ? draggedItems[0]
+                : null;
+            bool canReorder = reorderItem is not null &&
+                (ViewModel.SelectedView is
+                    QuickCaptureViewMode.Records or QuickCaptureViewMode.Pinned) &&
+                !ViewModel.HasSearchText;
+
+            if (!await QuickCaptureDragPackage.TryPrepareAsync(
+                    e.Data,
+                    draggedItems,
+                    _localizationService,
+                    App.Current?.FileService ?? new FileService()))
+            {
+                e.Cancel = true;
+                ResetInternalQuickCaptureDrag();
+                return;
+            }
+
             _draggedQuickCaptureItemIds.Clear();
             _draggedQuickCaptureItemIds.AddRange(
                 draggedItems.Select(item => item.Id));
-            _draggedQuickCaptureItemId = canReorder ? draggedItem!.Id : null;
+            _draggedQuickCaptureItemId = canReorder ? reorderItem!.Id : null;
             _isInternalQuickCaptureDrag = true;
             _internalQuickCaptureDragCanReorder = canReorder;
             _internalQuickCaptureDragView = canReorder
                 ? ViewModel.SelectedView
                 : null;
-            // VisibleItemsSource is an AOT-safe object[] projection. Keep native
-            // ListView reordering disabled because WinUI tries to mutate that
-            // fixed-size array before DragItemsCompleted is raised. Item-row drop
-            // handlers persist the requested position instead.
+            // Row drop handlers persist reorder positions; native ListView
+            // reordering would mutate the fixed-size visible-items projection.
             ItemsList.CanReorderItems = false;
             if (!string.IsNullOrWhiteSpace(ViewModel.Config.Id))
             {
                 e.Data.Properties[DeskBoxDragData.SourceWidgetIdProperty] = ViewModel.Config.Id;
             }
-            // Export drags are copy-only: advertising Move would let a Win10
-            // Explorer drop physically move the backing attachment file out of
-            // quick-capture storage, and multi-effect offers prompt the picker.
             e.Data.RequestedOperation = DataPackageOperation.Copy;
         }
         catch (Exception ex)
@@ -3209,6 +3210,18 @@ public sealed partial class QuickCaptureSurfaceContent :
             e.Cancel = true;
             ResetInternalQuickCaptureDrag();
         }
+        finally
+        {
+            deferral.Complete();
+        }
+    }
+
+    private void QuickCaptureItem_DropCompleted(
+        UIElement sender,
+        DropCompletedEventArgs args)
+    {
+        FileDragSourceGuardDataObject.ClearActiveManagedRoot();
+        ResetInternalQuickCaptureDrag();
     }
 
     private void ItemsList_DragItemsCompleted(ListViewBase sender, DragItemsCompletedEventArgs args)
@@ -4151,6 +4164,20 @@ public sealed partial class QuickCaptureSurfaceContent :
         ListViewBase sender,
         ContainerContentChangingEventArgs args)
     {
+        if (args.ItemContainer is { } itemContainer)
+        {
+            itemContainer.DragStarting -= QuickCaptureItem_DragStarting;
+            itemContainer.DropCompleted -= QuickCaptureItem_DropCompleted;
+            itemContainer.CanDrag = !args.InRecycleQueue &&
+                args.Item is QuickCaptureItemViewModel &&
+                !DragDropPermissionService.IsCurrentProcessElevatedCached();
+            if (itemContainer.CanDrag)
+            {
+                itemContainer.DragStarting += QuickCaptureItem_DragStarting;
+                itemContainer.DropCompleted += QuickCaptureItem_DropCompleted;
+            }
+        }
+
         if (args.InRecycleQueue)
         {
             QuickCaptureItemViewModel? recycledItem =

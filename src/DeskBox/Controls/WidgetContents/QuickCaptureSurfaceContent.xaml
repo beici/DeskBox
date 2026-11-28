@@ -287,11 +287,10 @@
                     Padding="0,0,6,0"
                     AllowDrop="True"
                     Background="Transparent"
-                    CanDragItems="True"
+                    CanDragItems="False"
                     CanReorderItems="False"
                     ContainerContentChanging="ItemsList_ContainerContentChanging"
                     DragItemsCompleted="ItemsList_DragItemsCompleted"
-                    DragItemsStarting="ItemsList_DragItemsStarting"
                     IsItemClickEnabled="True"
                     ItemClick="ItemsList_ItemClick"
                     ItemsSource="{Binding VisibleItemsSource}"
@@ -310,6 +309,7 @@
                             <Setter Property="HorizontalContentAlignment" Value="Stretch" />
                             <Setter Property="Background" Value="Transparent" />
                             <Setter Property="BorderThickness" Value="0" />
+                            <Setter Property="CanDrag" Value="True" />
                             <Setter Property="Foreground" Value="{StaticResource QuickCaptureClipboardItemForegroundBrush}" />
                         </Style>
                     </ListView.ItemContainerStyle>

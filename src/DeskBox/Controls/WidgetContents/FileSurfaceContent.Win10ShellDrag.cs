@@ -148,13 +148,6 @@ public sealed partial class FileSurfaceContent
                 continue;
             }
 
-            if (!DesktopOutboundDropCoordinator.IsFastNetworkCandidatePath(member.Path) &&
-                !File.Exists(member.Path) &&
-                !Directory.Exists(member.Path))
-            {
-                continue;
-            }
-
             string fullPath;
             try
             {
@@ -179,7 +172,7 @@ public sealed partial class FileSurfaceContent
     /// reorder keeps <c>StackReorderKeyProperty</c> while cross-widget, folder, and
     /// Explorer/Desktop drops carry all stack member files natively.
     /// </summary>
-    private void PrepareCollapsedStackXamlDrag(
+    private async Task PrepareCollapsedStackXamlDragAsync(
         DragStartingEventArgs e,
         WidgetStackItem stack,
         Action<string> cancelDrag)
@@ -207,14 +200,18 @@ public sealed partial class FileSurfaceContent
         e.Data.Properties.Title = stack.Name;
 
         FileItemDragPackageResult result = default;
-        bool preparedFiles = memberItems.Length > 0 &&
-            FileItemDragPackage.TryPrepare(
+        (bool preparedFiles, FileItemDragPackageResult preparedResult) = memberItems.Length > 0
+            ? await FileItemDragPackage.TryPrepareWidgetPathsAsync(
                 e.Data,
                 memberItems,
                 WidgetId,
-                paths => _fileService.GetStorageItems(paths),
+                _fileService.GetStorageItemsAsync,
                 paths => paths.Count == 1 ? Path.GetFileName(paths[0]) : stack.Name,
-                out result);
+                "file-stack",
+                preferNativeShellDataObject: false,
+                allowPartialPaths: true)
+            : (false, default);
+        result = preparedResult;
 
         if (preparedFiles)
         {
@@ -222,9 +219,9 @@ public sealed partial class FileSurfaceContent
             {
                 _activeDragSourcePaths = result.SourcePaths.ToArray();
                 _activeDragHasStorageItems = result.HasStorageItems;
-                bool isProtectedCopyOnly = FileItemDragPackage.IsProtectedCopyOnlySource(result) ||
+                bool isProtectedCopyOnly = result.IsProtectedCopyOnly ||
                     (!WindowsCompatibilityService.IsWindows11OrLater && !result.UsesNativeShellDataObject);
-                bool isDefaultCopySpecialMedia = FileItemDragPackage.IsDefaultCopySpecialMediaSource(result);
+                bool isDefaultCopySpecialMedia = result.IsDefaultCopySpecialMedia;
                 string managedDragOutAction = _settingsService.Settings.FileWidget.ManagedDragOutAction;
                 bool isWin10MoveMode = !WindowsCompatibilityService.IsWindows11OrLater &&
                     string.Equals(managedDragOutAction, SettingsService.ManagedDragOutActionMove, StringComparison.Ordinal);
@@ -235,20 +232,26 @@ public sealed partial class FileSurfaceContent
                     !isDefaultCopySpecialMedia &&
                     !win10CtrlCopyOverride &&
                     Win10MoveCopyFallbackPolicy.Shared.TryConsumeForPaths(result.SourcePaths);
-                e.AllowedOperations = FileItemDragPackage.ResolveDragOutAllowedOperations(
-                    managedDragOutAction,
-                    sourcePaths: result.SourcePaths,
-                    isProtectedCopyOnly: isProtectedCopyOnly,
-                    controlPressed: win10CtrlCopyOverride,
-                    oneShotCopyFallback: win10OneShotCopyFallback,
-                    isDefaultCopySpecialMedia: isDefaultCopySpecialMedia);
-                e.Data.RequestedOperation = FileItemDragPackage.ResolveDragOutPreferredOperation(
-                    managedDragOutAction,
-                    sourcePaths: result.SourcePaths,
-                    isProtectedCopyOnly: isProtectedCopyOnly,
-                    isDefaultCopySpecialMedia: isDefaultCopySpecialMedia,
-                    controlPressed: win10CtrlCopyOverride,
-                    oneShotCopyFallback: win10OneShotCopyFallback);
+                e.AllowedOperations = result.ContainsAppExecutionAlias
+                    ? DataPackageOperation.Link
+                    : FileItemDragPackage.ResolveDragOutAllowedOperations(
+                        managedDragOutAction,
+                        sourcePaths: result.SourcePaths,
+                        isProtectedCopyOnly: isProtectedCopyOnly,
+                        appExecLinkProbe: static _ => false,
+                        controlPressed: win10CtrlCopyOverride,
+                        oneShotCopyFallback: win10OneShotCopyFallback,
+                        isDefaultCopySpecialMedia: isDefaultCopySpecialMedia);
+                e.Data.RequestedOperation = result.ContainsAppExecutionAlias
+                    ? DataPackageOperation.Link
+                    : FileItemDragPackage.ResolveDragOutPreferredOperation(
+                        managedDragOutAction,
+                        sourcePaths: result.SourcePaths,
+                        isProtectedCopyOnly: isProtectedCopyOnly,
+                        appExecLinkProbe: static _ => false,
+                        isDefaultCopySpecialMedia: isDefaultCopySpecialMedia,
+                        controlPressed: win10CtrlCopyOverride,
+                        oneShotCopyFallback: win10OneShotCopyFallback);
                 _activeDragAllowedOperations = e.AllowedOperations;
                 _activeDragContext = new DragSessionContext(
                     _activeDragSessionId!,

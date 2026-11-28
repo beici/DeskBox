@@ -66,6 +66,166 @@ public static class QuickCaptureDragPackage
             : distinctEventItems;
     }
 
+    public static async Task<bool> TryPrepareAsync(
+        DataPackage dataPackage,
+        IReadOnlyList<QuickCaptureItemViewModel> draggedItems,
+        LocalizationService localizationService,
+        FileService fileService)
+    {
+        ArgumentNullException.ThrowIfNull(dataPackage);
+        ArgumentNullException.ThrowIfNull(localizationService);
+        ArgumentNullException.ThrowIfNull(fileService);
+        if (draggedItems.Count == 0)
+        {
+            return false;
+        }
+
+        dataPackage.RequestedOperation = DataPackageOperation.Copy;
+        DeskBoxDragData.SetQuickCaptureDragItems(
+            dataPackage,
+            draggedItems.Select(entry => entry.ToModel()).ToArray());
+        if (draggedItems.Count > 1)
+        {
+            string text = QuickCaptureClipboardFormatter.FormatBatch(
+                draggedItems,
+                localizationService);
+            if (string.IsNullOrWhiteSpace(text))
+            {
+                return false;
+            }
+
+            DeskBoxDragData.SetText(
+                dataPackage,
+                text,
+                DeskBoxDragData.SourceQuickCapture);
+            dataPackage.Properties.Title = localizationService.Format(
+                "QuickCapture.CopiedCount",
+                draggedItems.Count);
+            return true;
+        }
+
+        QuickCaptureItemViewModel item = draggedItems[0];
+        if (item.Type == QuickCaptureItemType.Image &&
+            !string.IsNullOrWhiteSpace(item.ImagePath))
+        {
+            string imagePath;
+            try
+            {
+                imagePath = Path.GetFullPath(item.ImagePath);
+            }
+            catch
+            {
+                return false;
+            }
+
+            bool stageExportCopy =
+                AppDistributionService.Current.IsPackaged ||
+                AppDistributionService.Current.IsMicrosoftStore;
+            var preparation = await FileItemDragPackage.TryPreparePathsAsync(
+                dataPackage,
+                [imagePath],
+                fileService.GetStorageItemsAsync,
+                paths => Path.GetFileName(paths[0]),
+                "quickcapture-image",
+                preferNativeShellDataObject: true,
+                requestedOperation: DataPackageOperation.Copy,
+                prepareSourcePathsOnSta: paths => PrepareImageExportPathsOnSta(
+                    paths,
+                    stageExportCopy));
+            if (!preparation.Prepared)
+            {
+                return false;
+            }
+
+            dataPackage.RequestedOperation = DataPackageOperation.Copy;
+            dataPackage.SetDataProvider(StandardDataFormats.Bitmap, async request =>
+            {
+                var deferral = request.GetDeferral();
+                try
+                {
+                    try
+                    {
+                        StorageFile file = await StorageFile.GetFileFromPathAsync(imagePath);
+                        request.SetData(
+                            Windows.Storage.Streams.RandomAccessStreamReference.CreateFromFile(file));
+                    }
+                    catch
+                    {
+                        // Store MSIX builds mark %USERPROFILE%\DeskBox\.appdata as Hidden,
+                        // causing RuntimeBroker to reject GetFileFromPathAsync (0x8007016C).
+                        // Serve an in-process memory stream instead.
+                        byte[] bytes = await File.ReadAllBytesAsync(imagePath);
+                        var memStream = new Windows.Storage.Streams.InMemoryRandomAccessStream();
+                        using (var writer = new Windows.Storage.Streams.DataWriter(memStream.GetOutputStreamAt(0)))
+                        {
+                            writer.WriteBytes(bytes);
+                            await writer.StoreAsync();
+                            await writer.FlushAsync();
+                            writer.DetachStream();
+                        }
+
+                        memStream.Seek(0);
+                        request.SetData(
+                            Windows.Storage.Streams.RandomAccessStreamReference.CreateFromStream(memStream));
+                    }
+                }
+                catch (Exception ex)
+                {
+                    App.Log($"[QuickCapture] Failed to provide dragged bitmap: {ex}");
+                }
+                finally
+                {
+                    deferral.Complete();
+                }
+            });
+
+            if (!string.IsNullOrWhiteSpace(item.Body) &&
+                !string.Equals(item.Body, "Image", StringComparison.Ordinal))
+            {
+                DeskBoxDragData.SetText(
+                    dataPackage,
+                    item.Body,
+                    DeskBoxDragData.SourceQuickCapture);
+            }
+
+            dataPackage.Properties.Title = Path.GetFileName(imagePath);
+            return true;
+        }
+
+        if (item.Type == QuickCaptureItemType.Link &&
+            Uri.TryCreate(item.Url ?? item.Body, UriKind.Absolute, out Uri? uri))
+        {
+            DeskBoxDragData.SetText(
+                dataPackage,
+                item.Body,
+                DeskBoxDragData.SourceQuickCapture);
+            dataPackage.SetWebLink(uri);
+            dataPackage.SetUri(uri);
+            dataPackage.Properties.Title = item.Body;
+            return true;
+        }
+
+        string textValue = QuickCaptureClipboardFormatter.FormatSingle(
+            item,
+            localizationService);
+        if (string.IsNullOrWhiteSpace(textValue))
+        {
+            return false;
+        }
+
+        DeskBoxDragData.SetText(
+            dataPackage,
+            textValue,
+            DeskBoxDragData.SourceQuickCapture);
+        dataPackage.Properties.Title = item.DisplayText;
+        return true;
+    }
+
+    /// <summary>
+    /// Synchronous compatibility path for non-production callers. Drag-start
+    /// UI handlers must use <see cref="TryPrepareAsync"/> so path and Shell
+    /// preparation stay on the bounded STA runner.
+    /// </summary>
     public static bool TryPrepare(
         DataPackage dataPackage,
         IReadOnlyList<QuickCaptureItemViewModel> draggedItems,
@@ -109,8 +269,8 @@ public static class QuickCaptureDragPackage
         {
             string imagePath = Path.GetFullPath(item.ImagePath);
             string shellDragPath = imagePath;
-            if (DeskBox.Services.AppDistributionService.Current.IsPackaged ||
-                DeskBox.Services.AppDistributionService.Current.IsMicrosoftStore)
+            if (AppDistributionService.Current.IsPackaged ||
+                AppDistributionService.Current.IsMicrosoftStore)
             {
                 try
                 {
@@ -129,35 +289,25 @@ public static class QuickCaptureDragPackage
                 var deferral = request.GetDeferral();
                 try
                 {
-                    try
-                    {
-                        StorageFile file = await StorageFile.GetFileFromPathAsync(imagePath);
-                        request.SetData(
-                            Windows.Storage.Streams.RandomAccessStreamReference.CreateFromFile(file));
-                    }
-                    catch
-                    {
-                        // Store MSIX builds mark %USERPROFILE%\DeskBox\.appdata as Hidden,
-                        // causing RuntimeBroker to reject GetFileFromPathAsync (0x8007016C).
-                        // Serve an in-process memory stream instead.
-                        byte[] bytes = await File.ReadAllBytesAsync(imagePath);
-                        var memStream = new Windows.Storage.Streams.InMemoryRandomAccessStream();
-                        using (var writer = new Windows.Storage.Streams.DataWriter(memStream.GetOutputStreamAt(0)))
-                        {
-                            writer.WriteBytes(bytes);
-                            await writer.StoreAsync();
-                            await writer.FlushAsync();
-                            writer.DetachStream();
-                        }
-
-                        memStream.Seek(0);
-                        request.SetData(
-                            Windows.Storage.Streams.RandomAccessStreamReference.CreateFromStream(memStream));
-                    }
+                    StorageFile file = await StorageFile.GetFileFromPathAsync(imagePath);
+                    request.SetData(
+                        Windows.Storage.Streams.RandomAccessStreamReference.CreateFromFile(file));
                 }
-                catch (Exception ex)
+                catch
                 {
-                    App.Log($"[QuickCapture] Failed to provide dragged bitmap: {ex}");
+                    byte[] bytes = await File.ReadAllBytesAsync(imagePath);
+                    var memStream = new Windows.Storage.Streams.InMemoryRandomAccessStream();
+                    using (var writer = new Windows.Storage.Streams.DataWriter(memStream.GetOutputStreamAt(0)))
+                    {
+                        writer.WriteBytes(bytes);
+                        await writer.StoreAsync();
+                        await writer.FlushAsync();
+                        writer.DetachStream();
+                    }
+
+                    memStream.Seek(0);
+                    request.SetData(
+                        Windows.Storage.Streams.RandomAccessStreamReference.CreateFromStream(memStream));
                 }
                 finally
                 {
@@ -186,16 +336,13 @@ public static class QuickCaptureDragPackage
 
                         request.SetData(new List<IStorageItem> { file });
                     }
-                    catch (Exception ex)
-                    {
-                        App.Log($"[QuickCapture] Failed to provide dragged image: {ex}");
-                    }
                     finally
                     {
                         deferral.Complete();
                     }
                 });
             }
+
             if (!string.IsNullOrWhiteSpace(item.Body) &&
                 !string.Equals(item.Body, "Image", StringComparison.Ordinal))
             {
@@ -236,5 +383,38 @@ public static class QuickCaptureDragPackage
             DeskBoxDragData.SourceQuickCapture);
         dataPackage.Properties.Title = item.DisplayText;
         return true;
+    }
+
+    private static IReadOnlyList<string> PrepareImageExportPathsOnSta(
+        IReadOnlyList<string> sourcePaths,
+        bool stageExportCopy)
+    {
+        if (!stageExportCopy)
+        {
+            return sourcePaths;
+        }
+
+        var preparedPaths = new string[sourcePaths.Count];
+        for (int index = 0; index < sourcePaths.Count; index++)
+        {
+            string path = sourcePaths[index];
+            if (!File.Exists(path))
+            {
+                preparedPaths[index] = path;
+                continue;
+            }
+
+            try
+            {
+                preparedPaths[index] = DeskBox.Platform.StoreUserAssetMigrationFileOps
+                    .StageTemporaryDragExportCopy(path, "QuickCaptureExports");
+            }
+            catch
+            {
+                preparedPaths[index] = path;
+            }
+        }
+
+        return preparedPaths;
     }
 }

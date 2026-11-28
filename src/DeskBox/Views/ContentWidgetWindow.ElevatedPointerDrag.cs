@@ -50,7 +50,9 @@ public sealed partial class ContentWidgetWindow
         IReadOnlyList<string> sourcePaths,
         LocalizationService localizationService,
         out bool canDrop,
-        bool forceCopyUnlessExplicit = false)
+        bool forceCopyUnlessExplicit = false,
+        SourceOriginSnapshot? sourceOrigin = null,
+        bool sourceProtectedCopyOnly = true)
     {
         canDrop = false;
         if (!CanObserveElevatedPointerDrag || sourcePaths.Count == 0)
@@ -176,7 +178,9 @@ public sealed partial class ContentWidgetWindow
                     sourcePaths,
                     stackDest,
                     hasMappedFolder: !string.IsNullOrWhiteSpace(stackDest),
-                    forceCopyUnlessExplicit: forceCopyUnlessExplicit);
+                    forceCopyUnlessExplicit: forceCopyUnlessExplicit,
+                    sourceOrigin: sourceOrigin,
+                    sourceProtectedCopyOnly: sourceProtectedCopyOnly);
                 if (stackIntent == FileDropIntent.None)
                 {
                     canDrop = false;
@@ -230,7 +234,9 @@ public sealed partial class ContentWidgetWindow
                     sourcePaths,
                     folderDestination,
                     hasMappedFolder: true,
-                    forceCopyUnlessExplicit: forceCopyUnlessExplicit);
+                    forceCopyUnlessExplicit: forceCopyUnlessExplicit,
+                    sourceOrigin: sourceOrigin,
+                    sourceProtectedCopyOnly: sourceProtectedCopyOnly);
                 canDrop = folderIntent != FileDropIntent.None;
                 return FormatElevatedDropCaption(
                     localizationService,
@@ -261,7 +267,9 @@ public sealed partial class ContentWidgetWindow
                 sourcePaths,
                 destination,
                 hasMappedFolder: mapped,
-                forceCopyUnlessExplicit: forceCopyUnlessExplicit);
+                forceCopyUnlessExplicit: forceCopyUnlessExplicit,
+                sourceOrigin: sourceOrigin,
+                sourceProtectedCopyOnly: sourceProtectedCopyOnly);
             canDrop = surfaceIntent != FileDropIntent.None;
             if (!mapped && surfaceIntent == FileDropIntent.Reference)
             {
@@ -324,9 +332,26 @@ public sealed partial class ContentWidgetWindow
             return false;
         }
 
-        bool canSourceMove = CanElevatedDragSourceMove(
-            sourcePaths,
-            PathOriginClassifier.DefaultDropProbeBudget);
+        DesktopOutboundDropCoordinator.BoundedProbeExecutionResult<
+            DesktopOutboundDropCoordinator.SourcePolicyProbeSnapshot> sourcePolicyProbe =
+            await DesktopOutboundDropCoordinator.ProbeSourcePolicyAsync(
+                sourcePaths,
+                timeoutMs: 1500,
+                probeName: "elevated-target-source-policy");
+        DesktopOutboundDropCoordinator.SourcePolicyProbeSnapshot sourcePolicy =
+            sourcePolicyProbe.Status == DesktopOutboundDropCoordinator.BoundedPathProbeStatus.Completed &&
+            sourcePolicyProbe.Value is { } policy
+                ? policy
+                : new DesktopOutboundDropCoordinator.SourcePolicyProbeSnapshot(
+                    new SourceOriginSnapshot(
+                        InboundSourceProtectionKind.ExternalRemovableOrNetwork,
+                        HasMoveProtectedRoot: true,
+                        HasUnhydratedCloudPlaceholder: false,
+                        HasApplicationCacheSource: false,
+                        HasTransientTempOrMsixCacheSource: false),
+                    IsProtectedCopyOnly: true);
+        bool canSourceMove = !sourcePolicy.IsProtectedCopyOnly &&
+            !sourcePolicy.Origin.IsMoveProtectedSystemOrSharedSource;
         uint allowedEffects = canSourceMove
             ? NativeDropEffectPolicy.Copy |
               NativeDropEffectPolicy.Move |
@@ -438,6 +463,20 @@ public sealed partial class ContentWidgetWindow
                     fileAdapter.CurrentFolderPath,
                     fileAdapter.ViewModel.MappedFolderPath ?? _config.MappedFolderPath,
                     SettingsService.Settings.FileWidget.DefaultManagedStorageRootPath);
+            bool sameVolume = false;
+            if (!string.IsNullOrWhiteSpace(destination))
+            {
+                DesktopOutboundDropCoordinator.BoundedProbeExecutionResult<bool> volumeProbe =
+                    await DesktopOutboundDropCoordinator.ProbeSameVolumeAsync(
+                        sourcePaths,
+                        destination,
+                        timeoutMs: 1500,
+                        probeName: "elevated-target-drop-volume");
+                sameVolume = volumeProbe.Status ==
+                        DesktopOutboundDropCoordinator.BoundedPathProbeStatus.Completed &&
+                    volumeProbe.Value is true;
+            }
+
             FileDropIntent snapshotIntent = ResolveElevatedDropIntent(
                 sourcePaths,
                 destination,
@@ -445,7 +484,9 @@ public sealed partial class ContentWidgetWindow
                 controlDown: controlDown,
                 shiftDown: shiftDown,
                 altDown: altDown,
-                probeBudget: PathOriginClassifier.DefaultDropProbeBudget);
+                sourceOrigin: sourcePolicy.Origin,
+                sourceProtectedCopyOnly: sourcePolicy.IsProtectedCopyOnly,
+                sameVolumeOverride: sameVolume);
             if (snapshotIntent == FileDropIntent.None)
             {
                 LeaveElevatedPointerDrag();
@@ -567,18 +608,6 @@ public sealed partial class ContentWidgetWindow
         return true;
     }
 
-    private bool CanElevatedDragSourceMove(
-        IReadOnlyList<string> sourcePaths,
-        TimeSpan? probeBudget = null)
-    {
-        return !DriveMediaInterop.IsProtectedDragOutSource(sourcePaths) &&
-            !PathOriginClassifier
-                .ClassifySources(
-                    sourcePaths,
-                    probeBudget ?? PathOriginClassifier.DefaultHoverProbeBudget)
-                .IsMoveProtectedSystemOrSharedSource;
-    }
-
     private FileDropIntent ResolveElevatedDropIntent(
         IReadOnlyList<string> sourcePaths,
         string destinationFolderPath,
@@ -586,25 +615,24 @@ public sealed partial class ContentWidgetWindow
         bool? controlDown = null,
         bool? shiftDown = null,
         bool? altDown = null,
-        TimeSpan? probeBudget = null,
-        bool forceCopyUnlessExplicit = false)
+        bool forceCopyUnlessExplicit = false,
+        SourceOriginSnapshot? sourceOrigin = null,
+        bool sourceProtectedCopyOnly = true,
+        bool? sameVolumeOverride = null)
     {
-        TimeSpan budget = probeBudget ?? PathOriginClassifier.DefaultHoverProbeBudget;
-        bool sameVolume = sourcePaths.Count == 0 ||
-            (destinationFolderPath.Length > 0 &&
-             PathOriginClassifier.AreAllOnSameVolume(
-                 sourcePaths,
-                 destinationFolderPath,
-                 budget));
+        bool sameVolume = sameVolumeOverride ?? false;
         string action = SettingsService.Settings.FileWidget.ManagedDropAction;
         bool followWindows = !forceCopyUnlessExplicit && string.Equals(
             action,
             Services.SettingsService.ManagedDropActionFollowWindows,
             StringComparison.Ordinal);
-        SourceOriginSnapshot origin = PathOriginClassifier.ClassifySources(
-            sourcePaths,
-            budget);
-        bool canSourceMove = !DriveMediaInterop.IsProtectedDragOutSource(sourcePaths) &&
+        SourceOriginSnapshot origin = sourceOrigin ?? new SourceOriginSnapshot(
+            InboundSourceProtectionKind.ExternalRemovableOrNetwork,
+            HasMoveProtectedRoot: true,
+            HasUnhydratedCloudPlaceholder: false,
+            HasApplicationCacheSource: false,
+            HasTransientTempOrMsixCacheSource: false);
+        bool canSourceMove = !sourceProtectedCopyOnly &&
             !origin.IsMoveProtectedSystemOrSharedSource;
         uint allowedEffects = canSourceMove
             ? NativeDropEffectPolicy.Copy | NativeDropEffectPolicy.Move | NativeDropEffectPolicy.Link

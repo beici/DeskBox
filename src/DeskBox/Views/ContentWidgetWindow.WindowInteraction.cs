@@ -411,7 +411,8 @@ public sealed partial class ContentWidgetWindow
         DataPackageOperation allowedOperations,
         bool? controlDownOverride = null,
         bool? shiftDownOverride = null,
-        bool? altDownOverride = null)
+        bool? altDownOverride = null,
+        bool useHoverSnapshot = true)
     {
         if (!DeskBoxDragData.HasDroppedFiles(dataView))
         {
@@ -444,20 +445,50 @@ public sealed partial class ContentWidgetWindow
                 currentFolderPath: null,
                 memberConfig.MappedFolderPath,
                 SettingsService.Settings.FileWidget.DefaultManagedStorageRootPath);
-            bool sameVolume = sourcePaths.Length == 0 ||
-                (destination.Length > 0 &&
-                 PathOriginClassifier.AreAllOnSameVolume(
-                     sourcePaths,
-                     destination,
-                     TimeSpan.FromMilliseconds(80)));
+            bool sameVolume = sourcePaths.Length == 0;
+            SourceOriginSnapshot sourceOrigin;
+            bool forceCopy = false;
+            if (sourcePaths.Length > 0 && useHoverSnapshot)
+            {
+                if (DesktopOutboundDropCoordinator.TryGetCachedDropOriginPolicy(
+                        sourcePaths,
+                        destination,
+                        out DesktopOutboundDropCoordinator.DropOriginPolicySnapshot cached))
+                {
+                    sameVolume = cached.SameVolume;
+                    sourceOrigin = cached.SourcePolicy.Origin;
+                }
+                else
+                {
+                    DesktopOutboundDropCoordinator.RequestDropOriginPolicyPrewarm(
+                        sourcePaths,
+                        destination);
+                    sourceOrigin = new SourceOriginSnapshot(
+                        InboundSourceProtectionKind.ExternalRemovableOrNetwork,
+                        HasMoveProtectedRoot: true,
+                        HasUnhydratedCloudPlaceholder: false,
+                        HasApplicationCacheSource: false,
+                        HasTransientTempOrMsixCacheSource: false);
+                    forceCopy = true;
+                }
+            }
+            else
+            {
+                sameVolume = sourcePaths.Length == 0 ||
+                    (destination.Length > 0 &&
+                     PathOriginClassifier.AreAllOnSameVolume(
+                         sourcePaths,
+                         destination,
+                         TimeSpan.FromMilliseconds(80)));
+                sourceOrigin = PathOriginClassifier.ClassifySources(
+                    sourcePaths,
+                    TimeSpan.FromMilliseconds(80));
+            }
             string action = SettingsService.Settings.FileWidget.ManagedDropAction;
             bool followWindows = string.Equals(
                 action,
                 Services.SettingsService.ManagedDropActionFollowWindows,
                 StringComparison.Ordinal);
-            SourceOriginSnapshot sourceOrigin = PathOriginClassifier.ClassifySources(
-                sourcePaths,
-                TimeSpan.FromMilliseconds(80));
             bool hasMapped = !string.IsNullOrWhiteSpace(destination);
 
             FileDropIntent intent = TransferIntentEngine.Evaluate(new TransferIntentRequest(
@@ -466,7 +497,7 @@ public sealed partial class ContentWidgetWindow
                 HasFileData: true,
                 HasVirtualFileData: false,
                 HasShellApplicationOrNamespaceData: false,
-                ForceCopy: false,
+                ForceCopy: forceCopy,
                 HasMappedFolder: hasMapped,
                 ControlDown: controlDownOverride ?? Win32Helper.IsAsyncKeyPressed(Windows.System.VirtualKey.Control),
                 ShiftDown: shiftDownOverride ?? Win32Helper.IsAsyncKeyPressed(Windows.System.VirtualKey.Shift),
@@ -525,7 +556,8 @@ public sealed partial class ContentWidgetWindow
             allowedOperations,
             ctrlDown,
             shiftDown,
-            altDown);
+            altDown,
+            useHoverSnapshot: false);
         e.Handled = true;
         MarkXamlDropClaimed(e.DataView);
         var deferral = e.GetDeferral();

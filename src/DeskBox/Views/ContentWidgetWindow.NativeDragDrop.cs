@@ -137,9 +137,8 @@ public sealed partial class ContentWidgetWindow
                 target.LaunchDropHandler = HandleNativeLaunchDrop;
                 target.LaunchTargetPathProbe = () => _nativeFileDropLaunchTarget?.Path;
                 target.UndisplayablePathProbe = IsNativeFileDropPathUndisplayable;
-                target.SameVolumeProbe = paths => IsNativeDropOnSameVolume(
-                    paths,
-                    Platform.PathOriginClassifier.DefaultHoverProbeBudget);
+                target.SourceOriginProbe = GetNativeDropSourceOrigin;
+                target.SameVolumeProbe = paths => IsNativeDropOnSameVolume(paths);
                 target.SameVolumeWithBudgetProbe = (paths, budget) => IsNativeDropOnSameVolume(paths, budget);
                 target.HasMappedFolderProbe = HasNativeDropMappedFolder;
                 target.TargetKindProbe = GetNativeDropTargetKind;
@@ -1625,39 +1624,7 @@ public sealed partial class ContentWidgetWindow
         TimeSpan? probeBudget = null)
     {
         TimeSpan budget = probeBudget ?? PathOriginClassifier.DefaultHoverProbeBudget;
-        if (_nativeHoveredGroupTitleDropMemberId is { Length: > 0 } titleMemberId &&
-            !string.Equals(CurrentContent?.WidgetId, titleMemberId, StringComparison.Ordinal))
-        {
-            WidgetConfig? memberConfig = SettingsService.Settings.WidgetLayout.Widgets
-                .FirstOrDefault(w => string.Equals(w.Id, titleMemberId, StringComparison.Ordinal));
-            if (memberConfig?.WidgetKind == WidgetKind.File)
-            {
-                string memberDestination = TransferIntentEngine.ResolveProspectiveManagedDestination(
-                    currentFolderPath: null,
-                    memberConfig.MappedFolderPath,
-                    SettingsService.Settings.FileWidget.DefaultManagedStorageRootPath);
-                return string.IsNullOrWhiteSpace(memberDestination) ||
-                    PathOriginClassifier.AreAllOnSameVolume(
-                        paths,
-                        memberDestination,
-                        budget);
-            }
-
-            return true;
-        }
-
-        if (CurrentContent is not FileWidgetContentAdapter file)
-        {
-            return true;
-        }
-
-        string destination = _nativeFileDropItemTarget is { } targetItem &&
-            ItemDropBehaviorPolicy.TryGetFolderDropDestinationPath(targetItem, out string resolvedFolderDest)
-                ? resolvedFolderDest
-                : TransferIntentEngine.ResolveProspectiveManagedDestination(
-                    file.CurrentFolderPath,
-                    file.ViewModel.MappedFolderPath ?? _config.MappedFolderPath,
-                    SettingsService.Settings.FileWidget.DefaultManagedStorageRootPath);
+        string destination = ResolveNativeDropDestination();
         if (string.IsNullOrWhiteSpace(destination))
         {
             // Without a resolvable destination folder the glyph falls back to
@@ -1665,10 +1632,76 @@ public sealed partial class ContentWidgetWindow
             return true;
         }
 
-        return PathOriginClassifier.AreAllOnSameVolume(
-            paths,
-            destination,
-            budget);
+        // Preserve the existing commit-time resolution path. Only hover uses
+        // the cache-only branch below; the final Drop decision may spend its
+        // explicit budget to resolve cold volume identities.
+        if (budget > PathOriginClassifier.DefaultHoverProbeBudget)
+        {
+            return PathOriginClassifier.AreAllOnSameVolume(
+                paths,
+                destination,
+                budget);
+        }
+
+        if (DesktopOutboundDropCoordinator.TryGetCachedDropOriginPolicy(
+                paths,
+                destination,
+                out DesktopOutboundDropCoordinator.DropOriginPolicySnapshot cached))
+        {
+            return cached.SameVolume;
+        }
+
+        DesktopOutboundDropCoordinator.RequestDropOriginPolicyPrewarm(paths, destination);
+        return false;
+    }
+
+    private SourceOriginSnapshot GetNativeDropSourceOrigin(IReadOnlyList<string> paths)
+    {
+        string destination = ResolveNativeDropDestination();
+        if (DesktopOutboundDropCoordinator.TryGetCachedDropOriginPolicy(
+                paths,
+                destination,
+                out DesktopOutboundDropCoordinator.DropOriginPolicySnapshot cached))
+        {
+            return cached.SourcePolicy.Origin;
+        }
+
+        DesktopOutboundDropCoordinator.RequestDropOriginPolicyPrewarm(paths, destination);
+        return new SourceOriginSnapshot(
+            InboundSourceProtectionKind.ExternalRemovableOrNetwork,
+            HasMoveProtectedRoot: true,
+            HasUnhydratedCloudPlaceholder: false,
+            HasApplicationCacheSource: false,
+            HasTransientTempOrMsixCacheSource: false);
+    }
+
+    private string ResolveNativeDropDestination()
+    {
+        if (_nativeHoveredGroupTitleDropMemberId is { Length: > 0 } titleMemberId &&
+            !string.Equals(CurrentContent?.WidgetId, titleMemberId, StringComparison.Ordinal))
+        {
+            WidgetConfig? memberConfig = SettingsService.Settings.WidgetLayout.Widgets
+                .FirstOrDefault(w => string.Equals(w.Id, titleMemberId, StringComparison.Ordinal));
+            return memberConfig?.WidgetKind == WidgetKind.File
+                ? TransferIntentEngine.ResolveProspectiveManagedDestination(
+                    currentFolderPath: null,
+                    memberConfig.MappedFolderPath,
+                    SettingsService.Settings.FileWidget.DefaultManagedStorageRootPath)
+                : string.Empty;
+        }
+
+        if (CurrentContent is not FileWidgetContentAdapter file)
+        {
+            return string.Empty;
+        }
+
+        return _nativeFileDropItemTarget is { } targetItem &&
+            ItemDropBehaviorPolicy.TryGetFolderDropDestinationPath(targetItem, out string resolvedFolderDest)
+                ? resolvedFolderDest
+                : TransferIntentEngine.ResolveProspectiveManagedDestination(
+                    file.CurrentFolderPath,
+                    file.ViewModel.MappedFolderPath ?? _config.MappedFolderPath,
+                    SettingsService.Settings.FileWidget.DefaultManagedStorageRootPath);
     }
 
     private bool IsNativeDropImportBusy()

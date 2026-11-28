@@ -15,6 +15,10 @@ namespace DeskBox.Controls;
 /// </summary>
 internal static partial class NativeShellFileDragProvider
 {
+    internal readonly record struct NativeShellAttachResult(
+        bool Attached,
+        string[] PhysicalPaths);
+
     private const ushort CF_HDROP = 15;
     private const uint DVASPECT_CONTENT = 1;
     private const uint TYMED_HGLOBAL = 1;
@@ -24,6 +28,9 @@ internal static partial class NativeShellFileDragProvider
         new("0000010E-0000-0000-C000-000000000046");
     private static readonly Guid s_dataObjectProviderInterfaceId =
         new("3D25F6D6-4B2A-433C-9184-7C33AD35D001");
+
+    [LibraryImport("ole32.dll", EntryPoint = "CoReleaseMarshalData")]
+    private static partial int CoReleaseMarshalData(nint stream);
 
     // Native entry points live in DeskBox.Platform.ShellItemDragNativeMethods.
 
@@ -110,12 +117,47 @@ internal static partial class NativeShellFileDragProvider
         }
     }
 
+    internal static async Task<NativeShellAttachResult> TryAttachValidatedAsync(
+        DataPackage dataPackage,
+        IReadOnlyList<string> sourcePaths,
+        int timeoutMs)
+    {
+        ArgumentNullException.ThrowIfNull(dataPackage);
+        if (!HasAttachablePathLayout(sourcePaths))
+        {
+            return new NativeShellAttachResult(false, []);
+        }
+
+        DesktopOutboundDropCoordinator.BoundedProbeExecutionResult<MarshaledShellDataObject> prepared =
+            await DesktopOutboundDropCoordinator.RunBoundedStaOperationAsync(
+                () => CreateMarshaledShellDataObject(sourcePaths),
+                timeoutMs,
+                "shell-data-object",
+                static result => result.Dispose());
+        if (prepared.Status != DesktopOutboundDropCoordinator.BoundedPathProbeStatus.Completed ||
+            prepared.Value is not { MarshalStream: not 0 } shellDataObject)
+        {
+            prepared.Value?.Dispose();
+            return new NativeShellAttachResult(false, []);
+        }
+
+        using (shellDataObject)
+        {
+            bool attached = TryAttachPreparedDataObject(
+                dataPackage,
+                shellDataObject,
+                sourcePaths.Count,
+                out string[] attachedPhysicalPaths);
+            return new NativeShellAttachResult(attached, attachedPhysicalPaths);
+        }
+    }
+
     internal static bool CanAttachPaths(
         IReadOnlyList<string> sourcePaths,
         Func<string, bool>? pathExists = null)
     {
         pathExists ??= static path =>
-            DesktopOutboundDropCoordinator.IsFastNetworkCandidatePath(path) ||
+            DesktopOutboundDropCoordinator.MightTouchNetworkPath(path) ||
             File.Exists(path) ||
             Directory.Exists(path);
         if (sourcePaths.Count == 0)
@@ -140,15 +182,227 @@ internal static partial class NativeShellFileDragProvider
                 return false;
             }
 
-            string? currentParent = Path.GetDirectoryName(fullPath);
-            if (string.IsNullOrWhiteSpace(currentParent) &&
-                !IsNetworkShareRoot(fullPath))
+            if (!HasAttachablePathLayout(fullPath))
             {
                 return false;
             }
         }
 
         return true;
+    }
+
+    private static bool HasAttachablePathLayout(IReadOnlyList<string> sourcePaths)
+    {
+        if (sourcePaths.Count == 0)
+        {
+            return false;
+        }
+
+        foreach (string path in sourcePaths)
+        {
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                return false;
+            }
+
+            string fullPath;
+            try
+            {
+                fullPath = Path.GetFullPath(path);
+            }
+            catch
+            {
+                return false;
+            }
+
+            if (!HasAttachablePathLayout(fullPath))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool HasAttachablePathLayout(string fullPath)
+    {
+        string? currentParent = Path.GetDirectoryName(fullPath);
+        return !string.IsNullOrWhiteSpace(currentParent) || IsNetworkShareRoot(fullPath);
+    }
+
+    internal static MarshaledShellDataObject CreateMarshaledShellDataObject(
+        IReadOnlyList<string> sourcePaths)
+    {
+        nint shellDataObject = 0;
+        try
+        {
+            shellDataObject = CreateShellDataObject(
+                sourcePaths,
+                out string[] resolvedPhysicalPaths);
+            if (shellDataObject == 0)
+            {
+                return new MarshaledShellDataObject(0, resolvedPhysicalPaths);
+            }
+
+            int result = Win32Helper.CoMarshalInterThreadInterfaceInStream(
+                in Win32Helper.IDataObjectComInterfaceId,
+                shellDataObject,
+                out nint marshalStream);
+            if (result < 0)
+            {
+                // COM can return a stream even with a failing HRESULT. If that
+                // happens, release the marshal packet while still on the STA
+                // that created it before surfacing the failure.
+                if (marshalStream != 0)
+                {
+                    new MarshaledShellDataObject(
+                        marshalStream,
+                        resolvedPhysicalPaths).Dispose();
+                }
+
+                Marshal.ThrowExceptionForHR(result);
+            }
+
+            if (marshalStream == 0)
+            {
+                throw new InvalidOperationException(
+                    "The Shell data object could not be marshaled to the drag UI thread.");
+            }
+
+            return new MarshaledShellDataObject(
+                marshalStream,
+                resolvedPhysicalPaths);
+        }
+        finally
+        {
+            ReleaseInterface(shellDataObject);
+        }
+    }
+
+    internal static bool TryAttachPreparedDataObject(
+        DataPackage dataPackage,
+        MarshaledShellDataObject prepared,
+        int sourcePathCount,
+        out string[] attachedPhysicalPaths)
+    {
+        attachedPhysicalPaths = [];
+        nint shellDataObject = 0;
+        nint filterDataObject = 0;
+        bool attachedToDataPackage = false;
+        try
+        {
+            nint marshalStream = prepared.TakeMarshalStream();
+            if (marshalStream == 0)
+            {
+                return false;
+            }
+
+            int result = Win32Helper.CoGetInterfaceAndReleaseStream(
+                marshalStream,
+                in Win32Helper.IDataObjectComInterfaceId,
+                out shellDataObject);
+            if (result < 0 || shellDataObject == 0 ||
+                !HasFileDropFormat(shellDataObject))
+            {
+                App.Log(
+                    $"[DragStart] Marshaled Shell data object could not expose CF_HDROP " +
+                    $"hr=0x{result:X8}.");
+                return false;
+            }
+
+            filterDataObject = FileDragSourceGuardDataObject.CreateTargetAwareInterfacePointer(
+                shellDataObject);
+            if (filterDataObject == 0 || !HasFileDropFormat(filterDataObject))
+            {
+                App.Log(
+                    "[DragStart] Guarded Shell data object failed its CF_HDROP self-check.");
+                return false;
+            }
+
+            result = SetDataObject(dataPackage, filterDataObject);
+            if (result < 0)
+            {
+                App.Log(
+                    $"[DragStart] IDataObjectProvider.SetDataObject failed " +
+                    $"hr=0x{result:X8} paths={sourcePathCount}");
+                return false;
+            }
+
+            attachedToDataPackage = true;
+            attachedPhysicalPaths = prepared.ResolvedPhysicalPaths;
+            App.LogVerbose(
+                $"[DragStart] Attached marshaled native Shell file data object " +
+                $"paths={sourcePathCount} sourceGuard=True");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            App.Log(
+                $"[DragStart] Failed to attach prepared Shell file data object: {ex}");
+            return false;
+        }
+        finally
+        {
+            FileDragSourceGuardDataObject.ReleaseInterfacePointer(
+                filterDataObject,
+                keepManagedRootForActiveDrag: attachedToDataPackage);
+            ReleaseInterface(shellDataObject);
+        }
+    }
+
+    internal sealed class MarshaledShellDataObject(
+        nint marshalStream,
+        string[] resolvedPhysicalPaths) : IDisposable
+    {
+        private nint _marshalStream = marshalStream;
+        private readonly int _creatorThreadId = Environment.CurrentManagedThreadId;
+
+        internal nint MarshalStream => Volatile.Read(ref _marshalStream);
+
+        internal string[] ResolvedPhysicalPaths { get; } = resolvedPhysicalPaths;
+
+        internal nint TakeMarshalStream() => Interlocked.Exchange(ref _marshalStream, 0);
+
+        public void Dispose()
+        {
+            nint marshalStream = Volatile.Read(ref _marshalStream);
+            if (marshalStream == 0)
+            {
+                return;
+            }
+
+            if (Environment.CurrentManagedThreadId != _creatorThreadId)
+            {
+                App.Log(
+                    "[DragStart] Refused to release an unconsumed Shell marshal packet " +
+                    "outside its creating STA.");
+                return;
+            }
+
+            marshalStream = Interlocked.Exchange(ref _marshalStream, 0);
+            if (marshalStream == 0)
+            {
+                return;
+            }
+
+            try
+            {
+                int result = CoReleaseMarshalData(marshalStream);
+                if (result < 0)
+                {
+                    App.Log(
+                        $"[DragStart] CoReleaseMarshalData failed hr=0x{result:X8}.");
+                }
+            }
+            catch (Exception ex)
+            {
+                App.Log($"[DragStart] CoReleaseMarshalData failed: {ex.Message}");
+            }
+            finally
+            {
+                ReleaseInterface(marshalStream);
+            }
+        }
     }
 
     private static bool IsNetworkShareRoot(string fullPath)
@@ -167,7 +421,9 @@ internal static partial class NativeShellFileDragProvider
         IReadOnlyList<string> sourcePaths,
         Func<string, bool>? fileExists = null)
     {
-        fileExists ??= File.Exists;
+        fileExists ??= static path =>
+            DesktopOutboundDropCoordinator.MightTouchNetworkPath(path) ||
+            File.Exists(path);
         return sourcePaths.Count > 0 &&
                sourcePaths.All(path =>
                    !string.IsNullOrWhiteSpace(path) &&

@@ -164,8 +164,6 @@ public sealed partial class FileSurfaceContent :
     private TransitionCollection? _suspendedListItemContainerTransitions;
     private bool _itemContainerTransitionsSuspendedForHostSwitch;
     private DragPayloadSnapshot? _dragPayloadSnapshot;
-    private readonly Dictionary<string, bool> _dragDirectoryCache =
-        new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, bool> _dragUnsafeDropCache =
         new(StringComparer.OrdinalIgnoreCase);
     private FileDropVisualState? _lastDropVisualState;
@@ -1564,7 +1562,45 @@ public sealed partial class FileSurfaceContent :
         _popoverFlyoutBandPromoter = null;
     }
 
-    private void Items_DragStarting(
+    private async void Items_DragStarting(
+        UIElement sender,
+        DragStartingEventArgs e)
+    {
+        DragOperationDeferral deferral = e.GetDeferral();
+        try
+        {
+            await Items_DragStartingAsync(sender, e);
+        }
+        catch (Exception ex)
+        {
+            App.Log($"[DragProtocol] stage=DragStartAsyncFailed widget={WidgetId}: {ex}");
+            e.Cancel = true;
+            FileDragSourceGuardDataObject.ClearActiveManagedRoot();
+            if (_activeDragSessionId is { } sessionId)
+            {
+                ActiveDeskBoxDragRegistry.End(sessionId);
+            }
+
+            _activeDragSessionId = null;
+            _activeDragContext = null;
+            _activeDragSourcePaths = [];
+            _activeDragHasStorageItems = false;
+            _activeDragAllowedOperations = DataPackageOperation.None;
+            _pendingPointerDragItems = [];
+            if (_activeDragStartedFromStackPopover)
+            {
+                CompleteStackPopoverDrag();
+            }
+
+            _activeDragStartedFromStackPopover = false;
+        }
+        finally
+        {
+            deferral.Complete();
+        }
+    }
+
+    private async Task Items_DragStartingAsync(
         UIElement sender,
         DragStartingEventArgs e)
     {
@@ -1748,16 +1784,12 @@ public sealed partial class FileSurfaceContent :
 
         if (draggedItem is WidgetStackItem stack)
         {
-            PrepareCollapsedStackXamlDrag(e, stack, CancelDrag);
+            await PrepareCollapsedStackXamlDragAsync(e, stack, CancelDrag);
             return;
         }
 
         WidgetItem[] selectedItems = resolvedItems
-            .Where(item =>
-                !string.IsNullOrWhiteSpace(item.Path) &&
-                (DesktopOutboundDropCoordinator.IsFastNetworkCandidatePath(item.Path) ||
-                 File.Exists(item.Path) ||
-                 Directory.Exists(item.Path)))
+            .Where(static item => !string.IsNullOrWhiteSpace(item.Path))
             .ToArray();
         if (TryBlockTransferMutation(selectedItems))
         {
@@ -1766,39 +1798,29 @@ public sealed partial class FileSurfaceContent :
             return;
         }
 
-        // The StorageItem broker call below is synchronous on the UI STA.
-        // Deep review R18 (item D): the native attach leg (existence probing
-        // + SHParseDisplayName + SHCreateDataObject) runs for EVERY drag and
-        // was never timed — only the rare broker fallback leg was. Both
-        // numbers now ride the protocol log; the closed decision record
-        // (whether to restructure) awaits real samples.
-        // NOTE: DragStartingEventArgs DOES offer GetDeferral since the event
-        // moved to per-item UIElement.DragStarting — the reason not to defer
-        // is "no data yet proving it matters", not "cannot".
-        long storageBrokerMs = 0;
-        long nativeShellMs = 0;
-        var storageBrokerWatch = System.Diagnostics.Stopwatch.StartNew();
-        var nativeShellWatch = System.Diagnostics.Stopwatch.StartNew();
-        bool isManagedShortcutDrag = IsManagedShortcutDrag(
-            selectedItems.Select(item => item.Path).ToArray());
-        nativeShellWatch.Start();
-        bool prepared = FileItemDragPackage.TryPrepareDeferred(
+        var preparationWatch = System.Diagnostics.Stopwatch.StartNew();
+        (bool prepared, FileItemDragPackageResult result) =
+            await FileItemDragPackage.TryPrepareWidgetPathsAsync(
                 e.Data,
                 selectedItems,
                 WidgetId,
-                _fileService,
+                _fileService.GetStorageItemsAsync,
                 paths => paths.Count == 1
                     ? Path.GetFileName(paths[0])
                     : paths.Count.ToString(),
-                out FileItemDragPackageResult result);
+                "file-surface",
+                preferNativeShellDataObject: false,
+                allowPartialPaths: true);
+        long pathPreparationMs = preparationWatch.ElapsedMilliseconds;
         if (!prepared)
         {
-            nativeShellMs = nativeShellWatch.ElapsedMilliseconds;
             _activeDragSessionId = null;
             CancelDrag($"prepare-failed items={selectedItems.Length}");
             return;
         }
-        nativeShellMs = nativeShellWatch.ElapsedMilliseconds;
+        bool isManagedShortcutDrag = ViewModel.FollowsDefaultStoragePath &&
+            result.SourcePaths.All(static path =>
+                string.Equals(Path.GetExtension(path), ".lnk", StringComparison.OrdinalIgnoreCase));
 
         if (result.SourcePaths.Count > 0 &&
             HasActiveTransferSource(result.SourcePaths))
@@ -1814,9 +1836,9 @@ public sealed partial class FileSurfaceContent :
         {
             _activeDragSourcePaths = result.SourcePaths.ToArray();
             _activeDragHasStorageItems = result.HasStorageItems;
-            bool isProtectedCopyOnly = FileItemDragPackage.IsProtectedCopyOnlySource(result) ||
+            bool isProtectedCopyOnly = result.IsProtectedCopyOnly ||
                 (!WindowsCompatibilityService.IsWindows11OrLater && !result.UsesNativeShellDataObject);
-            bool isDefaultCopySpecialMedia = FileItemDragPackage.IsDefaultCopySpecialMediaSource(result);
+            bool isDefaultCopySpecialMedia = result.IsDefaultCopySpecialMedia;
             string managedDragOutAction = _settingsService.Settings.FileWidget.ManagedDragOutAction;
             bool isWin10MoveMode = !WindowsCompatibilityService.IsWindows11OrLater &&
                 string.Equals(managedDragOutAction, SettingsService.ManagedDragOutActionMove, StringComparison.Ordinal);
@@ -1827,13 +1849,16 @@ public sealed partial class FileSurfaceContent :
                 !isDefaultCopySpecialMedia &&
                 !win10CtrlCopyOverride &&
                 Win10MoveCopyFallbackPolicy.Shared.TryConsumeForPaths(result.SourcePaths);
-            e.AllowedOperations = FileItemDragPackage.ResolveDragOutAllowedOperations(
-                managedDragOutAction,
-                sourcePaths: result.SourcePaths,
-                isProtectedCopyOnly: isProtectedCopyOnly,
-                controlPressed: win10CtrlCopyOverride,
-                oneShotCopyFallback: win10OneShotCopyFallback,
-                isDefaultCopySpecialMedia: isDefaultCopySpecialMedia);
+            e.AllowedOperations = result.ContainsAppExecutionAlias
+                ? DataPackageOperation.Link
+                : FileItemDragPackage.ResolveDragOutAllowedOperations(
+                    managedDragOutAction,
+                    sourcePaths: result.SourcePaths,
+                    isProtectedCopyOnly: isProtectedCopyOnly,
+                    appExecLinkProbe: static _ => false,
+                    controlPressed: win10CtrlCopyOverride,
+                    oneShotCopyFallback: win10OneShotCopyFallback,
+                    isDefaultCopySpecialMedia: isDefaultCopySpecialMedia);
             _activeDragAllowedOperations = e.AllowedOperations;
             _activeDragContext = new DragSessionContext(
                 _activeDragSessionId,
@@ -1841,11 +1866,13 @@ public sealed partial class FileSurfaceContent :
                 _activeDragHasStorageItems,
                 _activeDragAllowedOperations,
                 fromStackPopover);
-            e.Data.RequestedOperation =
-                FileItemDragPackage.ResolveDragOutPreferredOperation(
+            e.Data.RequestedOperation = result.ContainsAppExecutionAlias
+                ? DataPackageOperation.Link
+                : FileItemDragPackage.ResolveDragOutPreferredOperation(
                     managedDragOutAction,
                     sourcePaths: result.SourcePaths,
                     isProtectedCopyOnly: isProtectedCopyOnly,
+                    appExecLinkProbe: static _ => false,
                     isDefaultCopySpecialMedia: isDefaultCopySpecialMedia,
                     controlPressed: win10CtrlCopyOverride,
                     oneShotCopyFallback: win10OneShotCopyFallback);
@@ -1875,8 +1902,7 @@ public sealed partial class FileSurfaceContent :
                 $"session={FormatDragSessionId(_activeDragSessionId)} " +
                 $"kind=file popover={fromStackPopover} paths=" +
                 $"{result.SourcePaths.Count} storage={result.HasStorageItems} " +
-                $"storageBrokerMs={storageBrokerMs} " +
-                $"nativeShellMs={nativeShellMs} " +
+                $"pathPreparationMs={pathPreparationMs} " +
                 $"nativeShell={result.UsesNativeShellDataObject} " +
                 $"managedShortcut={isManagedShortcutDrag} " +
                 $"requested={e.Data.RequestedOperation} " +
@@ -2052,7 +2078,7 @@ public sealed partial class FileSurfaceContent :
                 releaseSnapshot.TargetKind != DropTargetWindowKind.NonExplorerWindow &&
                 releaseSnapshot.TargetKind != DropTargetWindowKind.DeskBoxOwnWindow)
             {
-                SuppressDesktopDragOutArrivals(movedPaths);
+                await SuppressDesktopDragOutArrivalsAsync(movedPaths);
             }
 
             if (!claimedByOtherDeskBoxWidget &&
@@ -2183,53 +2209,40 @@ public sealed partial class FileSurfaceContent :
                 await Task.Delay(delayMs, cancellationToken);
                 cancellationToken.ThrowIfCancellationRequested();
 
-                IReadOnlyList<string> missingPaths =
-                    await ViewModel.GetConfirmedMissingPathsAsync(remainingPaths);
-                if (missingPaths.Count > 0)
+                DesktopOutboundDropCoordinator.BoundedMissingPathProbeResult missingProbe =
+                    await DesktopOutboundDropCoordinator.FindConfirmedMissingPathsAsync(
+                        remainingPaths,
+                        timeoutMs: 650,
+                        probeName: "external-drag-out-reconciliation",
+                        cancellationToken);
+                if (missingProbe.Status != DesktopOutboundDropCoordinator.BoundedPathProbeStatus.Completed ||
+                    missingProbe.ContainsNetworkOrReparsePath)
                 {
-                    // The snapshot and the mutation are intentionally
-                    // separate async operations. A fast Explorer round-trip
-                    // can recreate a path between them; do not prune a file
-                    // that is already present again.
-                    string[] stillMissingPaths = (await Task.Run(() => missingPaths
-                        .Where(path => !File.Exists(path) &&
-                            !Directory.Exists(path)).ToArray(), cancellationToken))
-                        .ToArray();
-                    string[] reappearedPaths = missingPaths
-                        .Except(stillMissingPaths,
-                            StringComparer.OrdinalIgnoreCase)
-                        .ToArray();
-                    foreach (string path in reappearedPaths)
+                    if (attempt == 0 && !notifiedFirstProbeRetained && !notifiedSourceRemoved)
                     {
-                        remainingPaths.Remove(path);
+                        notifiedFirstProbeRetained = true;
+                        onFirstProbeRetained?.Invoke();
                     }
 
-                    if (reappearedPaths.Length > 0)
-                    {
-                        App.LogVerbose(
-                            $"[WidgetSurface] External drag-out reconciliation " +
-                            $"skipped reappeared id={WidgetId} " +
-                            $"paths={reappearedPaths.Length}");
-                    }
+                    App.LogVerbose(
+                        $"[WidgetSurface] External drag-out reconciliation deferred id={WidgetId} " +
+                        $"sourceProbe={missingProbe.Status} " +
+                        $"networkOrReparse={missingProbe.ContainsNetworkOrReparsePath} " +
+                        $"paths={remainingPaths.Count}");
+                    delayMs = (int)Math.Min(delayMs * 2, 300_000);
+                    continue;
+                }
 
-                    if (stillMissingPaths.Length == 0)
-                    {
-                        if (attempt == 0 && !notifiedFirstProbeRetained && !notifiedSourceRemoved)
-                        {
-                            notifiedFirstProbeRetained = true;
-                            onFirstProbeRetained?.Invoke();
-                        }
-                        delayMs = (int)Math.Min(delayMs * 2, 300_000);
-                        continue;
-                    }
-
-                    await ViewModel.HandleItemsMovedOutAsync(stillMissingPaths);
+                string[] missingPaths = missingProbe.MissingPaths;
+                if (missingPaths.Length > 0)
+                {
+                    await ViewModel.HandleItemsMovedOutAsync(missingPaths);
                     if (!notifiedSourceRemoved)
                     {
                         notifiedSourceRemoved = true;
                         onSourceRemoved?.Invoke();
                     }
-                    foreach (string path in stillMissingPaths)
+                    foreach (string path in missingPaths)
                     {
                         remainingPaths.Remove(path);
                     }
@@ -2245,7 +2258,7 @@ public sealed partial class FileSurfaceContent :
                     }
                     App.Log(
                         $"[WidgetSurface] External drag-out reconciled " +
-                        $"id={WidgetId} removed={stillMissingPaths.Length} " +
+                        $"id={WidgetId} removed={missingPaths.Length} " +
                         $"remaining={remainingPaths.Count}");
                 }
                 else if (attempt == 0 && !notifiedFirstProbeRetained && !notifiedSourceRemoved)
@@ -2294,10 +2307,10 @@ public sealed partial class FileSurfaceContent :
     /// ("keep both") land under a numbered or "- Copy" sibling name, so a
     /// few of those candidates are claimed alongside the exact name.
     /// </summary>
-    private void SuppressDesktopDragOutArrivals(
+    private Task SuppressDesktopDragOutArrivalsAsync(
         IReadOnlyCollection<string> sourcePaths)
     {
-        DesktopOutboundDropCoordinator.SuppressDesktopArrivals(
+        return DesktopOutboundDropCoordinator.SuppressDesktopArrivalsAsync(
             _settingsService,
             App.Current?.OrganizerService,
             sourcePaths,
@@ -3346,23 +3359,9 @@ public sealed partial class FileSurfaceContent :
                 continue;
             }
 
-            if (!FileService.IsPathUnderDirectory(
-                    normalizedDestination,
-                    normalizedSource))
-            {
-                continue;
-            }
-
-            if (!_dragDirectoryCache.TryGetValue(
-                    normalizedSource,
-                    out bool isDirectory))
-            {
-                isDirectory = Directory.Exists(normalizedSource);
-                _dragDirectoryCache[normalizedSource] = isDirectory;
-            }
-
-            if (isDirectory &&
-                FileService.IsPathUnderDirectory(
+            // An existing destination beneath this lexical source path implies
+            // the source is a directory; do not probe its attributes on hover.
+            if (FileService.IsPathUnderDirectory(
                     normalizedDestination,
                     normalizedSource))
             {
@@ -3426,11 +3425,11 @@ public sealed partial class FileSurfaceContent :
             return Task.FromResult(false);
         }
 
-        string destination = destinationFolder;
-        return Task.Run(() => paths.All(path =>
-            FileService.IsEntryDirectlyInDirectoryResolved(
-                path,
-                destination)));
+        return DesktopOutboundDropCoordinator.AreAllSourcesDirectlyInDirectoryResolvedAsync(
+            paths,
+            destinationFolder,
+            timeoutMs: 1200,
+            probeName: "elevated-resolved-source-directory");
     }
 
     internal static bool ShouldMonitorWin10MoveNonExplorerDrop(
@@ -4197,9 +4196,14 @@ public sealed partial class FileSurfaceContent :
                 e.AcceptedOperation = DataPackageOperation.None;
                 return;
             }
-            if (await Task.Run(() => FileService.IsUnsafeDirectoryTransfer(
+            DesktopOutboundDropCoordinator.BoundedProbeExecutionResult<bool> unsafeTransferProbe =
+                await DesktopOutboundDropCoordinator.ProbeUnsafeDirectoryTransferAsync(
                     paths,
-                    ViewModel.CurrentFolderPath)))
+                    ViewModel.CurrentFolderPath,
+                    timeoutMs: 1200,
+                    probeName: "routed-drop-unsafe-transfer");
+            if (unsafeTransferProbe.Status != DesktopOutboundDropCoordinator.BoundedPathProbeStatus.Completed ||
+                unsafeTransferProbe.Value is true)
             {
                 e.AcceptedOperation = DataPackageOperation.None;
                 ShowUnsafeDirectoryDropFeedback();
@@ -4222,12 +4226,42 @@ public sealed partial class FileSurfaceContent :
                 bool hadDropModifier = Win32Helper.IsAsyncKeyPressed(VirtualKey.Control) ||
                     Win32Helper.IsAsyncKeyPressed(VirtualKey.Shift) ||
                     Win32Helper.IsAsyncKeyPressed(VirtualKey.Menu);
+                string[] dropSourcePaths = droppedFiles
+                    .Select(static file => file.Path)
+                    .ToArray();
+                string dropDestination = TransferIntentEngine.ResolveProspectiveManagedDestination(
+                    ViewModel.CurrentFolderPath,
+                    ViewModel.MappedFolderPath,
+                    _settingsService.Settings.FileWidget.DefaultManagedStorageRootPath);
+                DesktopOutboundDropCoordinator.BoundedProbeExecutionResult<
+                    DesktopOutboundDropCoordinator.DropOriginPolicySnapshot> originProbe =
+                    await DesktopOutboundDropCoordinator.ProbeDropOriginPolicyAsync(
+                        dropSourcePaths,
+                        dropDestination,
+                        timeoutMs: 650,
+                        probeName: "routed-drop-origin-policy");
+                DesktopOutboundDropCoordinator.DropOriginPolicySnapshot dropPolicy =
+                    originProbe.Status == DesktopOutboundDropCoordinator.BoundedPathProbeStatus.Completed &&
+                    originProbe.Value is { } resolvedPolicy
+                        ? resolvedPolicy
+                        : new DesktopOutboundDropCoordinator.DropOriginPolicySnapshot(
+                            new DesktopOutboundDropCoordinator.SourcePolicyProbeSnapshot(
+                                new SourceOriginSnapshot(
+                                    InboundSourceProtectionKind.ExternalRemovableOrNetwork,
+                                    HasMoveProtectedRoot: true,
+                                    HasUnhydratedCloudPlaceholder: false,
+                                    HasApplicationCacheSource: false,
+                                    HasTransientTempOrMsixCacheSource: false),
+                                IsProtectedCopyOnly: true),
+                            SameVolume: false);
                 FileDropIntent resolvedIntent = ResolveSurfaceDropIntent(
                     e.DataView,
                     e.AllowedOperations,
                     forceCopy: containsTempFiles,
-                    sourcePathsOverride: droppedFiles.Select(file => file.Path),
-                    probeBudget: PathOriginClassifier.DefaultDropProbeBudget);
+                    destinationFolderPath: dropDestination,
+                    sourcePathsOverride: dropSourcePaths,
+                    precomputedSourcePolicy: dropPolicy.SourcePolicy,
+                    precomputedSameVolume: dropPolicy.SameVolume);
                 DataPackageOperation accepted =
                     ToDataPackageOperation(resolvedIntent);
                 if (accepted == DataPackageOperation.None)
@@ -4548,7 +4582,6 @@ public sealed partial class FileSurfaceContent :
             internalDragToken,
             dragSessionId);
         _dragPayloadSessionActive = true;
-        _dragDirectoryCache.Clear();
         _dragUnsafeDropCache.Clear();
         return _dragPayloadSnapshot;
     }
@@ -4557,7 +4590,6 @@ public sealed partial class FileSurfaceContent :
     {
         _dragPayloadSnapshot = null;
         _dragPayloadSessionActive = false;
-        _dragDirectoryCache.Clear();
         _dragUnsafeDropCache.Clear();
         _lastDropVisualState = null;
         _stackDropItemsDataView = null;
@@ -5392,29 +5424,40 @@ public sealed partial class FileSurfaceContent :
         if (paths.Length > 0)
         {
             // DataPackageView remains on its owning thread. Once its path strings
-            // are copied locally, provider/ACL/reparse-point probes run in the
-            // background so an unusual source cannot freeze the dispatcher.
-            DroppedFilePath[] files = await Task.Run(() => paths
-                    .Where(path => !string.IsNullOrWhiteSpace(path))
-                    .Select(path =>
-                    {
-                        try
+            // are copied locally, provider and reparse-point probes run on the
+            // shared bounded STA so slow network paths cannot strand ThreadPool work.
+            DesktopOutboundDropCoordinator.BoundedProbeExecutionResult<DroppedFilePath[]> probe =
+                await DesktopOutboundDropCoordinator.RunBoundedStaOperationAsync(
+                    () => paths
+                        .Where(path => !string.IsNullOrWhiteSpace(path))
+                        .Select(path =>
                         {
-                            return Path.GetFullPath(path);
-                        }
-                        catch
-                        {
-                            return string.Empty;
-                        }
-                    })
-                    .Where(path => File.Exists(path) || Directory.Exists(path))
-                    .Distinct(StringComparer.OrdinalIgnoreCase)
-                    .Select(path => new DroppedFilePath(
-                        path,
-                        Path.GetFileName(path),
-                        ForceManagedCopy: false))
-                    .ToArray())
-                .ConfigureAwait(false);
+                            try
+                            {
+                                return Path.GetFullPath(path);
+                            }
+                            catch
+                            {
+                                return string.Empty;
+                            }
+                        })
+                        .Where(path => File.Exists(path) || Directory.Exists(path))
+                        .Distinct(StringComparer.OrdinalIgnoreCase)
+                        .Select(path => new DroppedFilePath(
+                            path,
+                            Path.GetFileName(path),
+                            ForceManagedCopy: false))
+                        .ToArray(),
+                    timeoutMs: 650,
+                    probeName: "routed-drop-source-existence");
+            if (probe.Status != DesktopOutboundDropCoordinator.BoundedPathProbeStatus.Completed ||
+                probe.Value is not { } files)
+            {
+                App.LogVerbose(
+                    $"[FileDrop] skipped routed source payload after bounded probe status={probe.Status}");
+                return new DroppedFileBatch([], temporaryDirectory: null, skippedCount: 0);
+            }
+
             return new DroppedFileBatch(files, temporaryDirectory: null, skippedCount: 0);
         }
 
@@ -5626,11 +5669,27 @@ public sealed partial class FileSurfaceContent :
                 _localizationService.T("Widget.Import.SourceCleanupPending"),
                 WidgetFeedbackSeverity.Warning,
                 "file-import-source-cleanup-pending"));
-            movedSourcePaths.AddRange(ex.CompletedResults
-                .Where(result =>
-                    !File.Exists(result.SourcePath) &&
-                    !Directory.Exists(result.SourcePath))
-                .Select(result => result.SourcePath));
+            string[] completedSourcePaths = ex.CompletedResults
+                .Select(static result => result.SourcePath)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToArray();
+            DesktopOutboundDropCoordinator.BoundedMissingPathProbeResult missingSourceProbe =
+                await DesktopOutboundDropCoordinator.FindConfirmedMissingPathsAsync(
+                    completedSourcePaths,
+                    timeoutMs: 650,
+                    probeName: "import-cleanup-source-existence");
+            if (missingSourceProbe.Status == DesktopOutboundDropCoordinator.BoundedPathProbeStatus.Completed &&
+                !missingSourceProbe.ContainsNetworkOrReparsePath)
+            {
+                movedSourcePaths.AddRange(missingSourceProbe.MissingPaths);
+            }
+            else
+            {
+                App.LogVerbose(
+                    $"[FileDrop] source cleanup reconciliation deferred after bounded probe " +
+                    $"status={missingSourceProbe.Status} " +
+                    $"networkOrReparse={missingSourceProbe.ContainsNetworkOrReparsePath}");
+            }
             return movedSourcePaths;
         }
         catch
@@ -5782,13 +5841,16 @@ public sealed partial class FileSurfaceContent :
         // block. The native channel exists exactly FOR those unusual
         // sources; it must not freeze the dispatcher before the busy card
         // even appears.
-        DroppedFilePath[] droppedFiles = await Task.Run(() =>
-        {
-            var resolved = new List<DroppedFilePath>(paths.Count);
-            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            for (int index = 0; index < paths.Count; index++)
+        string[] pathSnapshot = paths.ToArray();
+        DroppedItemOriginKind[]? originSnapshot = itemOrigins?.ToArray();
+        DesktopOutboundDropCoordinator.BoundedProbeExecutionResult<DroppedFilePath[]> sourcePreparation =
+            await DesktopOutboundDropCoordinator.RunBoundedStaOperationAsync(() =>
             {
-                string rawPath = paths[index];
+            var resolved = new List<DroppedFilePath>(pathSnapshot.Length);
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (int index = 0; index < pathSnapshot.Length; index++)
+            {
+                string rawPath = pathSnapshot[index];
                 if (string.IsNullOrWhiteSpace(rawPath))
                 {
                     continue;
@@ -5811,13 +5873,13 @@ public sealed partial class FileSurfaceContent :
                 }
 
                 DroppedItemOriginKind originKind =
-                    itemOrigins is not null && index < itemOrigins.Count
-                        ? itemOrigins[index]
+                    originSnapshot is not null && index < originSnapshot.Length
+                        ? originSnapshot[index]
                         : (containsTemporaryFiles ||
                            NativeDropTarget.ContainsVirtualDropStagedPaths([fullPath])
                             ? DroppedItemOriginKind.MaterializedVirtualStream
                             : DroppedItemOriginKind.RealFileSystemPath);
-                bool itemForceCopy = itemOrigins is not null && index < itemOrigins.Count
+                bool itemForceCopy = originSnapshot is not null && index < originSnapshot.Length
                     ? originKind != DroppedItemOriginKind.RealFileSystemPath
                     : (containsTemporaryFiles ||
                        originKind != DroppedItemOriginKind.RealFileSystemPath);
@@ -5832,7 +5894,16 @@ public sealed partial class FileSurfaceContent :
             }
 
             return resolved.ToArray();
-        });
+        }, timeoutMs: 650, probeName: "native-drop-source-preparation");
+        if (sourcePreparation.Status != DesktopOutboundDropCoordinator.BoundedPathProbeStatus.Completed ||
+            sourcePreparation.Value is not { } droppedFiles)
+        {
+            App.LogVerbose(
+                $"[FileDrop] skipped native source payload after bounded probe " +
+                $"status={sourcePreparation.Status}");
+            return false;
+        }
+
         if (droppedFiles.Length == 0)
         {
             return false;
@@ -5889,18 +5960,42 @@ public sealed partial class FileSurfaceContent :
             return false;
         }
         if (TryBlockStoreVirtualizedDestination(destinationPath)) { return false; }
-        if (await Task.Run(() => FileService.IsUnsafeDirectoryTransfer(
-                droppedFiles.Select(file => file.Path),
-                destinationPath)))
+        string[] droppedPaths = droppedFiles.Select(static file => file.Path).ToArray();
+        DesktopOutboundDropCoordinator.BoundedProbeExecutionResult<bool> unsafeTransferProbe =
+            await DesktopOutboundDropCoordinator.ProbeUnsafeDirectoryTransferAsync(
+                droppedPaths,
+                destinationPath,
+                timeoutMs: 1200,
+                probeName: "native-drop-unsafe-transfer");
+        if (unsafeTransferProbe.Status != DesktopOutboundDropCoordinator.BoundedPathProbeStatus.Completed ||
+            unsafeTransferProbe.Value is true)
         {
             ShowUnsafeDirectoryDropFeedback();
             return false;
         }
-        string[] droppedPaths = droppedFiles.Select(static file => file.Path).ToArray();
         bool allProviderTemporary = droppedFiles.All(static file => file.IsProviderTemporary);
-        bool sameVolume = PathOriginClassifier.AreAllOnSameVolume(
-            droppedPaths,
-            destinationPath);
+        DesktopOutboundDropCoordinator.BoundedProbeExecutionResult<
+            DesktopOutboundDropCoordinator.DropOriginPolicySnapshot> originProbe =
+            await DesktopOutboundDropCoordinator.ProbeDropOriginPolicyAsync(
+                droppedPaths,
+                destinationPath,
+                timeoutMs: 650,
+                probeName: "native-drop-origin-policy");
+        DesktopOutboundDropCoordinator.DropOriginPolicySnapshot dropPolicy =
+            originProbe.Status == DesktopOutboundDropCoordinator.BoundedPathProbeStatus.Completed &&
+            originProbe.Value is { } resolvedPolicy
+                ? resolvedPolicy
+                : new DesktopOutboundDropCoordinator.DropOriginPolicySnapshot(
+                    new DesktopOutboundDropCoordinator.SourcePolicyProbeSnapshot(
+                        new SourceOriginSnapshot(
+                            InboundSourceProtectionKind.ExternalRemovableOrNetwork,
+                            HasMoveProtectedRoot: true,
+                            HasUnhydratedCloudPlaceholder: false,
+                            HasApplicationCacheSource: false,
+                            HasTransientTempOrMsixCacheSource: false),
+                        IsProtectedCopyOnly: true),
+                    SameVolume: false);
+        bool sameVolume = dropPolicy.SameVolume;
         bool isDeskBoxOwnedSource = preCapturedDeskBoxSource;
         string? effectiveSourceWidgetId = preCapturedSourceWidgetId;
         if (!isDeskBoxOwnedSource &&
@@ -5913,8 +6008,9 @@ public sealed partial class FileSurfaceContent :
             isDeskBoxOwnedSource = true;
             effectiveSourceWidgetId = matchedSourceWidgetId;
         }
-        SourceOriginSnapshot originSnapshot = PathOriginClassifier.ClassifySources(droppedPaths);
-        bool protectDefaultMoveAsCopy = originSnapshot.IsProtectedCopyByDefault;
+        SourceOriginSnapshot originSnapshot = dropPolicy.SourcePolicy.Origin;
+        bool protectDefaultMoveAsCopy = originSnapshot.IsProtectedCopyByDefault ||
+            dropPolicy.SourcePolicy.IsProtectedCopyOnly;
         bool sourceCanCopy = !originSnapshot.HasAppExecutionAliasSource &&
             (allowedEffects is null ||
              (allowedEffects & NativeDropEffectPolicy.Copy) != 0 ||

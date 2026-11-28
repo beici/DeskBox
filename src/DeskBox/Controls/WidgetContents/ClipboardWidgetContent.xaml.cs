@@ -66,11 +66,6 @@ public sealed partial class ClipboardWidgetContent : UserControl, IDisposable
 
         InitializeComponent();
         FilterScrollViewer.AddHandler(PointerPressedEvent, new PointerEventHandler(FilterScrollViewer_PointerPressed), true);
-        if (DragDropPermissionService.IsCurrentProcessElevatedCached())
-        {
-            ItemsList.CanDragItems = false;
-        }
-
         if (DispatcherQueue is { } dq)
         {
             _timestampTimer = dq.CreateTimer();
@@ -1289,6 +1284,20 @@ public sealed partial class ClipboardWidgetContent : UserControl, IDisposable
 
     private void ItemsList_ContainerContentChanging(ListViewBase sender, ContainerContentChangingEventArgs args)
     {
+        if (args.ItemContainer is { } itemContainer)
+        {
+            itemContainer.DragStarting -= ClipboardItem_DragStarting;
+            itemContainer.DropCompleted -= ClipboardItem_DropCompleted;
+            itemContainer.CanDrag = !args.InRecycleQueue &&
+                args.Item is ClipboardItemViewModel &&
+                !DragDropPermissionService.IsCurrentProcessElevatedCached();
+            if (itemContainer.CanDrag)
+            {
+                itemContainer.DragStarting += ClipboardItem_DragStarting;
+                itemContainer.DropCompleted += ClipboardItem_DropCompleted;
+            }
+        }
+
         if (args.InRecycleQueue)
         {
             if (args.Item is ClipboardItemViewModel recycledVm)
@@ -3103,12 +3112,22 @@ public sealed partial class ClipboardWidgetContent : UserControl, IDisposable
             : [draggedItem];
     }
 
-    private void ItemsList_DragItemsStarting(object sender, DragItemsStartingEventArgs e)
+    private async void ClipboardItem_DragStarting(UIElement sender, DragStartingEventArgs e)
     {
+        DragOperationDeferral deferral = e.GetDeferral();
         _isInternalClipboardDragActive = false;
         try
         {
-            if (e.Items.FirstOrDefault() is not ClipboardItemViewModel item)
+            ClipboardItemViewModel? item =
+                ((e.OriginalSource ?? sender) as FrameworkElement)?.DataContext as ClipboardItemViewModel ??
+                (sender as FrameworkElement)?.DataContext as ClipboardItemViewModel;
+            if (item is null)
+            {
+                e.Cancel = true;
+                return;
+            }
+
+            if (IsInteractiveClipboardDragSource(e.OriginalSource))
             {
                 e.Cancel = true;
                 return;
@@ -3126,88 +3145,67 @@ public sealed partial class ClipboardWidgetContent : UserControl, IDisposable
                 ViewModel.GetSelectedItemsInOrder());
             if (dragBatch.Count > 1)
             {
-                var batchPaths = new List<string>();
+                var exportImagePaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var paths = new List<string>();
                 foreach (ClipboardItemViewModel entry in dragBatch)
                 {
                     if (entry.Kind == ClipboardItemKind.Files)
                     {
-                        batchPaths.AddRange(entry.Model.FilePaths.Where(static p =>
-                            !string.IsNullOrWhiteSpace(p) &&
-                            (DeskBox.Helpers.DesktopOutboundDropCoordinator.IsFastNetworkCandidatePath(p) ||
-                             File.Exists(p) ||
-                             Directory.Exists(p))));
+                        paths.AddRange(entry.Model.FilePaths.Where(static path =>
+                            !string.IsNullOrWhiteSpace(path)));
                     }
-                    else if (entry.Kind == ClipboardItemKind.Image && !entry.Model.IsSensitive)
+                    else if (entry.Kind == ClipboardItemKind.Image && !entry.Model.IsSensitive &&
+                             ViewModel.ResolveOriginalImagePath(entry.Model) is { Length: > 0 } imagePath)
                     {
-                        string? imgPath = ViewModel.ResolveOriginalImagePath(entry.Model);
-                        if (!string.IsNullOrWhiteSpace(imgPath) && File.Exists(imgPath))
-                        {
-                            string dragImagePath = imgPath;
-                            if (DeskBox.Services.AppDistributionService.Current.IsPackaged ||
-                                DeskBox.Services.AppDistributionService.Current.IsMicrosoftStore)
-                            {
-                                try
-                                {
-                                    dragImagePath = DeskBox.Platform.StoreUserAssetMigrationFileOps
-                                        .StageTemporaryDragExportCopy(imgPath, "ClipboardDragExports");
-                                }
-                                catch
-                                {
-                                    dragImagePath = imgPath;
-                                }
-                            }
-
-                            batchPaths.Add(dragImagePath);
-                        }
+                        string fullImagePath = Path.GetFullPath(imagePath);
+                        paths.Add(fullImagePath);
+                        exportImagePaths.Add(fullImagePath);
                     }
                 }
 
-                string[] distinctBatchPaths = batchPaths
+                string[] distinctPaths = paths
                     .Distinct(StringComparer.OrdinalIgnoreCase)
                     .ToArray();
-                if (distinctBatchPaths.Length > 0)
+                if (distinctPaths.Length > 0)
                 {
-                    FileService fileService = App.Current?.FileService ?? new FileService();
-                    if (!DeskBox.Controls.FileItemDragPackage.TryPreparePaths(
+                    if (!await TryPrepareClipboardPathsAsync(
                             e.Data,
-                            distinctBatchPaths,
-                            fileService.GetStorageItems,
-                            paths => paths.Count == 1 ? Path.GetFileName(paths[0]) : paths.Count.ToString(),
+                            distinctPaths,
+                            exportImagePaths,
                             "clipboard-multiselect",
-                            out FileItemDragPackageResult multiDragResult))
+                            static resolvedPaths => resolvedPaths.Count == 1
+                                ? Path.GetFileName(resolvedPaths[0])
+                                : resolvedPaths.Count.ToString()))
                     {
                         e.Cancel = true;
                         return;
                     }
-
-                    e.Data.RequestedOperation = FileItemDragPackage.ContainsAppExecutionAliasSource(multiDragResult.SourcePaths)
-                        ? DataPackageOperation.Link
-                        : DataPackageOperation.Copy;
-                    _isInternalClipboardDragActive = true;
-                    return;
+                }
+                else
+                {
+                    e.Data.RequestedOperation = DataPackageOperation.Copy;
+                    e.Data.SetDataProvider(StandardDataFormats.Text, async request =>
+                    {
+                        DataProviderDeferral dataDeferral = request.GetDeferral();
+                        try
+                        {
+                            string merged = await ViewModel.BuildMergedTextForSelectedAsync();
+                            if (!string.IsNullOrEmpty(merged))
+                            {
+                                request.SetData(merged);
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            App.Log($"[ClipboardWidgetContent] Multi-select text drag failed: {ex.Message}");
+                        }
+                        finally
+                        {
+                            dataDeferral.Complete();
+                        }
+                    });
                 }
 
-                e.Data.RequestedOperation = DataPackageOperation.Copy;
-                e.Data.SetDataProvider(StandardDataFormats.Text, async request =>
-                {
-                    DataProviderDeferral deferral = request.GetDeferral();
-                    try
-                    {
-                        string merged = await ViewModel.BuildMergedTextForSelectedAsync();
-                        if (!string.IsNullOrEmpty(merged))
-                        {
-                            request.SetData(merged);
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        App.Log($"[ClipboardWidgetContent] Multi-select text drag failed: {ex.Message}");
-                    }
-                    finally
-                    {
-                        deferral.Complete();
-                    }
-                });
                 _isInternalClipboardDragActive = true;
                 return;
             }
@@ -3215,96 +3213,57 @@ public sealed partial class ClipboardWidgetContent : UserControl, IDisposable
             switch (item.Kind)
             {
                 case ClipboardItemKind.Files:
-                {
-                    string[] existing = item.Model.FilePaths
-                        .Where(static p =>
-                            !string.IsNullOrWhiteSpace(p) &&
-                            (DeskBox.Helpers.DesktopOutboundDropCoordinator.IsFastNetworkCandidatePath(p) ||
-                             File.Exists(p) ||
-                             Directory.Exists(p)))
-                        .ToArray();
-                    if (existing.Length == 0)
-                    {
-                        e.Cancel = true;
-                        return;
-                    }
-
-                    FileService fileService = App.Current?.FileService ?? new FileService();
-                    if (!FileItemDragPackage.TryPreparePaths(
+                    if (!await TryPrepareClipboardPathsAsync(
                             e.Data,
-                            existing,
-                            fileService.GetStorageItems,
-                            paths => paths.Count == 1
-                                ? Path.GetFileName(paths[0])
-                                : paths.Count.ToString(),
+                            item.Model.FilePaths,
+                            new HashSet<string>(StringComparer.OrdinalIgnoreCase),
                             "clipboard",
-                            out FileItemDragPackageResult singleDragResult))
+                            static resolvedPaths => resolvedPaths.Count == 1
+                                ? Path.GetFileName(resolvedPaths[0])
+                                : resolvedPaths.Count.ToString()))
                     {
                         e.Cancel = true;
                         return;
                     }
 
-                    e.Data.RequestedOperation = FileItemDragPackage.ContainsAppExecutionAliasSource(singleDragResult.SourcePaths)
-                        ? DataPackageOperation.Link
-                        : DataPackageOperation.Copy;
                     break;
-                }
 
                 case ClipboardItemKind.Image:
                 {
                     string? imagePath = ViewModel.ResolveOriginalImagePath(item.Model);
-                    if (string.IsNullOrWhiteSpace(imagePath) || !File.Exists(imagePath))
+                    if (string.IsNullOrWhiteSpace(imagePath))
                     {
                         e.Cancel = true;
                         return;
                     }
 
-                    if (!item.Model.IsSensitive)
+                    if (item.Model.IsSensitive)
                     {
-                        string dragImagePath = imagePath;
-                        if (DeskBox.Services.AppDistributionService.Current.IsPackaged ||
-                            DeskBox.Services.AppDistributionService.Current.IsMicrosoftStore)
+                        if (!await FileItemDragPackage.FileExistsOnBoundedStaAsync(
+                                imagePath,
+                                "clipboard-sensitive-image"))
                         {
-                            try
-                            {
-                                dragImagePath = DeskBox.Platform.StoreUserAssetMigrationFileOps
-                                    .StageTemporaryDragExportCopy(imagePath, "ClipboardDragExports");
-                            }
-                            catch
-                            {
-                                dragImagePath = imagePath;
-                            }
+                            e.Cancel = true;
+                            return;
                         }
-
-                        FileService fileService = App.Current?.FileService ?? new FileService();
-                        _ = FileItemDragPackage.TryPreparePaths(
-                            e.Data,
-                            [dragImagePath],
-                            fileService.GetStorageItems,
-                            static paths => Path.GetFileName(paths[0]),
-                            "clipboard-image",
-                            out _);
+                    }
+                    else
+                    {
+                        string fullImagePath = Path.GetFullPath(imagePath);
+                        if (!await TryPrepareClipboardPathsAsync(
+                                e.Data,
+                                [fullImagePath],
+                                new HashSet<string>([fullImagePath], StringComparer.OrdinalIgnoreCase),
+                                "clipboard-image",
+                                static paths => Path.GetFileName(paths[0])))
+                        {
+                            e.Cancel = true;
+                            return;
+                        }
                     }
 
                     e.Data.RequestedOperation = DataPackageOperation.Copy;
-
-                    string sourceImagePath = imagePath;
-                    e.Data.SetDataProvider(StandardDataFormats.Bitmap, async request =>
-                    {
-                        DataProviderDeferral deferral = request.GetDeferral();
-                        try
-                        {
-                            request.SetData(await DeskBox.Platform.ClipboardStorageFileOps.CreateInMemoryBitmapStreamRefAsync(sourceImagePath));
-                        }
-                        catch (Exception ex)
-                        {
-                            App.Log($"[ClipboardWidgetContent] Drag image data provider failed: {ex.Message}");
-                        }
-                        finally
-                        {
-                            deferral.Complete();
-                        }
-                    });
+                    AttachClipboardBitmapProvider(e.Data, imagePath);
                     break;
                 }
 
@@ -3323,7 +3282,7 @@ public sealed partial class ClipboardWidgetContent : UserControl, IDisposable
                         ClipboardItemViewModel capturedItem = item;
                         e.Data.SetDataProvider(StandardDataFormats.Text, async request =>
                         {
-                            DataProviderDeferral deferral = request.GetDeferral();
+                            DataProviderDeferral dataDeferral = request.GetDeferral();
                             try
                             {
                                 string full = await ViewModel.GetFullTextAsync(capturedItem);
@@ -3335,7 +3294,7 @@ public sealed partial class ClipboardWidgetContent : UserControl, IDisposable
                             }
                             finally
                             {
-                                deferral.Complete();
+                                dataDeferral.Complete();
                             }
                         });
                     }
@@ -3349,22 +3308,145 @@ public sealed partial class ClipboardWidgetContent : UserControl, IDisposable
                     {
                         e.Data.SetWebLink(uri);
                     }
+
                     break;
                 }
             }
 
-            if (!e.Cancel)
-            {
-                _isInternalClipboardDragActive = true;
-            }
+            _isInternalClipboardDragActive = true;
         }
         catch (Exception ex)
         {
             _isInternalClipboardDragActive = false;
             FileDragSourceGuardDataObject.ClearActiveManagedRoot();
-            App.Log($"[ClipboardWidgetContent] ItemsList_DragItemsStarting failed: {ex.Message}");
+            App.Log($"[ClipboardWidgetContent] DragStarting setup failed: {ex.Message}");
             e.Cancel = true;
         }
+        finally
+        {
+            deferral.Complete();
+        }
+    }
+
+    private async Task<bool> TryPrepareClipboardPathsAsync(
+        DataPackage dataPackage,
+        IEnumerable<string> paths,
+        IReadOnlySet<string> exportImagePaths,
+        string logSource,
+        Func<IReadOnlyList<string>, string> getTitle)
+    {
+        bool stageImageExports =
+            DeskBox.Services.AppDistributionService.Current.IsPackaged ||
+            DeskBox.Services.AppDistributionService.Current.IsMicrosoftStore;
+        FileService fileService = App.Current?.FileService ?? new FileService();
+        (bool prepared, FileItemDragPackageResult result) =
+            await FileItemDragPackage.TryPreparePathsAsync(
+                dataPackage,
+                paths,
+                fileService.GetStorageItemsAsync,
+                getTitle,
+                logSource,
+                preferNativeShellDataObject: true,
+                requestedOperation: DataPackageOperation.Copy,
+                allowPartialPaths: true,
+                prepareSourcePathsOnSta: sourcePaths =>
+                    PrepareClipboardImagePathsOnSta(sourcePaths, exportImagePaths, stageImageExports));
+        if (!prepared)
+        {
+            return false;
+        }
+
+        dataPackage.RequestedOperation = FileItemDragPackage.ContainsAppExecutionAliasSource(result.SourcePaths)
+            ? DataPackageOperation.Link
+            : DataPackageOperation.Copy;
+        return true;
+    }
+
+    private static IReadOnlyList<string> PrepareClipboardImagePathsOnSta(
+        IReadOnlyList<string> sourcePaths,
+        IReadOnlySet<string> exportImagePaths,
+        bool stageImageExports)
+    {
+        if (!stageImageExports || exportImagePaths.Count == 0)
+        {
+            return sourcePaths;
+        }
+
+        var preparedPaths = new string[sourcePaths.Count];
+        for (int index = 0; index < sourcePaths.Count; index++)
+        {
+            string path = sourcePaths[index];
+            if (!exportImagePaths.Contains(path) || !File.Exists(path))
+            {
+                preparedPaths[index] = path;
+                continue;
+            }
+
+            try
+            {
+                preparedPaths[index] = DeskBox.Platform.StoreUserAssetMigrationFileOps
+                    .StageTemporaryDragExportCopy(path, "ClipboardDragExports");
+            }
+            catch
+            {
+                preparedPaths[index] = path;
+            }
+        }
+
+        return preparedPaths;
+    }
+
+    private void AttachClipboardBitmapProvider(DataPackage dataPackage, string sourceImagePath)
+    {
+        dataPackage.SetDataProvider(StandardDataFormats.Bitmap, async request =>
+        {
+            DataProviderDeferral dataDeferral = request.GetDeferral();
+            try
+            {
+                request.SetData(await DeskBox.Platform.ClipboardStorageFileOps
+                    .CreateInMemoryBitmapStreamRefAsync(sourceImagePath));
+            }
+            catch (Exception ex)
+            {
+                App.Log($"[ClipboardWidgetContent] Drag image data provider failed: {ex.Message}");
+            }
+            finally
+            {
+                dataDeferral.Complete();
+            }
+        });
+    }
+
+    private void ClipboardItem_DropCompleted(UIElement sender, DropCompletedEventArgs args)
+    {
+        _isInternalClipboardDragActive = false;
+        FileDragSourceGuardDataObject.ClearActiveManagedRoot();
+    }
+
+    private static bool IsInteractiveClipboardDragSource(object? originalSource)
+    {
+        if (originalSource is not DependencyObject source)
+        {
+            return false;
+        }
+
+        DependencyObject? current = source;
+        while (current is not null)
+        {
+            if (current is ButtonBase or TextBox)
+            {
+                return true;
+            }
+
+            if (current is FrameworkElement { Name: "CardRoot" })
+            {
+                return false;
+            }
+
+            current = VisualTreeHelper.GetParent(current);
+        }
+
+        return false;
     }
 
     private void ItemsList_DragItemsCompleted(ListViewBase sender, DragItemsCompletedEventArgs args)

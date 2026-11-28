@@ -12,7 +12,11 @@ public readonly record struct FileItemDragPackageResult(
     IReadOnlyList<string> SourcePaths,
     bool HasStorageItems,
     bool UsesNativeShellDataObject,
-    IReadOnlyList<string>? PhysicalPaths = null);
+    IReadOnlyList<string>? PhysicalPaths = null,
+    bool IsProtectedCopyOnly = false,
+    bool IsDefaultCopySpecialMedia = false,
+    bool ContainsAppExecutionAlias = false,
+    bool ContainsNetworkPath = false);
 
 /// <summary>
 /// Creates the common file-item drag payload. Hosts remain responsible for
@@ -359,6 +363,344 @@ public static class FileItemDragPackage
             : distinctEventItems;
     }
 
+    // Synchronous adapter retained for non-production compatibility callers.
+    // Drag-start UI handlers must await TryPreparePathsAsync instead.
+    internal static bool TryPreparePaths(
+        DataPackage dataPackage,
+        IEnumerable<string> paths,
+        Func<IEnumerable<string>, Task<IReadOnlyList<IStorageItem>>> getStorageItemsAsync,
+        Func<IReadOnlyList<string>, string> getTitle,
+        string logSource,
+        out FileItemDragPackageResult result,
+        bool preferNativeShellDataObject = true,
+        DataPackageOperation requestedOperation = DataPackageOperation.None) =>
+        TryPreparePathsAsync(
+                dataPackage,
+                paths,
+                getStorageItemsAsync,
+                getTitle,
+                logSource,
+                preferNativeShellDataObject,
+                requestedOperation)
+            .GetAwaiter()
+            .GetResult();
+
+    internal static async Task<(bool Prepared, FileItemDragPackageResult Result)> TryPreparePathsAsync(
+        DataPackage dataPackage,
+        IEnumerable<string> paths,
+        Func<IEnumerable<string>, Task<IReadOnlyList<IStorageItem>>> getStorageItemsAsync,
+        Func<IReadOnlyList<string>, string> getTitle,
+        string logSource,
+        bool preferNativeShellDataObject = true,
+        DataPackageOperation requestedOperation = DataPackageOperation.None,
+        int timeoutMs = 650,
+        bool allowPartialPaths = false,
+        Func<IReadOnlyList<string>, IReadOnlyList<string>>? prepareSourcePathsOnSta = null)
+    {
+        ArgumentNullException.ThrowIfNull(dataPackage);
+        ArgumentNullException.ThrowIfNull(paths);
+        ArgumentNullException.ThrowIfNull(getStorageItemsAsync);
+        ArgumentNullException.ThrowIfNull(getTitle);
+
+        string[] sourcePaths;
+        try
+        {
+            sourcePaths = paths
+                .Where(static path => !string.IsNullOrWhiteSpace(path))
+                .Select(Path.GetFullPath)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToArray();
+        }
+        catch (Exception ex)
+        {
+            App.Log($"[DragStart] Invalid source path source={logSource}: {ex.Message}");
+            return (false, default);
+        }
+
+        if (sourcePaths.Length == 0)
+        {
+            return (false, default);
+        }
+
+        BoundedPathPreparation preparation = await PreparePathsOnBoundedStaAsync(
+            sourcePaths,
+            preferNativeShellDataObject,
+            timeoutMs,
+            logSource,
+            prepareSourcePathsOnSta,
+            allowPartialPaths).ConfigureAwait(true);
+        if (preparation.Status != DesktopOutboundDropCoordinator.BoundedPathProbeStatus.Completed ||
+            preparation.ExistingPaths.Length == 0 ||
+            (!allowPartialPaths && preparation.ExistingPaths.Length != preparation.CandidatePaths.Length))
+        {
+            App.Log(
+                $"[DragStart] Canceled file drag because bounded path preparation " +
+                $"was unavailable status={preparation.Status} paths={sourcePaths.Length} source={logSource}");
+            return (false, default);
+        }
+
+        bool usesNativeShellDataObject = false;
+        string[] physicalPaths = [];
+        if (preparation.MarshaledShellDataObject is { } marshaledShellDataObject)
+        {
+            using (marshaledShellDataObject)
+            {
+                usesNativeShellDataObject = NativeShellFileDragProvider.TryAttachPreparedDataObject(
+                    dataPackage,
+                    marshaledShellDataObject,
+                    sourcePaths.Length,
+                    out physicalPaths);
+            }
+        }
+
+        bool requiresStorageBrokerBypass = preparation.ExistingPaths.Any(static path =>
+            string.Equals(Path.GetExtension(path), ".lnk", StringComparison.OrdinalIgnoreCase));
+        if (!usesNativeShellDataObject && requiresStorageBrokerBypass)
+        {
+            App.Log(
+                $"[DragStart] Canceled broker-blocked file drag because a native " +
+                $"Shell payload could not be created paths={sourcePaths.Length} source={logSource}");
+            return (false, default);
+        }
+
+        if (!usesNativeShellDataObject)
+        {
+            string[] storagePaths = preparation.ExistingPaths;
+            dataPackage.SetDataProvider(StandardDataFormats.StorageItems, async request =>
+            {
+                DataProviderDeferral deferral = request.GetDeferral();
+                try
+                {
+                    IReadOnlyList<IStorageItem> items = await getStorageItemsAsync(storagePaths);
+                    if (items.Count == storagePaths.Length)
+                    {
+                        request.SetData(items);
+                    }
+                    else
+                    {
+                        App.Log(
+                            $"[DragStart] Deferred StorageItems payload was incomplete " +
+                            $"resolved={items.Count} requested={storagePaths.Length} source={logSource}");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    App.Log($"[DragStart] Deferred StorageItems provider failed source={logSource}: {ex}");
+                }
+                finally
+                {
+                    deferral.Complete();
+                }
+            });
+        }
+
+        dataPackage.RequestedOperation = requestedOperation;
+        dataPackage.Properties.Title = getTitle(preparation.ExistingPaths);
+        FileItemDragPackageResult result = new(
+            preparation.ExistingPaths,
+            HasStorageItems: true,
+            usesNativeShellDataObject,
+            usesNativeShellDataObject ? physicalPaths : null,
+            preparation.IsProtectedCopyOnly,
+            preparation.IsDefaultCopySpecialMedia,
+            preparation.ContainsAppExecutionAlias,
+            preparation.ContainsNetworkPath);
+        return (true, result);
+    }
+
+    internal static async Task<bool> FileExistsOnBoundedStaAsync(
+        string path,
+        string logSource,
+        int timeoutMs = 650)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return false;
+        }
+
+        string fullPath;
+        try
+        {
+            fullPath = Path.GetFullPath(path);
+        }
+        catch
+        {
+            return false;
+        }
+
+        DesktopOutboundDropCoordinator.BoundedProbeExecutionResult<bool> result =
+            await DesktopOutboundDropCoordinator.RunBoundedStaOperationAsync(
+                () =>
+                {
+                    _ = DesktopOutboundDropCoordinator.IsFastNetworkCandidatePath(fullPath) ||
+                        FileService.IsNetworkVolumePath(fullPath) ||
+                        DesktopOutboundDropCoordinator.HasReparsePointComponent(fullPath);
+                    return File.Exists(fullPath);
+                },
+                timeoutMs,
+                $"drag-file-exists:{logSource}").ConfigureAwait(false);
+
+        return result.Status == DesktopOutboundDropCoordinator.BoundedPathProbeStatus.Completed &&
+               result.Value is true;
+    }
+
+    internal static async Task<(bool Prepared, FileItemDragPackageResult Result)> TryPrepareWidgetPathsAsync(
+        DataPackage dataPackage,
+        IReadOnlyList<WidgetItem> draggedItems,
+        string sourceWidgetId,
+        Func<IEnumerable<string>, Task<IReadOnlyList<IStorageItem>>> getStorageItemsAsync,
+        Func<IReadOnlyList<string>, string> getTitle,
+        string logSource,
+        bool preferNativeShellDataObject = false,
+        bool allowPartialPaths = false,
+        Func<IReadOnlyList<string>, IReadOnlyList<string>>? prepareSourcePathsOnSta = null)
+    {
+        if (draggedItems.Count == 0)
+        {
+            return (false, default);
+        }
+
+        (bool prepared, FileItemDragPackageResult preparedResult) = await TryPreparePathsAsync(
+            dataPackage,
+            draggedItems.Select(static item => item.Path),
+            getStorageItemsAsync,
+            getTitle,
+            logSource,
+            preferNativeShellDataObject,
+            DataPackageOperation.Copy | DataPackageOperation.Move | DataPackageOperation.Link,
+            allowPartialPaths: allowPartialPaths,
+            prepareSourcePathsOnSta: prepareSourcePathsOnSta);
+        if (!prepared)
+        {
+            return (false, default);
+        }
+
+        dataPackage.Properties[DeskBoxDragData.SourceWidgetIdProperty] = sourceWidgetId;
+        dataPackage.Properties[DeskBoxDragData.SourcePathsProperty] = preparedResult.SourcePaths;
+        dataPackage.Properties[DeskBoxDragData.InternalFileDragTokenProperty] =
+            DeskBoxDragData.InternalFileDragToken;
+        return (true, preparedResult);
+    }
+
+    private sealed record BoundedPathPreparation(
+        DesktopOutboundDropCoordinator.BoundedPathProbeStatus Status,
+        string[] CandidatePaths,
+        string[] ExistingPaths,
+        bool ContainsNetworkPath,
+        bool IsProtectedCopyOnly,
+        bool IsDefaultCopySpecialMedia,
+        bool ContainsAppExecutionAlias,
+        NativeShellFileDragProvider.MarshaledShellDataObject? MarshaledShellDataObject);
+
+    private static async Task<BoundedPathPreparation> PreparePathsOnBoundedStaAsync(
+        string[] sourcePaths,
+        bool preferNativeShellDataObject,
+        int timeoutMs,
+        string logSource,
+        Func<IReadOnlyList<string>, IReadOnlyList<string>>? prepareSourcePathsOnSta,
+        bool allowPartialPaths)
+    {
+        DesktopOutboundDropCoordinator.BoundedProbeExecutionResult<BoundedPathPreparation> result =
+            await DesktopOutboundDropCoordinator.RunBoundedStaOperationAsync(
+                () =>
+                {
+                    string[] candidatePaths = prepareSourcePathsOnSta is null
+                        ? sourcePaths
+                        : prepareSourcePathsOnSta(sourcePaths)
+                            .Where(static path => !string.IsNullOrWhiteSpace(path))
+                            .Select(Path.GetFullPath)
+                            .Distinct(StringComparer.OrdinalIgnoreCase)
+                            .ToArray();
+                    var existing = new List<string>(candidatePaths.Length);
+                    bool containsNetworkPath = false;
+                    foreach (string path in candidatePaths)
+                    {
+                        bool mayReachNetwork = DesktopOutboundDropCoordinator.IsFastNetworkCandidatePath(path) ||
+                            FileService.IsNetworkVolumePath(path) ||
+                            DesktopOutboundDropCoordinator.HasReparsePointComponent(path);
+                        containsNetworkPath |= mayReachNetwork;
+                        if (File.Exists(path) || Directory.Exists(path))
+                        {
+                            existing.Add(path);
+                        }
+                    }
+
+                    string[] existingPaths = [.. existing];
+                    if (existingPaths.Length == 0 ||
+                        (!allowPartialPaths && existingPaths.Length != candidatePaths.Length))
+                    {
+                        return new BoundedPathPreparation(
+                            DesktopOutboundDropCoordinator.BoundedPathProbeStatus.Completed,
+                            candidatePaths,
+                            existingPaths,
+                            containsNetworkPath,
+                            false,
+                            false,
+                            false,
+                            null);
+                    }
+
+                    bool hasShortcut = existingPaths.Any(static path =>
+                        string.Equals(Path.GetExtension(path), ".lnk", StringComparison.OrdinalIgnoreCase));
+                    var policyPaths = new List<string>(existingPaths);
+                    NativeShellFileDragProvider.MarshaledShellDataObject? marshaledShellDataObject = null;
+                    if ((preferNativeShellDataObject || hasShortcut) &&
+                        NativeShellFileDragProvider.CanAttachPaths(
+                            existingPaths,
+                            static _ => true))
+                    {
+                        try
+                        {
+                            marshaledShellDataObject = NativeShellFileDragProvider.CreateMarshaledShellDataObject(
+                                existingPaths);
+                            policyPaths.AddRange(marshaledShellDataObject.ResolvedPhysicalPaths);
+                        }
+                        catch (Exception ex)
+                        {
+                            App.LogVerbose(
+                                $"[DragStart] Native Shell data object preparation failed " +
+                                $"source={logSource}: {ex.Message}");
+                            marshaledShellDataObject?.Dispose();
+                            marshaledShellDataObject = null;
+                        }
+                    }
+
+                    bool protectedCopyOnly = IsProtectedCopyOnlySource(policyPaths) ||
+                        DriveMediaInterop.ContainsProtectedInboundCopySource(policyPaths);
+                    bool specialMedia = IsDefaultCopySpecialMediaSource(policyPaths);
+                    bool appAlias = ContainsAppExecutionAliasSource(policyPaths);
+                    return new BoundedPathPreparation(
+                        DesktopOutboundDropCoordinator.BoundedPathProbeStatus.Completed,
+                        candidatePaths,
+                        existingPaths,
+                        containsNetworkPath,
+                        protectedCopyOnly,
+                        specialMedia,
+                        appAlias,
+                        marshaledShellDataObject);
+                },
+                timeoutMs,
+                $"drag-payload:{logSource}",
+                static preparation => preparation.MarshaledShellDataObject?.Dispose()).ConfigureAwait(false);
+
+        return result.Status == DesktopOutboundDropCoordinator.BoundedPathProbeStatus.Completed &&
+               result.Value is { } preparation
+            ? preparation
+            : new BoundedPathPreparation(
+                result.Status,
+                [],
+                [],
+                false,
+                false,
+                false,
+                false,
+                null);
+    }
+
+    /// <summary>
+    /// Synchronous compatibility helper for non-production callers. UI drag
+    /// handlers must use <see cref="TryPrepareWidgetPathsAsync"/>.
+    /// </summary>
     public static bool TryPrepare(
         DataPackage dataPackage,
         IReadOnlyList<WidgetItem> draggedItems,
@@ -401,10 +743,10 @@ public static class FileItemDragPackage
     }
 
     /// <summary>
-    /// Path-driven core shared by every file drag host. Produces a native
-    /// Shell IDataObject when attachable, a complete StorageItems payload
-    /// otherwise, and never a partial one. Hosts decide whether to stamp
-    /// DeskBox-origin markers on top (TryPrepare does; search does not).
+    /// Synchronous compatibility helper for non-production callers. The
+    /// production drag-start path uses <see cref="TryPreparePathsAsync"/>,
+    /// which performs source probing and native Shell preparation on the
+    /// shared bounded STA runner before attaching the payload on the UI thread.
     /// </summary>
     public static bool TryPreparePaths(
         DataPackage dataPackage,
@@ -433,11 +775,12 @@ public static class FileItemDragPackage
                 DesktopOutboundDropCoordinator.FilterExistingPathsWithBoundedNetworkProbe(
                     sourcePaths,
                     timeoutMs: 650);
-            if (networkProbe.TimedOut)
+            if (networkProbe.Status !=
+                DesktopOutboundDropCoordinator.BoundedPathProbeStatus.Completed)
             {
                 App.Log(
-                    $"[DragStart] Canceled network file drag because bounded " +
-                    $"network probe timed out paths={sourcePaths.Length} source={logSource}");
+                    $"[DragStart] Canceled file drag because bounded network probe " +
+                    $"was unavailable status={networkProbe.Status} paths={sourcePaths.Length} source={logSource}");
                 return false;
             }
 
@@ -521,17 +864,9 @@ public static class FileItemDragPackage
     }
 
     /// <summary>
-    /// DEF-023 (THR-03): deferred-payload variant of <see cref="TryPrepare"/>
-    /// for the drag-start path. The main path is fully synchronous (drag
-    /// commit semantics preserved, no UI-thread yield) and the StorageItem
-    /// broker round-trips move into a SetDataProvider callback (mirroring
-    /// QuickCaptureDragPackage), so a slow or network drive can no longer
-    /// freeze the shell on every drag — the broker is only hit when a drop
-    /// target actually asks for the items, and Explorer-style targets that
-    /// consume the native Shell payload never trigger it at all. Returns
-    /// false when the drag must be canceled (no resolvable paths or a
-    /// broker-blocked drag without a native Shell fallback); the caller
-    /// cancels the drag-start event.
+    /// Synchronous compatibility helper for non-production callers. It is not
+    /// safe to call from a UI drag-start handler; production UI sources must
+    /// await <see cref="TryPrepareWidgetPathsAsync"/>.
     /// </summary>
     public static bool TryPrepareDeferred(
         DataPackage dataPackage,

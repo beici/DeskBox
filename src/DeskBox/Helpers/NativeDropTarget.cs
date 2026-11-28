@@ -263,6 +263,13 @@ public sealed partial class NativeDropTarget : IDisposable
     internal Func<IReadOnlyList<string>, bool>? SameVolumeProbe { get; set; }
 
     /// <summary>
+    /// Returns an already prepared source policy for hover. Implementations
+    /// must not perform filesystem I/O; a cache miss should queue bounded
+    /// preparation and return a conservative copy-only policy.
+    /// </summary>
+    internal Func<IReadOnlyList<string>, SourceOriginSnapshot>? SourceOriginProbe { get; set; }
+
+    /// <summary>
     /// Budget-aware same-volume probe allowing hover paths to stay bounded
     /// (80ms) while Drop / right-drag menu resolution allows a deeper cold-disk
     /// probe (1500ms).
@@ -471,6 +478,7 @@ public sealed partial class NativeDropTarget : IDisposable
         UndisplayablePathProbe = null;
         SameVolumeProbe = null;
         SameVolumeWithBudgetProbe = null;
+        SourceOriginProbe = null;
         HasMappedFolderProbe = null;
         TargetKindProbe = null;
         ImportBusyProbe = null;
@@ -567,8 +575,8 @@ public sealed partial class NativeDropTarget : IDisposable
             : [];
         DragEnterEvent?.Invoke(point.X, point.Y, HasFileData);
 
-        SourceOriginSnapshot sourceOrigin = _cachedDragSourceOriginSnapshot ??=
-            ClassifyHoverOrDropSources(_dragPathHints);
+        SourceOriginSnapshot sourceOrigin = _cachedDragSourceOriginSnapshot =
+            GetCachedHoverSourceOrigin(_dragPathHints);
         effect = NativeDropEffectPolicy.ResolveFeedbackEffect(
             HasFileData,
             HasVirtualFileData,
@@ -618,8 +626,8 @@ public sealed partial class NativeDropTarget : IDisposable
             NativeDropEffectPolicy.IsRightButtonDrag(keyState);
         DragOverEvent?.Invoke(point.X, point.Y);
 
-        SourceOriginSnapshot sourceOrigin = _cachedDragSourceOriginSnapshot ??=
-            ClassifyHoverOrDropSources(_dragPathHints);
+        SourceOriginSnapshot sourceOrigin = _cachedDragSourceOriginSnapshot =
+            GetCachedHoverSourceOrigin(_dragPathHints);
         effect = NativeDropEffectPolicy.ResolveFeedbackEffect(
             HasFileData,
             HasVirtualFileData,
@@ -1945,6 +1953,34 @@ public sealed partial class NativeDropTarget : IDisposable
         return paths.Count > 0 && ActiveDeskBoxDragRegistry.TryMatch(paths, out _, out _)
             ? TransferDomain.InternalDeskBox
             : TransferDomain.ExternalInbound;
+    }
+
+    private SourceOriginSnapshot GetCachedHoverSourceOrigin(
+        IReadOnlyList<string> paths)
+    {
+        if (paths.Count == 0)
+        {
+            return SourceOriginSnapshot.Empty;
+        }
+
+        try
+        {
+            return SourceOriginProbe?.Invoke(paths) ?? new SourceOriginSnapshot(
+                InboundSourceProtectionKind.ExternalRemovableOrNetwork,
+                HasMoveProtectedRoot: true,
+                HasUnhydratedCloudPlaceholder: false,
+                HasApplicationCacheSource: false,
+                HasTransientTempOrMsixCacheSource: false);
+        }
+        catch
+        {
+            return new SourceOriginSnapshot(
+                InboundSourceProtectionKind.ExternalRemovableOrNetwork,
+                HasMoveProtectedRoot: true,
+                HasUnhydratedCloudPlaceholder: false,
+                HasApplicationCacheSource: false,
+                HasTransientTempOrMsixCacheSource: false);
+        }
     }
 
     private static SourceOriginSnapshot ClassifyHoverOrDropSources(

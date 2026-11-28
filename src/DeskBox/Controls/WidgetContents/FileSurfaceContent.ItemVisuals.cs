@@ -963,13 +963,19 @@ public sealed partial class FileSurfaceContent
             hadDropModifier = Win32Helper.IsKeyPressed(VirtualKey.Control) ||
                 Win32Helper.IsKeyPressed(VirtualKey.Shift) ||
                 Win32Helper.IsKeyPressed(VirtualKey.Menu);
+            DesktopOutboundDropCoordinator.DropOriginPolicySnapshot dropPolicy =
+                await ProbeDropOriginPolicyForCommitAsync(
+                    sourcePaths,
+                    targetFolderPath,
+                    "folder-drop-origin-policy");
             resolvedIntent = ResolveSurfaceDropIntent(
                 e.DataView,
                 e.AllowedOperations,
                 forceCopy: containsTempFiles,
                 destinationFolderPath: targetFolderPath,
                 sourcePathsOverride: droppedFiles.Select(file => file.Path),
-                probeBudget: PathOriginClassifier.DefaultDropProbeBudget);
+                precomputedSourcePolicy: dropPolicy.SourcePolicy,
+                precomputedSameVolume: dropPolicy.SameVolume);
             DataPackageOperation operation =
                 ToDataPackageOperation(resolvedIntent);
             if (operation == DataPackageOperation.None)
@@ -3284,13 +3290,19 @@ public sealed partial class FileSurfaceContent
                     .Where(static path => !string.IsNullOrWhiteSpace(path))
                     .Distinct(StringComparer.OrdinalIgnoreCase)
                     .ToArray();
+                DesktopOutboundDropCoordinator.DropOriginPolicySnapshot dropPolicy =
+                    await ProbeDropOriginPolicyForCommitAsync(
+                        stackDropSourcePaths,
+                        ViewModel.CurrentFolderPath,
+                        "stack-drop-origin-policy");
                 FileDropIntent resolvedIntent = ResolveSurfaceDropIntent(
                     payload.DataView,
                     e.AllowedOperations,
                     forceCopy: containsTempFiles,
                     destinationFolderPath: ViewModel.CurrentFolderPath,
                     sourcePathsOverride: stackDropSourcePaths,
-                    probeBudget: PathOriginClassifier.DefaultDropProbeBudget);
+                    precomputedSourcePolicy: dropPolicy.SourcePolicy,
+                    precomputedSameVolume: dropPolicy.SameVolume);
                 DataPackageOperation accepted =
                     ToDataPackageOperation(resolvedIntent);
                 if (accepted == DataPackageOperation.None)

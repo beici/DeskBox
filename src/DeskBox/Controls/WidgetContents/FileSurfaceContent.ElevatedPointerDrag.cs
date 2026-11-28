@@ -15,6 +15,7 @@ using Microsoft.UI.Xaml.Media;
 using Windows.ApplicationModel.DataTransfer;
 using Windows.Storage;
 using Windows.System;
+using DeskBox.Platform;
 
 namespace DeskBox.Controls.WidgetContents;
 
@@ -81,6 +82,11 @@ public sealed partial class FileSurfaceContent
 
         public bool PointerDragRegistered { get; set; }
         public bool ResourcesReleased { get; set; }
+        public bool IsPreparing { get; set; }
+
+        public required CancellationTokenSource PreparationCancellation { get; init; }
+
+        public required Pointer CapturedPointer { get; init; }
 
         public required bool IsStackHeader { get; init; }
 
@@ -90,11 +96,21 @@ public sealed partial class FileSurfaceContent
 
         public required string? SourceStackKey { get; init; }
 
-        public required WidgetItem[] DraggedItems { get; init; }
+        public required WidgetItem[] DraggedItems { get; set; }
 
-        public WidgetItem[] DraggedDisplayUnits { get; init; } = [];
+        public WidgetItem[] DraggedDisplayUnits { get; set; } = [];
 
-        public required string[] SourcePaths { get; init; }
+        public required string[] SourcePaths { get; set; }
+
+        public string[] SourceDirectories { get; set; } = [];
+
+        public DesktopOutboundDropCoordinator.SourcePolicyProbeSnapshot? SourcePolicy { get; set; }
+
+        public string? SameVolumeProbeDestination { get; set; }
+
+        public Task<DesktopOutboundDropCoordinator.BoundedProbeExecutionResult<bool>>? SameVolumeProbeTask { get; set; }
+
+        public bool? SameVolumeProbeValue { get; set; }
 
         public required UIElement CaptureHost { get; init; }
 
@@ -154,6 +170,123 @@ public sealed partial class FileSurfaceContent
     private int _activeAsyncOutboundCommits;
     private ElevatedItemDragGhostWindow? _elevatedDragGhostWindow;
     private DispatcherTimer? _elevatedDragWatchTimer;
+
+    private static SourceOriginSnapshot ConservativeElevatedSourceOrigin => new(
+        InboundSourceProtectionKind.ExternalRemovableOrNetwork,
+        HasMoveProtectedRoot: true,
+        HasUnhydratedCloudPlaceholder: false,
+        HasApplicationCacheSource: false,
+        HasTransientTempOrMsixCacheSource: false);
+
+    private static DesktopOutboundDropCoordinator.SourcePolicyProbeSnapshot
+        ConservativeElevatedSourcePolicy => new(
+            ConservativeElevatedSourceOrigin,
+            IsProtectedCopyOnly: true);
+
+    private DesktopOutboundDropCoordinator.SourcePolicyProbeSnapshot
+        GetElevatedSourcePolicy(ElevatedPointerDragSession session)
+    {
+        return session.SourcePolicy ?? ConservativeElevatedSourcePolicy;
+    }
+
+    private async Task<DesktopOutboundDropCoordinator.SourcePolicyProbeSnapshot>
+        EnsureElevatedSourcePolicyAsync(ElevatedPointerDragSession session)
+    {
+        if (session.SourcePolicy is { } sourcePolicy)
+        {
+            return sourcePolicy;
+        }
+
+        try
+        {
+            DesktopOutboundDropCoordinator.BoundedProbeExecutionResult<
+                DesktopOutboundDropCoordinator.SourcePolicyProbeSnapshot> result =
+                await DesktopOutboundDropCoordinator.ProbeSourcePolicyAsync(
+                    session.SourcePaths,
+                    timeoutMs: 650,
+                    probeName: "elevated-source-policy");
+            session.SourcePolicy = result.Status ==
+                    DesktopOutboundDropCoordinator.BoundedPathProbeStatus.Completed &&
+                result.Value is { } value
+                    ? value
+                    : ConservativeElevatedSourcePolicy;
+        }
+        catch
+        {
+            session.SourcePolicy = ConservativeElevatedSourcePolicy;
+        }
+
+        return session.SourcePolicy ?? ConservativeElevatedSourcePolicy;
+    }
+
+    private static bool TryGetElevatedSameVolumeForHover(
+        ElevatedPointerDragSession session,
+        IReadOnlyList<string> sourcePaths,
+        string destinationPath)
+    {
+        if (session.SameVolumeProbeTask is { IsCompleted: true } completedTask)
+        {
+            try
+            {
+                DesktopOutboundDropCoordinator.BoundedProbeExecutionResult<bool> result =
+                    completedTask.GetAwaiter().GetResult();
+                session.SameVolumeProbeValue = result.Status ==
+                        DesktopOutboundDropCoordinator.BoundedPathProbeStatus.Completed &&
+                    result.Value is true;
+            }
+            catch
+            {
+                session.SameVolumeProbeValue = false;
+            }
+
+            session.SameVolumeProbeTask = null;
+        }
+
+        if (!string.Equals(
+                session.SameVolumeProbeDestination,
+                destinationPath,
+                StringComparison.OrdinalIgnoreCase))
+        {
+            if (session.SameVolumeProbeTask is not null)
+            {
+                return false;
+            }
+
+            session.SameVolumeProbeDestination = destinationPath;
+            session.SameVolumeProbeValue = null;
+        }
+
+        if (session.SameVolumeProbeValue is { } cached)
+        {
+            return cached;
+        }
+
+        if (session.SameVolumeProbeTask is null)
+        {
+            session.SameVolumeProbeTask = DesktopOutboundDropCoordinator.ProbeSameVolumeAsync(
+                sourcePaths,
+                destinationPath,
+                timeoutMs: 650,
+                probeName: "elevated-hover-volume");
+        }
+
+        return false;
+    }
+
+    private static async Task<bool> ProbeElevatedSameVolumeForCommitAsync(
+        IReadOnlyList<string> sourcePaths,
+        string destinationPath)
+    {
+        DesktopOutboundDropCoordinator.BoundedProbeExecutionResult<bool> result =
+            await DesktopOutboundDropCoordinator.ProbeSameVolumeAsync(
+                sourcePaths,
+                destinationPath,
+                timeoutMs: 1500,
+                probeName: "elevated-commit-volume");
+        return result.Status ==
+                DesktopOutboundDropCoordinator.BoundedPathProbeStatus.Completed &&
+            result.Value is true;
+    }
 
     internal static bool ShouldCrossElevatedDragThreshold(
         Windows.Foundation.Point start,
@@ -460,7 +593,7 @@ public sealed partial class FileSurfaceContent
 
             if (Win32Helper.IsAsyncKeyPressed(VirtualKey.Escape))
             {
-                CancelElevatedPointerDrag();
+                CancelElevatedPointerDrag(e.Pointer);
                 e.Handled = true;
                 return true;
             }
@@ -527,7 +660,7 @@ public sealed partial class FileSurfaceContent
 
         if (Win32Helper.IsAsyncKeyPressed(VirtualKey.Escape))
         {
-            CancelElevatedPointerDrag();
+            CancelElevatedPointerDrag(e.Pointer);
             e.Handled = true;
             return true;
         }
@@ -626,9 +759,6 @@ public sealed partial class FileSurfaceContent
                 .Where(item =>
                     item is not WidgetStackItem &&
                     !string.IsNullOrWhiteSpace(item.Path) &&
-                    (DesktopOutboundDropCoordinator.IsFastNetworkCandidatePath(item.Path) ||
-                     File.Exists(item.Path) ||
-                     Directory.Exists(item.Path)) &&
                     seenStackPaths.Add(Path.GetFullPath(item.Path)))
                 .ToArray();
             sourcePaths = draggedItems
@@ -674,9 +804,6 @@ public sealed partial class FileSurfaceContent
             draggedItems = expandedCandidates
                 .Where(item =>
                     !string.IsNullOrWhiteSpace(item.Path) &&
-                    (DesktopOutboundDropCoordinator.IsFastNetworkCandidatePath(item.Path) ||
-                     File.Exists(item.Path) ||
-                     Directory.Exists(item.Path)) &&
                     seenDraggedPaths.Add(Path.GetFullPath(item.Path)))
                 .ToArray();
             if (draggedItems.Length == 0 ||
@@ -772,22 +899,6 @@ public sealed partial class FileSurfaceContent
 
         _pendingPointerDragItems = [];
         App.Current?.WidgetManager?.BeginWidgetInteraction("elevated-pointer-drag");
-        if (sourcePaths.Length > 0)
-        {
-            ActiveDeskBoxDragRegistry.Begin(
-                sessionId,
-                WidgetId,
-                sourcePaths,
-                candidate.FromStackPopover);
-            bool isProtectedCopyOnly = FileItemDragPackage.IsProtectedCopyOnlySource(sourcePaths);
-            DataPackageOperation allowedOperations = isProtectedCopyOnly
-                ? DataPackageOperation.Copy
-                : DataPackageOperation.Copy |
-                  DataPackageOperation.Move |
-                  DataPackageOperation.Link;
-            ArmOutboundModifierTipWatch(allowedOperations);
-        }
-
         ActiveDeskBoxDragRegistry.BeginPointerDragSession();
         _elevatedDragSession = new ElevatedPointerDragSession
         {
@@ -803,6 +914,9 @@ public sealed partial class FileSurfaceContent
             DraggedItems = draggedItems,
             DraggedDisplayUnits = draggedDisplayUnits,
             SourcePaths = sourcePaths,
+            IsPreparing = sourcePaths.Length > 0,
+            PreparationCancellation = new CancellationTokenSource(),
+            CapturedPointer = pointer,
             CaptureHost = candidate.CaptureHost,
             HostWindowRootAnchor = Root.XamlRoot?.Content as FrameworkElement is { } hostRoot
                 ? new WeakReference<FrameworkElement>(hostRoot)
@@ -827,7 +941,98 @@ public sealed partial class FileSurfaceContent
             $"session={FormatDragSessionId(sessionId)} " +
             $"kind={(effectiveIsStackHeader ? "stack" : "file")} " +
             $"popover={candidate.FromStackPopover} paths={sourcePaths.Length}");
+
+        if (sourcePaths.Length == 0)
+        {
+            _elevatedDragSession.SourcePolicy = new SourcePolicyProbeSnapshot(
+                SourceOriginSnapshot.Empty,
+                IsProtectedCopyOnly: false);
+            _elevatedDragSession.IsPreparing = false;
+        }
+        else
+        {
+            _ = PrepareElevatedPointerDragSessionAsync(_elevatedDragSession);
+        }
+
         return true;
+    }
+
+    private async Task PrepareElevatedPointerDragSessionAsync(
+        ElevatedPointerDragSession session)
+    {
+        try
+        {
+            DesktopOutboundDropCoordinator.ElevatedSourcePreparationResult preparation =
+                await DesktopOutboundDropCoordinator.PrepareElevatedSourcesAsync(
+                    session.SourcePaths,
+                    timeoutMs: 650,
+                    probeName: "elevated-pointer-source-preparation",
+                    cancellationToken: session.PreparationCancellation.Token);
+            if (!ReferenceEquals(_elevatedDragSession, session) || session.ResourcesReleased)
+            {
+                return;
+            }
+
+            if (preparation.Status != DesktopOutboundDropCoordinator.BoundedPathProbeStatus.Completed ||
+                preparation.SourcePolicy is not { } sourcePolicy ||
+                preparation.ExistingPaths.Length == 0)
+            {
+                App.Log(
+                    $"[DragProtocol] stage=ElevatedPointerDragCancelled widget={WidgetId} " +
+                    $"reason=source-probe-{preparation.Status.ToString().ToLowerInvariant()} " +
+                    $"paths={session.SourcePaths.Length}");
+                CancelElevatedPointerDrag();
+                return;
+            }
+
+            session.SourcePaths = preparation.ExistingPaths;
+            session.SourceDirectories = preparation.ExistingDirectories;
+            session.SourcePolicy = sourcePolicy;
+            var existingPathSet = new HashSet<string>(
+                session.SourcePaths,
+                StringComparer.OrdinalIgnoreCase);
+            session.DraggedItems = session.DraggedItems
+                .Where(item => existingPathSet.Contains(Path.GetFullPath(item.Path)))
+                .ToArray();
+            session.DraggedDisplayUnits = session.DraggedDisplayUnits
+                .Where(item => item is WidgetStackItem stack
+                    ? stack.Members.Any(member =>
+                        !string.IsNullOrWhiteSpace(member.Path) &&
+                        existingPathSet.Contains(Path.GetFullPath(member.Path)))
+                    : !string.IsNullOrWhiteSpace(item.Path) &&
+                      existingPathSet.Contains(Path.GetFullPath(item.Path)))
+                .ToArray();
+
+            ActiveDeskBoxDragRegistry.Begin(
+                session.SessionId,
+                WidgetId,
+                session.SourcePaths,
+                session.FromStackPopover,
+                sourceStackKey: session.SourceStackKey,
+                stackReorderKey: session.StackReorderKey);
+            ArmOutboundModifierTipWatch(sourcePolicy.IsProtectedCopyOnly
+                ? DataPackageOperation.Copy
+                : DataPackageOperation.Copy |
+                  DataPackageOperation.Move |
+                  DataPackageOperation.Link);
+            session.IsPreparing = false;
+            UpdateActiveElevatedPointerDragFromCursor();
+        }
+        catch (OperationCanceledException)
+        {
+            if (ReferenceEquals(_elevatedDragSession, session) && !session.ResourcesReleased)
+            {
+                CancelElevatedPointerDrag();
+            }
+        }
+        catch (Exception ex)
+        {
+            App.Log($"[DragProtocol] elevated pointer source preparation failed: {ex}");
+            if (ReferenceEquals(_elevatedDragSession, session) && !session.ResourcesReleased)
+            {
+                CancelElevatedPointerDrag();
+            }
+        }
     }
 
     private ElevatedItemDragGhostWindow EnsureElevatedDragGhostWindow()
@@ -911,6 +1116,11 @@ public sealed partial class FileSurfaceContent
         else
         {
             session.MissingButtonTicks = 0;
+        }
+
+        if (session.IsPreparing)
+        {
+            return;
         }
 
         bool ctrl = Win32Helper.IsAsyncKeyPressed(VirtualKey.Control);
@@ -1093,6 +1303,16 @@ public sealed partial class FileSurfaceContent
         session.LastScreenY = cursor.Y;
         session.HasLastScreenPoint = true;
 
+        if (session.IsPreparing)
+        {
+            EnsureElevatedDragGhostWindow().UpdateTracking(
+                cursor.X,
+                cursor.Y,
+                string.Empty,
+                canDrop: false);
+            return;
+        }
+
         string caption = EvaluateElevatedPointerDragTarget(
             session,
             cursor.X,
@@ -1216,7 +1436,9 @@ public sealed partial class FileSurfaceContent
                 screenY,
                 session.SourcePaths,
                 _localizationService,
-                out canDrop);
+                out canDrop,
+                sourceOrigin: GetElevatedSourcePolicy(session).Origin,
+                sourceProtectedCopyOnly: GetElevatedSourcePolicy(session).IsProtectedCopyOnly);
             session.Route = canDrop
                 ? ElevatedDragTargetRoute.OtherWidgetWindow
                 : ElevatedDragTargetRoute.Blocked;
@@ -2047,21 +2269,31 @@ public sealed partial class FileSurfaceContent
         string destinationFolderPath,
         bool? controlDown = null,
         bool? shiftDown = null,
-        bool? altDown = null)
+        bool? altDown = null,
+        SourceOriginSnapshot? sourceOrigin = null,
+        bool? sourceProtectedCopyOnly = null,
+        bool? sameVolumeOverride = null)
     {
-        bool sameVolume = PathOriginClassifier.AreAllOnSameVolume(
-            sourcePaths,
-            destinationFolderPath,
-            TimeSpan.FromMilliseconds(80));
+        ElevatedPointerDragSession? session = _elevatedDragSession;
+        bool sameVolume = sameVolumeOverride ?? (session is not null
+            ? TryGetElevatedSameVolumeForHover(
+                session,
+                sourcePaths,
+                destinationFolderPath)
+            : false);
         string action = _settingsService.Settings.FileWidget.ManagedDropAction;
         bool followWindows = string.Equals(
             action,
             SettingsService.ManagedDropActionFollowWindows,
             StringComparison.Ordinal);
-        SourceOriginSnapshot origin = PathOriginClassifier.ClassifySources(
-            sourcePaths,
-            TimeSpan.FromMilliseconds(80));
-        bool canSourceMove = !DriveMediaInterop.IsProtectedDragOutSource(sourcePaths) &&
+        DesktopOutboundDropCoordinator.SourcePolicyProbeSnapshot policy =
+            session is not null && session.SourcePaths.SequenceEqual(
+                sourcePaths,
+                StringComparer.OrdinalIgnoreCase)
+                ? GetElevatedSourcePolicy(session)
+                : ConservativeElevatedSourcePolicy;
+        SourceOriginSnapshot origin = sourceOrigin ?? policy.Origin;
+        bool canSourceMove = !(sourceProtectedCopyOnly ?? policy.IsProtectedCopyOnly) &&
             !origin.IsMoveProtectedSystemOrSharedSource;
         uint allowedEffects = canSourceMove
             ? NativeDropEffectPolicy.Copy | NativeDropEffectPolicy.Move | NativeDropEffectPolicy.Link
@@ -2096,17 +2328,20 @@ public sealed partial class FileSurfaceContent
         bool shiftDown,
         bool altDown,
         IEnumerable<string>? sourcePaths = null,
-        bool isDesktopTarget = true)
+        bool isDesktopTarget = true,
+        SourceOriginSnapshot? sourceOrigin = null,
+        bool? sourceProtectedCopyOnly = null)
     {
         string[] materializedPaths = sourcePaths?
             .Where(static path => !string.IsNullOrWhiteSpace(path))
             .ToArray() ?? [];
-        SourceOriginSnapshot origin = materializedPaths.Length > 0
-            ? PathOriginClassifier.ClassifySources(materializedPaths, TimeSpan.FromMilliseconds(80))
-            : SourceOriginSnapshot.Empty;
-        bool protectedCopyOnly =
-            DriveMediaInterop.IsProtectedDragOutSource(materializedPaths) ||
-            origin.IsMoveProtectedSystemOrSharedSource;
+        // This resolver is called from the pointer-driven hover path. Unknown
+        // origins must remain conservative instead of probing the filesystem here.
+        SourceOriginSnapshot origin = sourceOrigin ?? (materializedPaths.Length > 0
+            ? ConservativeElevatedSourceOrigin
+            : SourceOriginSnapshot.Empty);
+        bool protectedCopyOnly = sourceProtectedCopyOnly ??
+            (materializedPaths.Length > 0 || origin.IsMoveProtectedSystemOrSharedSource);
         bool configuredMove = string.Equals(
             managedDragOutAction,
             SettingsService.ManagedDragOutActionMove,
@@ -2215,7 +2450,7 @@ public sealed partial class FileSurfaceContent
         }
     }
 
-    private void CancelElevatedPointerDrag()
+    private void CancelElevatedPointerDrag(Pointer? pointer = null)
     {
         _elevatedDragCandidate = null;
         if (_elevatedDragSession is not { } session)
@@ -2239,7 +2474,7 @@ public sealed partial class FileSurfaceContent
             HideStackPopoverForReuse(restoreOwnerForeground: false);
         }
 
-        ReleaseElevatedSessionResources(session, releasePointer: null);
+        ReleaseElevatedSessionResources(session, releasePointer: pointer);
         DesktopToastHudService.Shared.HideIfMatchingHint("drag-out-modifier-tip");
 
         App.Log(
@@ -2264,6 +2499,12 @@ public sealed partial class FileSurfaceContent
     {
         if (_elevatedDragSession is not { } session)
         {
+            return;
+        }
+
+        if (session.IsPreparing)
+        {
+            CancelElevatedPointerDrag(pointer);
             return;
         }
 
@@ -2790,6 +3031,13 @@ public sealed partial class FileSurfaceContent
             return;
         }
 
+        if (!await PrepareElevatedSessionSourcePathsAsync(session))
+        {
+            return;
+        }
+
+        _ = await EnsureElevatedSourcePolicyAsync(session);
+
         switch (route)
         {
             case ElevatedDragTargetRoute.SameSurfaceShortcutLaunch:
@@ -2806,10 +3054,10 @@ public sealed partial class FileSurfaceContent
                         _settingsService.Settings.FileWidget.DefaultManagedStorageRootPath);
                     bool canOfferFolderChoices = !string.IsNullOrWhiteSpace(currentDestination) &&
                         !AreAllSourcesAlreadyInDestinationLexically(session.SourcePaths, currentDestination);
-                    SourceOriginSnapshot launchOrigin = PathOriginClassifier.ClassifySources(
-                        session.SourcePaths,
-                        PathOriginClassifier.DefaultDropProbeBudget);
-                    bool canSourceMove = !DriveMediaInterop.IsProtectedDragOutSource(session.SourcePaths) &&
+                    DesktopOutboundDropCoordinator.SourcePolicyProbeSnapshot launchPolicy =
+                        GetElevatedSourcePolicy(session);
+                    SourceOriginSnapshot launchOrigin = launchPolicy.Origin;
+                    bool canSourceMove = !launchPolicy.IsProtectedCopyOnly &&
                         !launchOrigin.IsMoveProtectedSystemOrSharedSource;
                     uint launchAllowedEffects = canSourceMove
                         ? NativeDropEffectPolicy.Copy | NativeDropEffectPolicy.Move | NativeDropEffectPolicy.Link
@@ -2879,10 +3127,10 @@ public sealed partial class FileSurfaceContent
                                 releaseX,
                                 releaseY,
                                 session.HostWindowRootAnchor);
-                        SourceOriginSnapshot folderOrigin = PathOriginClassifier.ClassifySources(
-                            session.SourcePaths,
-                            PathOriginClassifier.DefaultDropProbeBudget);
-                        bool canSourceMove = !DriveMediaInterop.IsProtectedDragOutSource(session.SourcePaths) &&
+                        DesktopOutboundDropCoordinator.SourcePolicyProbeSnapshot folderPolicy =
+                            GetElevatedSourcePolicy(session);
+                        SourceOriginSnapshot folderOrigin = folderPolicy.Origin;
+                        bool canSourceMove = !folderPolicy.IsProtectedCopyOnly &&
                             !folderOrigin.IsMoveProtectedSystemOrSharedSource;
                         uint folderAllowedEffects = canSourceMove
                             ? NativeDropEffectPolicy.Copy | NativeDropEffectPolicy.Move | NativeDropEffectPolicy.Link
@@ -2920,7 +3168,12 @@ public sealed partial class FileSurfaceContent
                             folderDestination,
                             session.LastCtrlDown,
                             session.LastShiftDown,
-                            session.LastAltDown);
+                            session.LastAltDown,
+                            sourceOrigin: GetElevatedSourcePolicy(session).Origin,
+                            sourceProtectedCopyOnly: GetElevatedSourcePolicy(session).IsProtectedCopyOnly,
+                            sameVolumeOverride: await ProbeElevatedSameVolumeForCommitAsync(
+                                session.SourcePaths,
+                                folderDestination));
                     }
 
                     if (intent != FileDropIntent.None)
@@ -3081,6 +3334,55 @@ public sealed partial class FileSurfaceContent
         }
     }
 
+    private async Task<bool> PrepareElevatedSessionSourcePathsAsync(
+        ElevatedPointerDragSession session)
+    {
+        DesktopOutboundDropCoordinator.ElevatedSourcePreparationResult preparation =
+            await DesktopOutboundDropCoordinator.PrepareElevatedSourcesAsync(
+                session.SourcePaths,
+                timeoutMs: 650,
+                probeName: "elevated-release-source-preparation",
+                cancellationToken: session.PreparationCancellation.Token);
+        if (preparation.Status != DesktopOutboundDropCoordinator.BoundedPathProbeStatus.Completed ||
+            preparation.SourcePolicy is not { } sourcePolicy ||
+            preparation.ExistingPaths.Length == 0)
+        {
+            App.Log(
+                $"[DragProtocol] stage=ElevatedPointerDragCancelled widget={WidgetId} " +
+                $"reason=source-probe-{preparation.Status.ToString().ToLowerInvariant()} " +
+                $"paths={session.SourcePaths.Length}");
+            return false;
+        }
+
+        session.SourcePaths = preparation.ExistingPaths;
+        session.SourceDirectories = preparation.ExistingDirectories;
+        session.SourcePolicy = sourcePolicy;
+        var existingPathSet = new HashSet<string>(
+            session.SourcePaths,
+            StringComparer.OrdinalIgnoreCase);
+        session.DraggedItems = session.DraggedItems
+            .Where(item => existingPathSet.Contains(Path.GetFullPath(item.Path)))
+            .ToArray();
+        session.DraggedDisplayUnits = session.DraggedDisplayUnits
+            .Where(item => item is WidgetStackItem stack
+                ? stack.Members.Any(member =>
+                    !string.IsNullOrWhiteSpace(member.Path) &&
+                    existingPathSet.Contains(Path.GetFullPath(member.Path)))
+                : !string.IsNullOrWhiteSpace(item.Path) &&
+                  existingPathSet.Contains(Path.GetFullPath(item.Path)))
+            .ToArray();
+
+        ActiveDeskBoxDragRegistry.End(session.SessionId);
+        ActiveDeskBoxDragRegistry.Begin(
+            session.SessionId,
+            WidgetId,
+            session.SourcePaths,
+            session.FromStackPopover,
+            sourceStackKey: session.SourceStackKey,
+            stackReorderKey: session.StackReorderKey);
+        return true;
+    }
+
     private (FrameworkElement Target, IntPtr WindowHandle, bool InStackPopover)
         ResolveRightButtonMenuPlacement(
             int screenX,
@@ -3125,14 +3427,25 @@ public sealed partial class FileSurfaceContent
             return;
         }
 
-        IReadOnlyList<string> missingPaths =
-            await ViewModel.GetConfirmedMissingPathsAsync(candidatePaths);
-        string[] stillMissing = missingPaths
-            .Where(path => !File.Exists(path) && !Directory.Exists(path))
-            .ToArray();
-        if (stillMissing.Length > 0)
+        DesktopOutboundDropCoordinator.BoundedMissingPathProbeResult probe =
+            await DesktopOutboundDropCoordinator.FindConfirmedMissingPathsAsync(
+                candidatePaths,
+                timeoutMs: 650,
+                probeName: "elevated-moved-out-reconciliation");
+        if (probe.Status != DesktopOutboundDropCoordinator.BoundedPathProbeStatus.Completed ||
+            probe.ContainsNetworkOrReparsePath)
         {
-            await ViewModel.HandleItemsMovedOutAsync(stillMissing);
+            App.LogVerbose(
+                $"[DragProtocol] Skipped elevated moved-out reconciliation " +
+                $"because source probe status={probe.Status} " +
+                $"networkOrReparse={probe.ContainsNetworkOrReparsePath} " +
+                $"paths={candidatePaths.Count}");
+            return;
+        }
+
+        if (probe.MissingPaths.Length > 0)
+        {
+            await ViewModel.HandleItemsMovedOutAsync(probe.MissingPaths);
             await ViewModel.RefreshFolderContentsAsync();
             UpdateEmptyState();
             if (fromStackPopover)
@@ -3155,12 +3468,13 @@ public sealed partial class FileSurfaceContent
         ElevatedPointerDragSession session,
         Pointer? releasePointer)
     {
-        if (session.PointerCaptured && releasePointer is not null)
+        if (session.PointerCaptured)
         {
             session.PointerCaptured = false;
             try
             {
-                session.CaptureHost.ReleasePointerCapture(releasePointer);
+                session.CaptureHost.ReleasePointerCapture(
+                    releasePointer ?? session.CapturedPointer);
             }
             catch
             {
@@ -3173,6 +3487,15 @@ public sealed partial class FileSurfaceContent
         }
 
         session.ResourcesReleased = true;
+        session.IsPreparing = false;
+        try
+        {
+            session.PreparationCancellation.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+        session.PreparationCancellation.Dispose();
         StopOutboundModifierTipWatch();
         ReleasePhysicalPointerDragLock(session);
 
@@ -3274,9 +3597,12 @@ public sealed partial class FileSurfaceContent
                     return T("Widget.DragCaption.CurrentWidget");
                 }
 
-                bool sameVolume = FileDropIntentPolicy.AreAllOnSameVolume(
-                    sourcePaths,
-                    destinationFolder);
+        DesktopOutboundDropCoordinator.SourcePolicyProbeSnapshot sourcePolicy =
+            GetElevatedSourcePolicy(session);
+        bool sameVolume = TryGetElevatedSameVolumeForHover(
+            session,
+            sourcePaths,
+            destinationFolder);
                 FileDropIntent intent = ResolveElevatedOutboundDropIntent(
                     _settingsService.Settings.FileWidget.ManagedDragOutAction,
                     sameVolume,
@@ -3284,7 +3610,9 @@ public sealed partial class FileSurfaceContent
                     Win32Helper.IsAsyncKeyPressed(VirtualKey.Shift),
                     Win32Helper.IsAsyncKeyPressed(VirtualKey.Menu),
                     sourcePaths,
-                    isDesktopTarget: target.Kind == ElevatedOutboundTargetKind.Desktop);
+            isDesktopTarget: target.Kind == ElevatedOutboundTargetKind.Desktop,
+            sourceOrigin: sourcePolicy.Origin,
+            sourceProtectedCopyOnly: sourcePolicy.IsProtectedCopyOnly);
                 if (intent == FileDropIntent.None)
                 {
                     return string.Empty;
@@ -3296,10 +3624,10 @@ public sealed partial class FileSurfaceContent
 
             case ElevatedOutboundTargetKind.RecycleBin:
             {
-                if (FileItemDragPackage.IsProtectedCopyOnlySource(sourcePaths) ||
-                    PathOriginClassifier.ClassifySources(
-                        sourcePaths,
-                        TimeSpan.FromMilliseconds(80)).HasAppExecutionAliasSource)
+                DesktopOutboundDropCoordinator.SourcePolicyProbeSnapshot sourcePolicy =
+                    GetElevatedSourcePolicy(session);
+                if (sourcePolicy.IsProtectedCopyOnly ||
+                    sourcePolicy.Origin.HasAppExecutionAliasSource)
                 {
                     return T("Widget.CannotMoveToFolder");
                 }
@@ -3448,31 +3776,7 @@ public sealed partial class FileSurfaceContent
         int screenX,
         int screenY)
     {
-        string[] candidatePaths = session.SourcePaths;
-        if (candidatePaths.Any(DesktopOutboundDropCoordinator.MightTouchNetworkPath))
-        {
-            DesktopOutboundDropCoordinator.BoundedSourcePathProbeResult probe =
-                await Task.Run(() => DesktopOutboundDropCoordinator.FilterExistingPathsWithBoundedNetworkProbe(
-                    candidatePaths,
-                    timeoutMs: 650));
-            if (probe.TimedOut)
-            {
-                DesktopToastHudService.Shared.HideIfMatchingHint("drag-out-modifier-tip");
-                return false;
-            }
-
-            candidatePaths = probe.ExistingPaths;
-        }
-        else
-        {
-            candidatePaths = candidatePaths
-                .Where(path =>
-                    !string.IsNullOrWhiteSpace(path) &&
-                    (File.Exists(path) || Directory.Exists(path)))
-                .ToArray();
-        }
-
-        string[] validPaths = candidatePaths
+        string[] validPaths = session.SourcePaths
             .Select(Path.GetFullPath)
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToArray();
@@ -3565,10 +3869,10 @@ public sealed partial class FileSurfaceContent
             return false;
         }
 
-        SourceOriginSnapshot origin = PathOriginClassifier.ClassifySources(
-            validPaths,
-            PathOriginClassifier.DefaultDropProbeBudget);
-        if (FileItemDragPackage.IsProtectedCopyOnlySource(validPaths) ||
+        DesktopOutboundDropCoordinator.SourcePolicyProbeSnapshot sourcePolicy =
+            GetElevatedSourcePolicy(session);
+        SourceOriginSnapshot origin = sourcePolicy.Origin;
+        if (sourcePolicy.IsProtectedCopyOnly ||
             origin.HasAppExecutionAliasSource ||
             origin.IsMoveProtectedSystemOrSharedSource)
         {
@@ -3620,9 +3924,9 @@ public sealed partial class FileSurfaceContent
     {
         string destinationFolder = target.DestinationFolderPath;
         bool destinationReachable = !string.IsNullOrWhiteSpace(destinationFolder) &&
-            (DesktopOutboundDropCoordinator.MightTouchNetworkPath(destinationFolder)
-                ? await DesktopOutboundDropCoordinator.IsDestinationDirectoryReachableAsync(destinationFolder, 800)
-                : Directory.Exists(destinationFolder));
+            await DesktopOutboundDropCoordinator.IsDestinationDirectoryReachableAsync(
+                destinationFolder,
+                800);
         if (!destinationReachable)
         {
             DesktopToastHudService.Shared.HideIfMatchingHint("drag-out-modifier-tip");
@@ -3648,10 +3952,15 @@ public sealed partial class FileSurfaceContent
             return false;
         }
 
-        if (IsUnsafeFolderDrop(validPaths, destinationFolder) ||
-            await Task.Run(() => FileService.IsUnsafeDirectoryTransfer(
+        DesktopOutboundDropCoordinator.BoundedProbeExecutionResult<bool> unsafeProbe =
+            await DesktopOutboundDropCoordinator.ProbeUnsafeDirectoryTransferAsync(
                 validPaths,
-                destinationFolder)))
+                destinationFolder,
+                timeoutMs: 1200,
+                probeName: "elevated-unsafe-destination");
+        if (IsUnsafeFolderDrop(validPaths, destinationFolder) ||
+            unsafeProbe.Status != DesktopOutboundDropCoordinator.BoundedPathProbeStatus.Completed ||
+            unsafeProbe.Value is true)
         {
             DesktopToastHudService.Shared.HideIfMatchingHint("drag-out-modifier-tip");
             ShowFeedback(new WidgetFeedbackRequest(
@@ -3672,9 +3981,11 @@ public sealed partial class FileSurfaceContent
 
         bool isDesktop = target.Kind == ElevatedOutboundTargetKind.Desktop ||
             IsUserDesktopFolder(destinationFolder);
-        bool sameVolume = FileDropIntentPolicy.AreAllOnSameVolume(
+        bool sameVolume = await ProbeElevatedSameVolumeForCommitAsync(
             validPaths,
             destinationFolder);
+        DesktopOutboundDropCoordinator.SourcePolicyProbeSnapshot sourcePolicy =
+            GetElevatedSourcePolicy(session);
         FileDropIntent intent;
         if (session.IsSecondaryButtonDrag)
         {
@@ -3683,12 +3994,10 @@ public sealed partial class FileSurfaceContent
                     screenX,
                     screenY,
                     session.HostWindowRootAnchor);
-            bool hasAppAlias = PathOriginClassifier
-                .ClassifySources(validPaths, PathOriginClassifier.DefaultDropProbeBudget)
-                .HasAppExecutionAliasSource;
+            bool hasAppAlias = sourcePolicy.Origin.HasAppExecutionAliasSource;
             bool isProtectedCopyOnly =
                 hasAppAlias ||
-                FileItemDragPackage.IsProtectedCopyOnlySource(validPaths);
+                sourcePolicy.IsProtectedCopyOnly;
             StackPopoverRightDropChoice rightChoice = await ShowRightButtonDropMenuAsync(
                 placementTarget,
                 placementHwnd,
@@ -3725,7 +4034,9 @@ public sealed partial class FileSurfaceContent
                 session.LastShiftDown,
                 session.LastAltDown,
                 validPaths,
-                isDesktopTarget: isDesktop);
+                isDesktopTarget: isDesktop,
+                sourceOrigin: sourcePolicy.Origin,
+                sourceProtectedCopyOnly: sourcePolicy.IsProtectedCopyOnly);
         }
 
         if (intent == FileDropIntent.None)
@@ -3744,13 +4055,17 @@ public sealed partial class FileSurfaceContent
                 string[] prospectiveShortcuts = validPaths
                     .Select(path => Path.Combine(
                         destinationFolder,
-                        GetShortcutDisplayName(path, Directory.Exists(path))))
+                        GetShortcutDisplayName(
+                            path,
+                            session.SourceDirectories.Contains(
+                                path,
+                                StringComparer.OrdinalIgnoreCase))))
                     .ToArray();
-                SuppressDesktopDragOutArrivals(prospectiveShortcuts);
+                await SuppressDesktopDragOutArrivalsAsync(prospectiveShortcuts);
             }
             else
             {
-                SuppressDesktopDragOutArrivals(validPaths);
+                await SuppressDesktopDragOutArrivalsAsync(validPaths);
             }
         }
 
@@ -3796,7 +4111,7 @@ public sealed partial class FileSurfaceContent
                         ActiveImportCancellationToken);
                 if (isDesktop && createdShortcuts.Count > 0)
                 {
-                    SuppressDesktopDragOutArrivals(createdShortcuts);
+                    await SuppressDesktopDragOutArrivalsAsync(createdShortcuts);
                 }
 
                 results.AddRange(createdShortcuts.Select(path =>
@@ -3835,7 +4150,7 @@ public sealed partial class FileSurfaceContent
                 .ToArray();
             if (isDesktop && createdDestinations.Length > 0)
             {
-                SuppressDesktopDragOutArrivals(createdDestinations);
+                await SuppressDesktopDragOutArrivalsAsync(createdDestinations);
             }
 
             if (target.Kind == ElevatedOutboundTargetKind.Desktop &&
@@ -3882,7 +4197,7 @@ public sealed partial class FileSurfaceContent
                         ? DataPackageOperation.Move
                         : DataPackageOperation.Copy;
                     DataPackageOperation elevatedAllowedOps =
-                        FileItemDragPackage.IsProtectedCopyOnlySource(validPaths)
+                        GetElevatedSourcePolicy(session).IsProtectedCopyOnly
                             ? DataPackageOperation.Copy
                             : DataPackageOperation.Copy |
                               DataPackageOperation.Move |
@@ -4035,7 +4350,7 @@ public sealed partial class FileSurfaceContent
             .ToArray();
         if (isDesktop && destinations.Length > 0)
         {
-            SuppressDesktopDragOutArrivals(destinations);
+            await SuppressDesktopDragOutArrivalsAsync(destinations);
         }
 
         if (!move)

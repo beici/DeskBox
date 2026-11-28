@@ -69,12 +69,9 @@ public sealed partial class SearchPopupWindow
         // out silently, never a text ghost of a deleted file.
         string[] draggedPaths = draggedItems
             .Select(result => result.DetailPath)
-            .Where(path =>
-                !string.IsNullOrWhiteSpace(path) &&
-                (DesktopOutboundDropCoordinator.IsFastNetworkCandidatePath(path) ||
-                 File.Exists(path) ||
-                 Directory.Exists(path)))
+            .Where(static path => !string.IsNullOrWhiteSpace(path))
             .Select(path => path!)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToArray();
         if (draggedPaths.Length == 0)
         {
@@ -136,7 +133,7 @@ public sealed partial class SearchPopupWindow
                 bool sourceMovedOut = dropResult == DataPackageOperation.None &&
                                       !releaseSnapshot.EscapePressed &&
                                       leftPopup &&
-                                      HasNonNetworkSourceDisappeared(draggedPaths);
+                                      await HasNonNetworkSourceDisappearedAsync(draggedPaths);
                 shouldSuppressDesktop = dropResult != DataPackageOperation.None ||
                                         droppedOnShellSurface;
                 shouldAutoHide = (dropResult != DataPackageOperation.None || sourceMovedOut) &&
@@ -163,7 +160,7 @@ public sealed partial class SearchPopupWindow
             _activeDragOutPaths = null;
         }
 
-        SuppressSearchDragOutDesktopArrivals(shouldSuppressDesktop, draggedPaths, "search-results");
+        await SuppressSearchDragOutDesktopArrivalsAsync(shouldSuppressDesktop, draggedPaths, "search-results");
         App.Log(
             $"[SearchDragOut] completed drop={dropResult} items={draggedPaths.Length}");
 
@@ -174,7 +171,25 @@ public sealed partial class SearchPopupWindow
         }
     }
 
-    private void ResultsRow_DragStarting(UIElement sender, DragStartingEventArgs args)
+    private async void ResultsRow_DragStarting(UIElement sender, DragStartingEventArgs args)
+    {
+        DragOperationDeferral deferral = args.GetDeferral();
+        try
+        {
+            await PrepareResultsRowDragAsync(args);
+        }
+        catch (Exception ex)
+        {
+            args.Cancel = true;
+            App.Log($"[SearchDragOut] file payload preparation failed: {ex}");
+        }
+        finally
+        {
+            deferral.Complete();
+        }
+    }
+
+    private async Task PrepareResultsRowDragAsync(DragStartingEventArgs args)
     {
         string[] paths = _activeDragOutPaths ?? [];
         if (paths.Length == 0 || IsCurrentProcessElevatedForDrag())
@@ -192,20 +207,24 @@ public sealed partial class SearchPopupWindow
         // deliberately skip the DeskBox origin stamps — receivers treat them
         // as plain external file transfers.
         var fileService = CurrentApp?.FileService;
-        bool prepared = FileItemDragPackage.TryPreparePaths(
+        (bool prepared, FileItemDragPackageResult result) = await FileItemDragPackage.TryPreparePathsAsync(
             args.Data,
             paths,
-            candidatePaths => fileService?.GetStorageItems(candidatePaths) ?? [],
+            candidatePaths => fileService is null
+                ? Task.FromResult<IReadOnlyList<IStorageItem>>(Array.Empty<IStorageItem>())
+                : fileService.GetStorageItemsAsync(candidatePaths),
             list => list.Count == 1
                 ? Path.GetFileName(list[0])
                 : list.Count.ToString(),
             "search",
-            out FileItemDragPackageResult result);
+            preferNativeShellDataObject: true,
+            allowPartialPaths: true);
         if (!prepared)
         {
             args.Cancel = true;
             return;
         }
+        _activeDragOutPaths = result.SourcePaths.ToArray();
 
         // DragUI setters are only legal before the drag starts; this handler
         // stays fully synchronous so that ordering is structural.
@@ -214,10 +233,8 @@ public sealed partial class SearchPopupWindow
         // Search results span arbitrary disk/USB/UNC paths rather than managed
         // file-box slots: default to Copy for ordinary paths (Shift still allows Move),
         // Copy-only for protected external/system sources, and Link for AppExecutionAlias stubs.
-        bool hasAppAlias = FileItemDragPackage.ContainsAppExecutionAliasSource(result.SourcePaths);
-        bool forceCopyOnly =
-            DriveMediaInterop.ContainsProtectedInboundCopySource(result.SourcePaths) ||
-            FileItemDragPackage.IsProtectedCopyOnlySource(result);
+        bool hasAppAlias = result.ContainsAppExecutionAlias;
+        bool forceCopyOnly = result.IsProtectedCopyOnly;
         if (hasAppAlias)
         {
             args.AllowedOperations = DataPackageOperation.Link;
@@ -239,14 +256,16 @@ public sealed partial class SearchPopupWindow
                 FileItemDragPackage.ResolveDragOutAllowedOperations(
                     SettingsService.ManagedDropActionCopy,
                     sourcePaths: result.SourcePaths,
-                    isProtectedCopyOnly: false,
-                    appExecLinkProbe: static _ => false);
+                    isProtectedCopyOnly: result.IsProtectedCopyOnly,
+                    appExecLinkProbe: static _ => false,
+                    isDefaultCopySpecialMedia: result.IsDefaultCopySpecialMedia);
             args.Data.RequestedOperation =
                 FileItemDragPackage.ResolveDragOutPreferredOperation(
                     SettingsService.ManagedDropActionCopy,
                     sourcePaths: result.SourcePaths,
-                    isProtectedCopyOnly: false,
-                    appExecLinkProbe: static _ => false);
+                    isProtectedCopyOnly: result.IsProtectedCopyOnly,
+                    appExecLinkProbe: static _ => false,
+                    isDefaultCopySpecialMedia: result.IsDefaultCopySpecialMedia);
         }
 
         args.DragUI.SetContentFromDataPackage();
@@ -265,14 +284,31 @@ public sealed partial class SearchPopupWindow
         try
         {
             await Task.Yield();
-            bool forceCopyOnly =
-                Platform.DriveMediaInterop.ContainsProtectedInboundCopySource(draggedPaths) ||
-                FileItemDragPackage.IsProtectedCopyOnlySource(draggedPaths);
+            DesktopOutboundDropCoordinator.BoundedProbeExecutionResult<
+                DesktopOutboundDropCoordinator.SourcePolicyProbeSnapshot> policyProbe =
+                await DesktopOutboundDropCoordinator.ProbeSourcePolicyAsync(
+                    draggedPaths,
+                    timeoutMs: 650,
+                    probeName: "search-elevated-source-policy");
+            DesktopOutboundDropCoordinator.SourcePolicyProbeSnapshot sourcePolicy =
+                policyProbe.Status == DesktopOutboundDropCoordinator.BoundedPathProbeStatus.Completed &&
+                policyProbe.Value is { } snapshot
+                    ? snapshot
+                    : new DesktopOutboundDropCoordinator.SourcePolicyProbeSnapshot(
+                        new SourceOriginSnapshot(
+                            InboundSourceProtectionKind.ExternalRemovableOrNetwork,
+                            HasMoveProtectedRoot: true,
+                            HasUnhydratedCloudPlaceholder: false,
+                            HasApplicationCacheSource: false,
+                            HasTransientTempOrMsixCacheSource: false),
+                        IsProtectedCopyOnly: true);
+            bool forceCopyOnly = sourcePolicy.IsProtectedCopyOnly;
             dropSucceeded = await ExecuteElevatedSearchOutboundDragAsync(
                 draggedPaths,
                 forceCopyOnly,
                 originTag: "search-results",
-                useSecondaryDragButton: candidate.IsRightButtonDrag);
+                useSecondaryDragButton: candidate.IsRightButtonDrag,
+                sourceOrigin: sourcePolicy.Origin);
             shouldAutoHide = dropSucceeded &&
                              !Win32Helper.IsAsyncKeyPressed(Windows.System.VirtualKey.Menu);
         }
@@ -327,10 +363,7 @@ public sealed partial class SearchPopupWindow
 
         string[] existingPaths = candidatePaths
             .Where(static path =>
-                !string.IsNullOrWhiteSpace(path) &&
-                (DesktopOutboundDropCoordinator.IsFastNetworkCandidatePath(path) ||
-                 File.Exists(path) ||
-                 Directory.Exists(path)))
+                !string.IsNullOrWhiteSpace(path))
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToArray();
         if (existingPaths.Length == 0)
@@ -415,7 +448,7 @@ public sealed partial class SearchPopupWindow
             _activeDragOutPaths = null;
         }
 
-        SuppressSearchDragOutDesktopArrivals(shouldSuppressDesktop, draggedPaths, originTag);
+        await SuppressSearchDragOutDesktopArrivalsAsync(shouldSuppressDesktop, draggedPaths, originTag);
         App.Log(
             $"[SearchDragOut] completed source={originTag} drop={dropResult} items={draggedPaths.Length}");
 
@@ -427,7 +460,25 @@ public sealed partial class SearchPopupWindow
         }
     }
 
-    private void RecommendedApp_DragStarting(UIElement sender, DragStartingEventArgs args)
+    private async void RecommendedApp_DragStarting(UIElement sender, DragStartingEventArgs args)
+    {
+        DragOperationDeferral deferral = args.GetDeferral();
+        try
+        {
+            await PrepareRecommendedAppDragAsync(args);
+        }
+        catch (Exception ex)
+        {
+            args.Cancel = true;
+            App.Log($"[SearchDragOut] recommended payload preparation failed: {ex}");
+        }
+        finally
+        {
+            deferral.Complete();
+        }
+    }
+
+    private async Task PrepareRecommendedAppDragAsync(DragStartingEventArgs args)
     {
         string[] paths = _activeDragOutPaths ?? [];
         if (paths.Length == 0 || IsCurrentProcessElevatedForDrag())
@@ -440,27 +491,31 @@ public sealed partial class SearchPopupWindow
         }
 
         var fileService = CurrentApp?.FileService;
-        bool prepared = FileItemDragPackage.TryPreparePaths(
+        (bool prepared, FileItemDragPackageResult result) = await FileItemDragPackage.TryPreparePathsAsync(
             args.Data,
             paths,
-            candidatePaths => fileService?.GetStorageItems(candidatePaths) ?? [],
+            candidatePaths => fileService is null
+                ? Task.FromResult<IReadOnlyList<IStorageItem>>(Array.Empty<IStorageItem>())
+                : fileService.GetStorageItemsAsync(candidatePaths),
             list => list.Count == 1
                 ? Path.GetFileNameWithoutExtension(list[0])
                 : list.Count.ToString(),
             "search-recommend",
-            out FileItemDragPackageResult result);
+            preferNativeShellDataObject: true,
+            allowPartialPaths: true);
         if (!prepared)
         {
             args.Cancel = true;
             return;
         }
+        _activeDragOutPaths = result.SourcePaths.ToArray();
 
         // Launcher shortcuts always advertise Copy so dropping into a widget or
         // onto Desktop copies/references the shortcut instead of moving it out
         // of Start Menu or another widget; AppExecutionAlias stubs use Link.
         _hasEnteredPlatformDragLoop = true;
         BeginSearchOutboundVisualRefreshSession();
-        if (FileItemDragPackage.ContainsAppExecutionAliasSource(result.SourcePaths))
+        if (result.ContainsAppExecutionAlias)
         {
             args.AllowedOperations = DataPackageOperation.Link;
             args.Data.RequestedOperation = DataPackageOperation.Link;
@@ -483,17 +538,17 @@ public sealed partial class SearchPopupWindow
     // Explorer performed the transfer (including async shell drops that return
     // DROPEFFECT_NONE upfront); register the expected Desktop arrival names so
     // desktop auto-organization does not immediately absorb them.
-    private void SuppressSearchDragOutDesktopArrivals(
+    private Task SuppressSearchDragOutDesktopArrivalsAsync(
         bool shouldSuppressDesktop,
         string[] draggedPaths,
         string originTag)
     {
         if (!shouldSuppressDesktop || draggedPaths.Length == 0)
         {
-            return;
+            return Task.CompletedTask;
         }
 
-        DesktopOutboundDropCoordinator.SuppressDesktopArrivals(
+        return DesktopOutboundDropCoordinator.SuppressDesktopArrivalsAsync(
             _settingsService,
             CurrentApp?.OrganizerService,
             draggedPaths,
@@ -507,23 +562,38 @@ public sealed partial class SearchPopupWindow
         (cursor.X < rect.Left || cursor.X >= rect.Right ||
          cursor.Y < rect.Top || cursor.Y >= rect.Bottom);
 
-    private static bool HasNonNetworkSourceDisappeared(IReadOnlyList<string> draggedPaths)
+    private static async Task<bool> HasNonNetworkSourceDisappearedAsync(
+        IReadOnlyList<string> draggedPaths)
     {
-        foreach (string path in draggedPaths)
-        {
-            if (string.IsNullOrWhiteSpace(path) ||
-                DesktopOutboundDropCoordinator.IsFastNetworkCandidatePath(path))
-            {
-                continue;
-            }
+        string[] pathSnapshot = draggedPaths.ToArray();
+        DesktopOutboundDropCoordinator.BoundedProbeExecutionResult<bool> result =
+            await DesktopOutboundDropCoordinator.RunBoundedStaOperationAsync(
+                () =>
+                {
+                    foreach (string path in pathSnapshot)
+                    {
+                        if (string.IsNullOrWhiteSpace(path))
+                        {
+                            continue;
+                        }
 
-            if (!File.Exists(path) && !Directory.Exists(path))
-            {
-                return true;
-            }
-        }
+                        bool mayReachNetwork =
+                            DesktopOutboundDropCoordinator.IsFastNetworkCandidatePath(path) ||
+                            FileService.IsNetworkVolumePath(path) ||
+                            DesktopOutboundDropCoordinator.HasReparsePointComponent(path);
+                        if (!mayReachNetwork && !File.Exists(path) && !Directory.Exists(path))
+                        {
+                            return true;
+                        }
+                    }
 
-        return false;
+                    return false;
+                },
+                timeoutMs: 650,
+                "search-post-drag-source-existence").ConfigureAwait(false);
+
+        return result.Status == DesktopOutboundDropCoordinator.BoundedPathProbeStatus.Completed &&
+               result.Value is true;
     }
 
     private async Task RunRecommendedDragOutAsync(
@@ -575,18 +645,20 @@ public sealed partial class SearchPopupWindow
         string[] draggedPaths,
         bool forceCopyOnly,
         string originTag,
-        bool useSecondaryDragButton = false)
+        bool useSecondaryDragButton = false,
+        SourceOriginSnapshot? sourceOrigin = null)
     {
         if (draggedPaths.Any(DesktopOutboundDropCoordinator.MightTouchNetworkPath))
         {
             DesktopOutboundDropCoordinator.BoundedSourcePathProbeResult probe =
-                await Task.Run(() => DesktopOutboundDropCoordinator.FilterExistingPathsWithBoundedNetworkProbe(
+                await DesktopOutboundDropCoordinator.FilterExistingPathsWithBoundedNetworkProbeAsync(
                     draggedPaths,
-                    timeoutMs: 650));
-            if (probe.TimedOut || probe.ExistingPaths.Length == 0)
+                    timeoutMs: 650);
+            if (probe.Status != DesktopOutboundDropCoordinator.BoundedPathProbeStatus.Completed ||
+                probe.ExistingPaths.Length == 0)
             {
                 App.Log(
-                    $"[SearchDragOut] canceled elevated drag reason={(probe.TimedOut ? "network-source-timeout" : "no-existing-paths")} " +
+                    $"[SearchDragOut] canceled elevated drag reason={(probe.Status != DesktopOutboundDropCoordinator.BoundedPathProbeStatus.Completed ? probe.Status.ToString() : "no-existing-paths")} " +
                     $"items={draggedPaths.Length}");
                 return false;
             }
@@ -594,7 +666,7 @@ public sealed partial class SearchPopupWindow
             draggedPaths = probe.ExistingPaths;
         }
 
-        bool hasAppAlias = FileItemDragPackage.ContainsAppExecutionAliasSource(draggedPaths);
+        bool hasAppAlias = sourceOrigin?.HasAppExecutionAliasSource == true;
         _hasEnteredPlatformDragLoop = true;
 
         if (!forceCopyOnly && !hasAppAlias && !useSecondaryDragButton)
@@ -617,7 +689,8 @@ public sealed partial class SearchPopupWindow
                 forceCopyOnly,
                 originTag,
                 useSecondaryDragButton,
-                hasAppAlias);
+                hasAppAlias,
+                sourceOrigin);
         }
         finally
         {
@@ -750,7 +823,8 @@ public sealed partial class SearchPopupWindow
         bool forceCopyOnly,
         string originTag,
         bool useSecondaryDragButton = false,
-        bool hasAppAlias = false)
+        bool hasAppAlias = false,
+        SourceOriginSnapshot? sourceOrigin = null)
     {
         var app = CurrentApp;
         using var ghost = new ElevatedItemDragGhostWindow();
@@ -872,7 +946,9 @@ public sealed partial class SearchPopupWindow
                         draggedPaths,
                         _localizationService,
                         out bool canDrop,
-                        forceCopyUnlessExplicit: true);
+                        forceCopyUnlessExplicit: true,
+                        sourceOrigin: sourceOrigin,
+                        sourceProtectedCopyOnly: forceCopyOnly);
                     ghost.UpdateTracking(cursor.X, cursor.Y, caption, canDrop);
                     await Task.Delay(16);
                     continue;
@@ -1000,9 +1076,12 @@ public sealed partial class SearchPopupWindow
                     return false;
                 }
 
-                Platform.SourceOriginSnapshot origin = Platform.PathOriginClassifier.ClassifySources(
-                    draggedPaths,
-                    Platform.PathOriginClassifier.DefaultDropProbeBudget);
+                SourceOriginSnapshot origin = sourceOrigin ?? new SourceOriginSnapshot(
+                    InboundSourceProtectionKind.ExternalRemovableOrNetwork,
+                    HasMoveProtectedRoot: true,
+                    HasUnhydratedCloudPlaceholder: false,
+                    HasApplicationCacheSource: false,
+                    HasTransientTempOrMsixCacheSource: false);
                 if (origin.HasAppExecutionAliasSource ||
                     origin.IsMoveProtectedSystemOrSharedSource)
                 {
@@ -1050,18 +1129,21 @@ public sealed partial class SearchPopupWindow
                     return false;
                 }
 
-                bool mightTouchNetwork =
-                    DesktopOutboundDropCoordinator.MightTouchNetworkPath(destinationFolder) ||
-                    draggedPaths.Any(DesktopOutboundDropCoordinator.MightTouchNetworkPath);
-                bool destinationExists = mightTouchNetwork
-                    ? await DesktopOutboundDropCoordinator.IsDestinationDirectoryReachableAsync(
+                bool destinationExists =
+                    await DesktopOutboundDropCoordinator.IsDestinationDirectoryReachableAsync(
                         destinationFolder,
-                        800)
-                    : Directory.Exists(destinationFolder);
+                        800);
 
+                DesktopOutboundDropCoordinator.BoundedProbeExecutionResult<bool> unsafeProbe =
+                    await DesktopOutboundDropCoordinator.ProbeUnsafeDirectoryTransferAsync(
+                        draggedPaths,
+                        destinationFolder,
+                        timeoutMs: 1200,
+                        probeName: "search-elevated-unsafe-destination");
                 if (!destinationExists ||
                     Services.DragDrop.StoreVirtualizedPathPolicy.IsWriteBlockedDestination(destinationFolder) ||
-                    await Task.Run(() => Services.FileService.IsUnsafeDirectoryTransfer(draggedPaths, destinationFolder)))
+                    unsafeProbe.Status != DesktopOutboundDropCoordinator.BoundedPathProbeStatus.Completed ||
+                    unsafeProbe.Value is true)
                 {
                     return false;
                 }
@@ -1104,7 +1186,7 @@ public sealed partial class SearchPopupWindow
                             CancellationToken.None);
                     if (isDesktopTarget && createdShortcuts.Count > 0)
                     {
-                        DesktopOutboundDropCoordinator.SuppressDesktopArrivals(
+                        await DesktopOutboundDropCoordinator.SuppressDesktopArrivalsAsync(
                             _settingsService,
                             app?.OrganizerService,
                             createdShortcuts,
@@ -1127,7 +1209,7 @@ public sealed partial class SearchPopupWindow
                     : lastShiftHeld && !lastCtrlHeld && !forceCopyOnly;
                 if (isDesktopTarget)
                 {
-                    DesktopOutboundDropCoordinator.SuppressDesktopArrivals(
+                    await DesktopOutboundDropCoordinator.SuppressDesktopArrivalsAsync(
                         _settingsService,
                         app?.OrganizerService,
                         draggedPaths,
@@ -1155,7 +1237,7 @@ public sealed partial class SearchPopupWindow
                     .ToArray();
                 if (isDesktopTarget && createdDestinations.Length > 0)
                 {
-                    DesktopOutboundDropCoordinator.SuppressDesktopArrivals(
+                    await DesktopOutboundDropCoordinator.SuppressDesktopArrivalsAsync(
                         _settingsService,
                         app.OrganizerService,
                         createdDestinations,

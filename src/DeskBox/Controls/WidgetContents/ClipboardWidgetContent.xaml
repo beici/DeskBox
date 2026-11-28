@@ -567,11 +567,10 @@
                 Padding="0"
                 AllowDrop="True"
                 Background="Transparent"
-                CanDragItems="True"
+                CanDragItems="False"
                 CanReorderItems="False"
                 ContainerContentChanging="ItemsList_ContainerContentChanging"
                 DragItemsCompleted="ItemsList_DragItemsCompleted"
-                DragItemsStarting="ItemsList_DragItemsStarting"
                 IsItemClickEnabled="False"
                 ItemsSource="{x:Bind ViewModel.VisibleItems, Mode=OneWay}"
                 KeyDown="ItemsList_KeyDown"
@@ -588,6 +587,7 @@
                         <Setter Property="HorizontalContentAlignment" Value="Stretch" />
                         <Setter Property="Background" Value="Transparent" />
                         <Setter Property="BorderThickness" Value="0" />
+                        <Setter Property="CanDrag" Value="True" />
                     </Style>
                 </ListView.ItemContainerStyle>
                 <ListView.ItemTemplate>

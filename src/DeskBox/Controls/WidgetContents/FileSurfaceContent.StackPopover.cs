@@ -4479,9 +4479,8 @@ public sealed partial class FileSurfaceContent
             TargetKindProbe = GetStackPopoverNativeDropTargetKind,
             LaunchTargetPathProbe = () => _stackPopoverNativeLaunchTarget?.Path,
             LaunchDropHandler = HandleStackPopoverNativeLaunchDrop,
-            SameVolumeProbe = paths => IsStackPopoverNativeDropOnSameVolume(
-                paths,
-                PathOriginClassifier.DefaultHoverProbeBudget),
+            SourceOriginProbe = GetStackPopoverNativeDropSourceOrigin,
+            SameVolumeProbe = paths => IsStackPopoverNativeDropOnSameVolume(paths),
             SameVolumeWithBudgetProbe = (paths, budget) => IsStackPopoverNativeDropOnSameVolume(paths, budget),
             HasMappedFolderProbe = HasStackPopoverMappedFolder,
             UndisplayablePathProbe = FileService.IsFilteredFromWidgetDisplay,
@@ -4561,7 +4560,63 @@ public sealed partial class FileSurfaceContent
         TimeSpan? probeBudget = null)
     {
         TimeSpan budget = probeBudget ?? PathOriginClassifier.DefaultHoverProbeBudget;
-        string destination = _stackPopoverNativeItemTarget is { } targetItem &&
+        string destination = ResolveStackPopoverNativeDropDestination();
+        if (string.IsNullOrWhiteSpace(destination))
+        {
+            return true;
+        }
+
+        // Keep the established explicit-budget resolution for the final Drop
+        // decision. Hover only reads completed policy snapshots.
+        if (budget > PathOriginClassifier.DefaultHoverProbeBudget)
+        {
+            return PathOriginClassifier.AreAllOnSameVolume(
+                paths,
+                destination,
+                budget);
+        }
+
+        // Native OLE may call this from every DragOver frame. Never probe the
+        // filesystem here: use a completed snapshot, or enqueue one bounded
+        // STA prewarm and conservatively advertise Copy until it is ready.
+        if (DesktopOutboundDropCoordinator.TryGetCachedDropOriginPolicy(
+                paths,
+                destination,
+                out DesktopOutboundDropCoordinator.DropOriginPolicySnapshot cached))
+        {
+            return cached.SameVolume;
+        }
+
+        DesktopOutboundDropCoordinator.RequestDropOriginPolicyPrewarm(
+            paths,
+            destination);
+        return false;
+    }
+
+    private SourceOriginSnapshot GetStackPopoverNativeDropSourceOrigin(
+        IReadOnlyList<string> paths)
+    {
+        string destination = ResolveStackPopoverNativeDropDestination();
+        if (DesktopOutboundDropCoordinator.TryGetCachedDropOriginPolicy(
+                paths,
+                destination,
+                out DesktopOutboundDropCoordinator.DropOriginPolicySnapshot cached))
+        {
+            return cached.SourcePolicy.Origin;
+        }
+
+        DesktopOutboundDropCoordinator.RequestDropOriginPolicyPrewarm(paths, destination);
+        return new SourceOriginSnapshot(
+            InboundSourceProtectionKind.ExternalRemovableOrNetwork,
+            HasMoveProtectedRoot: true,
+            HasUnhydratedCloudPlaceholder: false,
+            HasApplicationCacheSource: false,
+            HasTransientTempOrMsixCacheSource: false);
+    }
+
+    private string ResolveStackPopoverNativeDropDestination()
+    {
+        return _stackPopoverNativeItemTarget is { } targetItem &&
             ItemDropBehaviorPolicy.TryGetFolderDropDestinationPath(
                 targetItem,
                 out string folderDest)
@@ -4570,15 +4625,6 @@ public sealed partial class FileSurfaceContent
                     ViewModel.CurrentFolderPath,
                     ViewModel.MappedFolderPath,
                     _settingsService.Settings.FileWidget.DefaultManagedStorageRootPath);
-        if (string.IsNullOrWhiteSpace(destination))
-        {
-            return true;
-        }
-
-        return PathOriginClassifier.AreAllOnSameVolume(
-            paths,
-            destination,
-            budget);
     }
 
     private NativeDropDescriptionText? CreateStackPopoverNativeDropDescription(uint effect)
@@ -6073,14 +6119,42 @@ public sealed partial class FileSurfaceContent
                 dropAction,
                 SettingsService.ManagedDropActionMove,
                 StringComparison.Ordinal);
-        SourceOriginSnapshot origin = PathOriginClassifier.ClassifySources(
-            sourcePaths,
-            budget);
-        bool sameVolume = !string.IsNullOrWhiteSpace(destination) &&
-            PathOriginClassifier.AreAllOnSameVolume(
+        SourceOriginSnapshot origin;
+        bool sameVolume;
+        if (budget > PathOriginClassifier.DefaultHoverProbeBudget)
+        {
+            // Drop resolution retains its explicit deeper policy probe.
+            origin = PathOriginClassifier.ClassifySources(sourcePaths, budget);
+            sameVolume = !string.IsNullOrWhiteSpace(destination) &&
+                PathOriginClassifier.AreAllOnSameVolume(
+                    sourcePaths,
+                    destination,
+                    budget);
+        }
+        else if (DesktopOutboundDropCoordinator.TryGetCachedDropOriginPolicy(
+                     sourcePaths,
+                     destination,
+                     out DesktopOutboundDropCoordinator.DropOriginPolicySnapshot cached))
+        {
+            origin = cached.SourcePolicy.Origin;
+            sameVolume = cached.SameVolume;
+        }
+        else
+        {
+            // This path is used by elevated pointer hover. Never synchronously
+            // classify source or volume data; prewarm on the shared bounded STA
+            // and expose a copy-only intent until a complete snapshot is ready.
+            DesktopOutboundDropCoordinator.RequestDropOriginPolicyPrewarm(
                 sourcePaths,
-                destination,
-                budget);
+                destination);
+            origin = new SourceOriginSnapshot(
+                InboundSourceProtectionKind.ExternalRemovableOrNetwork,
+                HasMoveProtectedRoot: true,
+                HasUnhydratedCloudPlaceholder: false,
+                HasApplicationCacheSource: false,
+                HasTransientTempOrMsixCacheSource: false);
+            sameVolume = false;
+        }
         bool canSourceMove = !DriveMediaInterop.IsProtectedDragOutSource(sourcePaths) &&
             !origin.IsMoveProtectedSystemOrSharedSource;
         uint allowedEffects = canSourceMove
