@@ -72,6 +72,8 @@ public sealed class WidgetLayoutStore
 
     private readonly string _layoutPath;
     private int _loadedSchemaVersion = CurrentSchemaVersion;
+    private bool _initialPersistencePending;
+    private string? _pendingQuarantinePath;
 
     public WidgetLayoutStore(string? layoutPath = null)
     {
@@ -88,6 +90,8 @@ public sealed class WidgetLayoutStore
     /// </summary>
     public bool IsAuthoritative { get; private set; }
 
+    internal string FilePath => _layoutPath;
+
     /// <summary>
     /// False when the loaded file was stamped by a schema NEWER than this
     /// build understands. The typed slice round-trips only the fields it
@@ -99,6 +103,23 @@ public sealed class WidgetLayoutStore
 
     /// <summary>The schema version stamped on the loaded file, for diagnostics.</summary>
     internal int LoadedSchemaVersion => _loadedSchemaVersion;
+
+    /// <summary>
+    /// True when the layout data came from the legacy settings slice (or a
+    /// recoverable quarantine) but has not yet been committed as the durable
+    /// widget-layout owner. SettingsService completes that adoption inside the
+    /// settings/layout pair journal.
+    /// </summary>
+    internal bool RequiresInitialPersistence => _initialPersistencePending;
+
+    internal void MarkInitialPersistenceCommitted()
+    {
+        _loadedSchemaVersion = CurrentSchemaVersion;
+        _initialPersistencePending = false;
+        IsAuthoritative = true;
+        TryDeleteConsumedQuarantineFile(_pendingQuarantinePath);
+        _pendingQuarantinePath = null;
+    }
 
     /// <summary>
     /// Structural validation shared by every reader of widget-layout.json.
@@ -170,7 +191,8 @@ public sealed class WidgetLayoutStore
     /// </summary>
     public async Task<WidgetLayoutLoadResult> LoadAsync(
         WidgetLayoutSettingsSlice legacySeed,
-        bool allowRollbackQuarantineRecovery = false)
+        bool allowRollbackQuarantineRecovery = false,
+        bool deferInitialPersistence = false)
     {
         ArgumentNullException.ThrowIfNull(legacySeed);
 
@@ -204,7 +226,13 @@ public sealed class WidgetLayoutStore
                 WidgetLayoutSettingsSlice recoveredLayout = rollbackRecoveredDoc.Layout ?? new WidgetLayoutSettingsSlice();
                 _loadedSchemaVersion = rollbackRecoveredDoc.SchemaVersion;
                 bool normalized = NormalizeStructure(recoveredLayout);
-                IsAuthoritative = await TrySaveSeedAsync(recoveredLayout);
+                IsAuthoritative = deferInitialPersistence
+                    ? false
+                    : await TrySaveSeedAsync(recoveredLayout);
+                _initialPersistencePending = deferInitialPersistence;
+                _pendingQuarantinePath = deferInitialPersistence
+                    ? rollbackQuarantinePath
+                    : null;
                 if (IsAuthoritative)
                 {
                     TryDeleteConsumedQuarantineFile(rollbackQuarantinePath);
@@ -214,11 +242,15 @@ public sealed class WidgetLayoutStore
                 {
                     Data = recoveredLayout,
                     Authoritative = IsAuthoritative,
-                    NeedsPersist = normalized || rollbackRecoveredDoc.SchemaVersion < CurrentSchemaVersion
+                    NeedsPersist = deferInitialPersistence ||
+                                   normalized ||
+                                   rollbackRecoveredDoc.SchemaVersion < CurrentSchemaVersion
                 };
             }
 
             _loadedSchemaVersion = result.Value.SchemaVersion;
+            _initialPersistencePending = false;
+            _pendingQuarantinePath = null;
             IsAuthoritative = true;
             return new WidgetLayoutLoadResult
             {
@@ -239,6 +271,8 @@ public sealed class WidgetLayoutStore
             // forensic copy. Stay non-authoritative: the caller keeps routing
             // layout through the settings keys, and once the quarantine file
             // is removed the DefaultMissing path below adopts again.
+            _initialPersistencePending = false;
+            _pendingQuarantinePath = null;
             return new WidgetLayoutLoadResult
             {
                 Data = legacySeed,
@@ -260,7 +294,13 @@ public sealed class WidgetLayoutStore
             WidgetLayoutSettingsSlice recoveredLayout = recoveredDoc.Layout ?? new WidgetLayoutSettingsSlice();
             _loadedSchemaVersion = recoveredDoc.SchemaVersion;
             bool normalized = NormalizeStructure(recoveredLayout);
-            IsAuthoritative = await TrySaveSeedAsync(recoveredLayout);
+            IsAuthoritative = deferInitialPersistence
+                ? false
+                : await TrySaveSeedAsync(recoveredLayout);
+            _initialPersistencePending = deferInitialPersistence;
+            _pendingQuarantinePath = deferInitialPersistence
+                ? consumedQuarantinePath
+                : null;
             if (IsAuthoritative)
             {
                 TryDeleteConsumedQuarantineFile(consumedQuarantinePath);
@@ -270,17 +310,24 @@ public sealed class WidgetLayoutStore
             {
                 Data = recoveredLayout,
                 Authoritative = IsAuthoritative,
-                NeedsPersist = normalized || recoveredDoc.SchemaVersion < CurrentSchemaVersion
+                NeedsPersist = deferInitialPersistence ||
+                               normalized ||
+                               recoveredDoc.SchemaVersion < CurrentSchemaVersion
             };
         }
 
         // DefaultMissing: no layout file — adopt the (already migrated and
         // normalized) legacy slice as the initial document.
-        IsAuthoritative = await TrySaveSeedAsync(legacySeed);
+        IsAuthoritative = deferInitialPersistence
+            ? false
+            : await TrySaveSeedAsync(legacySeed);
+        _initialPersistencePending = deferInitialPersistence;
+        _pendingQuarantinePath = null;
         return new WidgetLayoutLoadResult
         {
             Data = legacySeed,
-            Authoritative = IsAuthoritative
+            Authoritative = IsAuthoritative,
+            NeedsPersist = deferInitialPersistence
         };
     }
 

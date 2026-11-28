@@ -487,6 +487,7 @@ public const int DefaultSearchMaxResults = 100;
     // written back over a document this build never saw: that turned a
     // momentary lock into a full profile reset.
     private bool _settingsProfileUnreadable;
+    private Exception? _settingsLayoutRecoveryFailure;
     private readonly object _lock = new();
 
     // The settings.json / widget-layout.json commit pair is protected by a
@@ -966,7 +967,18 @@ settings.FocusClickedWidgetOnRaise = false;
         _lastPersistedSettingsSha256 = null;
         try
         {
-            await MigrateLegacySettingsIfNeededAsync();
+            // Recover the cross-file transaction before migrations, loaders,
+            // quarantine, or backup promotion can observe an intermediate pair.
+            await FileWriteLock.WaitAsync();
+            try
+            {
+                await EnsureSettingsLayoutPairRecoveredAsync();
+                await MigrateLegacySettingsIfNeededAsync();
+            }
+            finally
+            {
+                FileWriteLock.Release();
+            }
 
             // R21-S8-01: read the raw schema version before the resilient loader
             // runs — a document it cannot deserialize is moved aside, so reading
@@ -1155,11 +1167,13 @@ settings.FocusClickedWidgetOnRaise = false;
             WidgetLayoutLoadResult layoutResult =
                 await Layout.LoadAsync(
                     _settings.WidgetLayout,
-                    allowRollbackQuarantineRecovery: loadedFromDisk && loadedSettingsSchemaVersion >= 16);
+                    allowRollbackQuarantineRecovery: loadedFromDisk && loadedSettingsSchemaVersion >= 16,
+                    deferInitialPersistence: true);
             lock (_lock)
             {
                 _settings.WidgetLayout.CopyFrom(layoutResult.Data);
-                _widgetLayoutMerged = layoutResult.Authoritative;
+                _widgetLayoutMerged = layoutResult.Authoritative ||
+                                      Layout.RequiresInitialPersistence;
                 if (layoutResult.Authoritative)
                 {
                     if (Layout.LoadedSchemaVersion > 0 && Layout.LoadedSchemaVersion < 2)
@@ -1218,6 +1232,15 @@ settings.FocusClickedWidgetOnRaise = false;
                 _lastPersistedSettingsSha256 = TryComputeFileSha256(_settingsPath);
             }
         }
+        catch (SettingsLayoutPairTransaction.RecoveryPendingException ex)
+        {
+            Volatile.Write(ref _settingsLayoutRecoveryFailure, ex);
+            _loadCompleted = false;
+            _settingsProfileUnreadable = true;
+            _lastPersistedSettingsSha256 = null;
+            App.Log($"[SettingsService] Settings/layout recovery is unresolved; startup remains fail-closed: {ex}");
+            throw;
+        }
         catch (Exception ex)
         {
             _lastPersistedSettingsSha256 = null;
@@ -1259,7 +1282,9 @@ settings.FocusClickedWidgetOnRaise = false;
                 // independently — re-adopt it so one corrupt file does not
                 // take the whole desktop down with it.
                 WidgetLayoutLoadResult layoutResult =
-                    await Layout.LoadAsync(_settings.WidgetLayout);
+                    await Layout.LoadAsync(
+                        _settings.WidgetLayout,
+                        deferInitialPersistence: true);
                 lock (_lock)
                 {
                     _settings.WidgetLayout.CopyFrom(layoutResult.Data);
@@ -1269,7 +1294,8 @@ settings.FocusClickedWidgetOnRaise = false;
                     // keeps organizer normalization suspended for the
                     // session — an untrusted list must not make
                     // rule-deletion decisions.
-                    _widgetLayoutMerged = layoutResult.Authoritative;
+                    _widgetLayoutMerged = layoutResult.Authoritative ||
+                                          Layout.RequiresInitialPersistence;
                 }
             }
             catch (Exception layoutEx) when (layoutEx is not OperationCanceledException)
@@ -1594,6 +1620,7 @@ settings.FocusClickedWidgetOnRaise = false;
         await FileWriteLock.WaitAsync();
         try
         {
+            await EnsureSettingsLayoutPairRecoveredAsync();
             // A settings file stamped by a NEWER schema than this build
             // understands is never overwritten — the typed slice cannot
             // represent its unknown fields, so any rewrite would silently
@@ -1685,6 +1712,11 @@ settings.FocusClickedWidgetOnRaise = false;
 
             return true;
         }
+        catch (SettingsLayoutPairTransaction.RecoveryPendingException ex)
+        {
+            Volatile.Write(ref _settingsLayoutRecoveryFailure, ex);
+            throw;
+        }
         catch (Exception ex)
         {
             var failure = new SettingsPersistenceFailure(
@@ -1708,6 +1740,22 @@ settings.FocusClickedWidgetOnRaise = false;
         finally
         {
             FileWriteLock.Release();
+        }
+    }
+
+    private async Task EnsureSettingsLayoutPairRecoveredAsync()
+    {
+        try
+        {
+            await SettingsLayoutPairTransaction.RecoverPendingAsync(DataDirectory).ConfigureAwait(false);
+            Volatile.Write(ref _settingsLayoutRecoveryFailure, null);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            Volatile.Write(ref _settingsLayoutRecoveryFailure, ex);
+            throw new SettingsLayoutPairTransaction.RecoveryPendingException(
+                "The settings/layout transaction journal could not be recovered; this service will not read or write the pair.",
+                ex);
         }
     }
 
@@ -2054,6 +2102,25 @@ settings.FocusClickedWidgetOnRaise = false;
     /// </summary>
     public async Task<bool> TryReloadFromDiskAsync(bool notifySubscribers = true)
     {
+        await FileWriteLock.WaitAsync();
+        try
+        {
+            await EnsureSettingsLayoutPairRecoveredAsync();
+            return await TryReloadFromDiskUnderLockAsync(notifySubscribers);
+        }
+        catch (SettingsLayoutPairTransaction.RecoveryPendingException ex)
+        {
+            Volatile.Write(ref _settingsLayoutRecoveryFailure, ex);
+            return false;
+        }
+        finally
+        {
+            FileWriteLock.Release();
+        }
+    }
+
+    private async Task<bool> TryReloadFromDiskUnderLockAsync(bool notifySubscribers)
+    {
         string json;
         try
         {
@@ -2125,128 +2192,229 @@ settings.FocusClickedWidgetOnRaise = false;
             {
                 owner._lastCommitIncludedLayout = false;
                 owner._lastCommitWroteSettingsFile = false;
-                // Layout first when the device store is authoritative: it owns the
-                // durable layout state, and a crash between the two commits still
-                // leaves a consistent pair (newer layout file plus an older
-                // settings file that no longer carries those keys anyway). A file
-                // stamped by a NEWER schema than this build understands is never
-                // overwritten — the typed slice cannot represent its unknown
-                // fields. That read-only stance must be honest: layout mutations
-                // made this session cannot persist anywhere, so the save reports
-                // failure (and keeps the settings keys) instead of a false
-                // success that silently discards the changes.
-                bool layoutSaved = true;
-                bool layoutCommitted = false;
-                string layoutFailureReason = "widget-layout.json commit failed";
-                if (owner.Layout.IsAuthoritative && owner._widgetLayoutMerged)
+                bool layoutAuthoritative = owner.Layout.IsAuthoritative;
+                bool layoutAdoptionPending = owner.Layout.RequiresInitialPersistence;
+                if (layoutAuthoritative && !owner._widgetLayoutMerged)
                 {
-                    // _widgetLayoutMerged, not just IsAuthoritative: the store
-                    // flips IsAuthoritative inside its own load, before the
-                    // merge lock copies the file data into _settings. A save in
-                    // that sub-window would otherwise commit the pre-merge
-                    // slice — in the steady state an EMPTY layout — over the
-                    // durable widget-layout.json. No writer can reach this
-                    // window today (settings-load precedes every saver); the
-                    // flag makes that structural instead of incidental.
-                    if (owner.Layout.CanWrite)
-                    {
-                        layoutSaved = await owner.Layout.SaveCheckedAsync(
-                            owner.WriteLayoutTempFileAsync);
-                        layoutCommitted = layoutSaved;
-                        owner._lastCommitIncludedLayout = layoutSaved;
-                    }
-                    else
-                    {
-                        layoutSaved = false;
-                        layoutFailureReason =
-                            $"widget-layout.json schema {owner.Layout.LoadedSchemaVersion} is newer " +
-                            "than this build understands; layout changes cannot persist";
-                        App.Log($"[SettingsService] Save refused: {layoutFailureReason}");
-                    }
+                    // The store becomes authoritative before its data has been
+                    // merged into this graph. Refuse the entire save in that
+                    // interval; neither durable file may observe a stale slice.
+                    App.Log("[SettingsService] Save refused while widget layout is being merged.");
+                    return false;
                 }
 
-                // Fail-closed: when the layout commit failed, the layout slice
-                // exists only in memory — the settings file must keep carrying
-                // the keys so the data survives to the next successful save.
-                bool stripLayoutKeys = owner.Layout.IsAuthoritative && owner._widgetLayoutMerged && layoutSaved;
-                try
+                if (layoutAdoptionPending && !owner._widgetLayoutMerged)
                 {
-                    ArrayBufferWriter<byte> encodedSettings =
-                        await owner.EncodeSettingsPayloadAsync(stripLayoutKeys);
-                    byte[] currentSettingsSha256 = SHA256.HashData(encodedSettings.WrittenSpan);
+                    // Layout.LoadAsync has staged a legacy/quarantine seed,
+                    // but the settings graph has not adopted it yet. Do not
+                    // let a concurrent saver commit a stale in-memory slice.
+                    App.Log("[SettingsService] Save refused while widget layout adoption is being merged.");
+                    return false;
+                }
+
+                if (layoutAuthoritative || layoutAdoptionPending)
+                {
+                    if (!owner.Layout.CanWrite)
+                    {
+                        string reason =
+                            $"widget-layout.json schema {owner.Layout.LoadedSchemaVersion} is newer " +
+                            "than this build understands; settings/layout changes cannot persist";
+                        App.Log("[SettingsService] Save refused: " + reason);
+                        return false;
+                    }
+
+                    (byte[] settingsPayload, byte[] layoutPayload) =
+                        await owner.EncodeSettingsAndLayoutPayloadAsync();
+                    byte[] currentSettingsSha256 = SHA256.HashData(settingsPayload);
                     bool skipSettingsWrite =
                         commit.AllowUnchangedSettingsSkip &&
-                        stripLayoutKeys &&
                         owner._lastPersistedSettingsSha256 is { } previousSha256 &&
                         CryptographicOperations.FixedTimeEquals(previousSha256, currentSettingsSha256) &&
                         File.Exists(owner._settingsPath);
 
-                    if (!skipSettingsWrite)
+                    bool pairCommitted = await SettingsLayoutPairTransaction.CommitAsync(
+                        owner.DataDirectory,
+                        settingsPayload,
+                        writeSettings: !skipSettingsWrite,
+                        layoutPayload,
+                        () => owner.CommitLayoutPayloadAsync(layoutPayload),
+                        () => owner.CommitSettingsPayloadAsync(settingsPayload)).ConfigureAwait(false);
+                    if (!pairCommitted)
                     {
-                        await ResilientJsonStore.SaveAsync(
-                            owner._settingsPath,
-                            async tempPath =>
-                            {
-                                await using var stream = new FileStream(
-                                    tempPath,
-                                    FileMode.Create,
-                                    FileAccess.Write,
-                                    FileShare.None,
-                                    bufferSize: 64 * 1024,
-                                    useAsync: true);
-                                await stream.WriteAsync(encodedSettings.WrittenMemory);
-                                await stream.FlushAsync();
-                                stream.Flush(flushToDisk: true);
-                                Interlocked.Increment(ref owner._settingsFileWriteCount);
-                            });
-                        owner._lastPersistedSettingsSha256 = currentSettingsSha256;
-                        owner._lastCommitWroteSettingsFile = true;
-                    }
-                }
-                catch
-                {
-                    // The two stores cannot commit atomically, so callers treat
-                    // a false result as "nothing persisted". That contract is
-                    // only honest if the layout commit is undone too — restore
-                    // the layout primary to its pre-commit bytes (held in .bak
-                    // by the commit that just ran) so the durable pair stays
-                    // consistent instead of pointing half at the new state.
-                    if (layoutCommitted)
-                    {
-                        try
-                        {
-                            owner.Layout.RevertLastCommit();
-                        }
-                        catch (Exception revertException)
-                        {
-                            App.Log(
-                                "[SettingsService] Settings commit failed and the " +
-                                $"layout rollback failed too: {revertException}");
-                        }
+                        App.Log("[SettingsService] Settings/layout transaction was rolled back after a refused file commit.");
+                        return false;
                     }
 
-                    throw;
-                }
-                if (!layoutSaved)
-                {
-                    // Refusals return false; the caller owns the
-                    // PersistenceFailed notification (deep review R13).
-                    App.Log($"[SettingsService] Save refused: {layoutFailureReason}");
-                    return false;
+                    owner._lastCommitIncludedLayout = true;
+                    owner._lastCommitWroteSettingsFile = !skipSettingsWrite;
+                    owner._lastPersistedSettingsSha256 = currentSettingsSha256;
+                    if (layoutAdoptionPending)
+                    {
+                        owner.Layout.MarkInitialPersistenceCommitted();
+                        owner._widgetLayoutMerged = true;
+                    }
+                    owner.LastPersistenceFailure = null;
+                    return true;
                 }
 
+                // Before widget-layout.json becomes authoritative, settings.json
+                // remains the only durable owner and retains its legacy keys.
+                ArrayBufferWriter<byte> encodedSettings = await owner.EncodeSettingsPayloadAsync(stripLayoutKeys: false);
+                byte[] settingsHash = SHA256.HashData(encodedSettings.WrittenSpan);
+                await ResilientJsonStore.SaveAsync(
+                    owner._settingsPath,
+                    async tempPath =>
+                    {
+                        await using var stream = new FileStream(
+                            tempPath,
+                            FileMode.Create,
+                            FileAccess.Write,
+                            FileShare.None,
+                            bufferSize: 64 * 1024,
+                            useAsync: true);
+                        await stream.WriteAsync(encodedSettings.WrittenMemory);
+                        await stream.FlushAsync();
+                        stream.Flush(flushToDisk: true);
+                        Interlocked.Increment(ref owner._settingsFileWriteCount);
+                    });
+                owner._lastPersistedSettingsSha256 = settingsHash;
+                owner._lastCommitWroteSettingsFile = true;
                 owner.LastPersistenceFailure = null;
                 return true;
             }
+            catch (SettingsLayoutPairTransaction.RecoveryPendingException)
+            {
+                throw;
+            }
             catch (Exception ex)
             {
-                // The caller's catch reports the failure; keep the detailed
-                // reason here.
+                // The outer service reports ordinary failures; a pending
+                // journal is deliberately rethrown so the service can latch
+                // its fail-closed state instead of converting it to false.
                 App.Log($"[SettingsService] Failed to save settings: {ex}");
                 return false;
             }
         }
     }
+
+    private async Task<bool> CommitLayoutPayloadAsync(byte[] payload)
+    {
+        try
+        {
+            await ResilientJsonStore.SaveAsync(
+                Layout.FilePath,
+                tempPath => WritePayloadTempFileAsync(
+                    tempPath,
+                    payload,
+                    () => Interlocked.Increment(ref _layoutFileWriteCount))).ConfigureAwait(false);
+            return true;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            App.Log("[WidgetLayout] Save failed: " + ex);
+            return false;
+        }
+    }
+
+    private async Task CommitSettingsPayloadAsync(byte[] payload)
+    {
+        await ResilientJsonStore.SaveAsync(
+            _settingsPath,
+            tempPath => WritePayloadTempFileAsync(
+                tempPath,
+                payload,
+                () => Interlocked.Increment(ref _settingsFileWriteCount))).ConfigureAwait(false);
+    }
+
+    private static async Task WritePayloadTempFileAsync(
+        string tempPath,
+        byte[] payload,
+        Action afterFlush)
+    {
+        await using var stream = new FileStream(
+            tempPath,
+            FileMode.Create,
+            FileAccess.Write,
+            FileShare.None,
+            bufferSize: 64 * 1024,
+            useAsync: true);
+        await stream.WriteAsync(payload).ConfigureAwait(false);
+        await stream.FlushAsync().ConfigureAwait(false);
+        stream.Flush(flushToDisk: true);
+        afterFlush();
+    }
+
+    private Task<(byte[] SettingsPayload, byte[] LayoutPayload)> EncodeSettingsAndLayoutPayloadAsync() => Task.Run(() =>
+    {
+        var settingsBuffer = new ArrayBufferWriter<byte>(16 * 1024);
+        using var layoutStream = new MemoryStream();
+        lock (_lock)
+        {
+            NormalizeSettingsForPersistenceNoLock();
+            WriteSettingsStrippingTopLevelKeys(
+                settingsBuffer,
+                _settings,
+                SettingsJsonContext.Default.AppSettings,
+                WidgetLayoutStore.SettingsWireKeys);
+            JsonSerializer.Serialize(
+                layoutStream,
+                new WidgetLayoutDocument { Layout = _settings.WidgetLayout },
+                WidgetLayoutJsonContext.Default.WidgetLayoutDocument);
+        }
+
+        return (settingsBuffer.WrittenSpan.ToArray(), layoutStream.ToArray());
+    });
+
+    private void NormalizeSettingsForPersistenceNoLock()
+    {
+        PerformanceSettingsPolicy.Normalize(_settings);
+        NormalizePresentationSettings(_settings);
+        NormalizeAppearanceSettings(_settings);
+        NormalizeFeatureWidgetSettings(_settings);
+        NormalizeWidgetContentSettings(_settings);
+        NormalizeWidgetTopologyLayouts(_settings);
+        if (_widgetLayoutMerged)
+        {
+            NormalizeOrganizerSettings(_settings);
+            ClearRetiredQuickCaptureClipboardFlags(_settings);
+        }
+        NormalizeHotkeySettings(_settings);
+        NormalizeSearchSettings(_settings);
+        NormalizeClipboardSettings(_settings);
+        NormalizeQuickCaptureSettings(_settings);
+        NormalizeTodoSettings(_settings);
+        NormalizeWeatherSettings(_settings);
+    }
+
+    private Task<ArrayBufferWriter<byte>> EncodeSettingsPayloadAsync(bool stripLayoutKeys) => Task.Run(() =>
+    {
+        var buffer = new ArrayBufferWriter<byte>(16 * 1024);
+        lock (_lock)
+        {
+            NormalizeSettingsForPersistenceNoLock();
+            if (stripLayoutKeys)
+            {
+                WriteSettingsStrippingTopLevelKeys(
+                    buffer,
+                    _settings,
+                    SettingsJsonContext.Default.AppSettings,
+                    WidgetLayoutStore.SettingsWireKeys);
+            }
+            else
+            {
+                using var directWriter = new Utf8JsonWriter(
+                    buffer,
+                    new JsonWriterOptions { Indented = true });
+                SerializeSettingsToWriter(
+                    directWriter,
+                    _settings,
+                    SettingsJsonContext.Default.AppSettings);
+                directWriter.Flush();
+            }
+        }
+
+        return buffer;
+    });
 
     private static byte[]? TryComputeFileSha256(string path)
     {
@@ -2270,66 +2438,6 @@ settings.FocusClickedWidgetOnRaise = false;
             return null;
         }
     }
-
-    /// <summary>
-    /// Encodes the locked settings snapshot into an in-memory buffer so
-    /// layout-only commits whose stripped settings.json payload is unchanged
-    /// can skip rewriting settings.json altogether. Every normalization
-    /// pass and the serialization itself still run under <c>_lock</c> on a
-    /// pool thread so one save corresponds to one coherent snapshot.
-    /// </summary>
-    private Task<ArrayBufferWriter<byte>> EncodeSettingsPayloadAsync(bool stripLayoutKeys) => Task.Run(() =>
-    {
-        var buffer = new ArrayBufferWriter<byte>(16 * 1024);
-        lock (_lock)
-        {
-            PerformanceSettingsPolicy.Normalize(_settings);
-            NormalizePresentationSettings(_settings);
-            NormalizeAppearanceSettings(_settings);
-            NormalizeFeatureWidgetSettings(_settings);
-            NormalizeWidgetContentSettings(_settings);
-            NormalizeWidgetTopologyLayouts(_settings);
-            if (_widgetLayoutMerged)
-            {
-                // The organizer normalize may only run against the merged
-                // widget topology; during the load's layout-await window the
-                // list is empty or legacy and the normalize would disable
-                // every enabled rule as a deleted target.
-                NormalizeOrganizerSettings(_settings);
-                ClearRetiredQuickCaptureClipboardFlags(_settings);
-            }
-            NormalizeHotkeySettings(_settings);
-            NormalizeSearchSettings(_settings);
-            NormalizeClipboardSettings(_settings);
-            NormalizeQuickCaptureSettings(_settings);
-            NormalizeTodoSettings(_settings);
-            NormalizeWeatherSettings(_settings);
-            if (stripLayoutKeys)
-            {
-                // Write-time projection: while the layout store owns the
-                // device domain, its 11 wire keys are stripped from
-                // settings.json without materializing a JsonObject DOM tree.
-                WriteSettingsStrippingTopLevelKeys(
-                    buffer,
-                    _settings,
-                    SettingsJsonContext.Default.AppSettings,
-                    WidgetLayoutStore.SettingsWireKeys);
-            }
-            else
-            {
-                using var directWriter = new Utf8JsonWriter(
-                    buffer,
-                    new JsonWriterOptions { Indented = true });
-                SerializeSettingsToWriter(
-                    directWriter,
-                    _settings,
-                    SettingsJsonContext.Default.AppSettings);
-                directWriter.Flush();
-            }
-        }
-
-        return buffer;
-    });
 
     private static void SerializeSettingsToWriter(
         Utf8JsonWriter writer,
