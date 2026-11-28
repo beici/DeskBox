@@ -193,6 +193,8 @@ public sealed class StoreAppUpdateService : IAppUpdateService
         return Task.FromResult(AppUpdateInstallResult.Failed(StoreInstallFailedError));
     }
 
+    public Task CancelInstallerHelperAsync() => Task.CompletedTask;
+
     private AppUpdateCheckResult SetLastCheckResult(AppUpdateCheckResult result)
     {
         LastCheckResult = result;

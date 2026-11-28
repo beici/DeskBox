@@ -292,8 +292,8 @@ public sealed partial class WidgetManager
         _ = window;
     }
 
-    internal LongHiddenWidgetResourceReleaseResult
-        ReleaseLongHiddenInactiveContent()
+    internal async Task<LongHiddenWidgetResourceReleaseResult>
+        ReleaseLongHiddenInactiveContentAsync()
     {
         int contentHostCount = 0;
         int cachedContentCount = 0;
@@ -320,8 +320,10 @@ public sealed partial class WidgetManager
                 if (!keepCapsuleWarm)
                 {
                     cachedContentCount += window.IsTargetCollapsed
-                        ? window.HibernateCollapsedInactiveGroupContents(evictIdleAdapters: true)
-                        : window.HibernateDetachedInactiveGroupContents(evictIdleAdapters: false);
+                        ? await window.HibernateCollapsedInactiveGroupContentsAsync(
+                            evictIdleAdapters: true)
+                        : await window.HibernateDetachedInactiveGroupContentsAsync(
+                            evictIdleAdapters: false);
                 }
                 continue;
             }
@@ -330,12 +332,13 @@ public sealed partial class WidgetManager
                 window.HiddenSinceTickMs > 0 &&
                 nowTickMs - window.HiddenSinceTickMs < hiddenCleanupThresholdMs)
             {
-                cachedContentCount += window.HibernateDetachedInactiveGroupContents(evictIdleAdapters: false);
+                cachedContentCount += await window.HibernateDetachedInactiveGroupContentsAsync(
+                    evictIdleAdapters: false);
                 continue;
             }
 
             contentHostCount++;
-            cachedContentCount += window.ReleaseLongHiddenContentResources();
+            cachedContentCount += await window.ReleaseLongHiddenContentResourcesAsync();
         }
 
         return new LongHiddenWidgetResourceReleaseResult(
@@ -344,7 +347,7 @@ public sealed partial class WidgetManager
             EvictedHostCount: 0);
     }
 
-    internal int HibernateIdleNonPresentingGroupViews()
+    internal async Task<int> HibernateIdleNonPresentingGroupViewsAsync()
     {
         if (App.IsShuttingDown ||
             _trayBatchAnimationDriver.IsRunning ||
@@ -384,24 +387,28 @@ public sealed partial class WidgetManager
                 {
                     if (releaseRecreatableHidden)
                     {
-                        released += window.ReleaseLongHiddenContentResources();
+                        released += await window.ReleaseLongHiddenContentResourcesAsync();
                     }
                     else
                     {
                         window.RunLongHiddenNoRebuildMaintenance();
-                        released += window.HibernateDetachedInactiveGroupContents(evictIdleAdapters: false);
+                        released += await window.HibernateDetachedInactiveGroupContentsAsync(
+                            evictIdleAdapters: false);
                     }
                 }
                 else
                 {
-                    released += window.HibernateDetachedInactiveGroupContents(evictIdleAdapters: false);
+                    released += await window.HibernateDetachedInactiveGroupContentsAsync(
+                        evictIdleAdapters: false);
                 }
             }
             else if (!keepCapsuleWarm)
             {
                 released += window.IsTargetCollapsed
-                    ? window.HibernateCollapsedInactiveGroupContents(evictIdleAdapters: true)
-                    : window.HibernateDetachedInactiveGroupContents(evictIdleAdapters: false);
+                    ? await window.HibernateCollapsedInactiveGroupContentsAsync(
+                        evictIdleAdapters: true)
+                    : await window.HibernateDetachedInactiveGroupContentsAsync(
+                        evictIdleAdapters: false);
             }
         }
 

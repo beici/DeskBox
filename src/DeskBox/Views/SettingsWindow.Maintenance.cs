@@ -140,6 +140,7 @@ public sealed partial class SettingsWindow
 
             if (await dialog.ShowAsync() == ContentDialogResult.Primary)
             {
+                await _appActions.FlushPendingWidgetEditsAsync();
                 string relaunchArgs = $"--await-parent-exit {Environment.ProcessId}";
                 if (await Task.Run(() => _appActions.TryRelaunchAsExplorerUser(relaunchArgs)))
                 {
@@ -147,7 +148,18 @@ public sealed partial class SettingsWindow
                     // Application.Exit() is deferred through the XAML message
                     // loop and never consumed. The full shutdown path carries
                     // the deadline and Environment.Exit fallbacks.
-                    await _appActions.ShutdownForRestartAsync();
+                    try
+                    {
+                        await _appActions.ShutdownForRestartAsync();
+                    }
+                    catch (Exception ex)
+                    {
+                        App.Log($"[DragDropPermission] Relaunch shutdown was canceled: {ex}");
+                        await _appActions.CancelScheduledRestartAsync();
+                        await ShowInfoDialogAsync(
+                            _localizationService.T("Settings.DragDropPermission.RelaunchFailedTitle"),
+                            _localizationService.T("Settings.DragDropPermission.RelaunchFailedBody"));
+                    }
                 }
                 else
                 {
@@ -393,6 +405,7 @@ public sealed partial class SettingsWindow
                 return;
             }
 
+            await _appActions.FlushPendingWidgetEditsAsync();
             AppRelaunchScheduleResult relaunch = _appActions.ScheduleRestartAfterCurrentProcessExit();
             if (!relaunch.Started)
             {
@@ -406,7 +419,17 @@ public sealed partial class SettingsWindow
             }
 
             restartScheduled = true;
-            await _appActions.ShutdownForRestartAsync();
+            try
+            {
+                await _appActions.ShutdownForRestartAsync();
+            }
+            catch
+            {
+                restartScheduled = false;
+                await _appActions.CancelScheduledRestartAsync();
+                await _restoreActions.CancelPendingRestoreAsync();
+                throw;
+            }
         }
         catch (Exception ex)
         {

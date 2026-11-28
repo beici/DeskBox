@@ -57,6 +57,23 @@ internal static class SettingsIpcShell
         CancellationToken cancellationToken = default)
         => client.RequestAsync(method, payload, cancellationToken);
 
+    /// <summary>For lifecycle commands whose server-side refusal must reach the caller.</summary>
+    internal static async Task RequestRequiredVoidAsync(
+        SettingsIpcClient client,
+        string method,
+        string? payload = null,
+        CancellationToken cancellationToken = default)
+    {
+        (bool ok, _, string? error) = await client.RequestAsync(
+            method,
+            payload,
+            cancellationToken);
+        if (!ok)
+        {
+            throw new InvalidOperationException(error ?? $"The {method} request was rejected.");
+        }
+    }
+
     /// <summary>
     /// Executes a synchronous IPC request from a remote facade without letting
     /// pipe disconnects or request timeouts crash the settings-host UI thread.

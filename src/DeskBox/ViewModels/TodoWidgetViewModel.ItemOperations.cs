@@ -12,6 +12,11 @@ public sealed partial class TodoWidgetViewModel
 {
     public async Task InitializeAsync()
     {
+        if (_isInitialized && HasPendingChanges && !await SaveAsync())
+        {
+            return;
+        }
+
         var data = await _store.LoadAsync();
 
         SelectedDetailItem = null;
@@ -32,6 +37,9 @@ public sealed partial class TodoWidgetViewModel
         }
 
         NormalizeSortOrders();
+        RestoreQuickAddDraft(data.QuickAddDraft);
+        Interlocked.Exchange(ref _mutationGeneration, 0);
+        Interlocked.Exchange(ref _persistedGeneration, 0);
         ApplySettings(updateFilter: true);
         RefreshVisibleItems();
         RefreshCountProperties();
@@ -48,30 +56,47 @@ public sealed partial class TodoWidgetViewModel
             out bool hasDueTime,
             out string? colorMarker,
             out string recurrenceMode);
-        var item = await AddItemAsync(InputText, isImportant, dueDate, colorMarker, hasDueTime, recurrenceMode);
-        if (item is not null)
+        TodoWidgetQuickAddDraft draftBeforeAdd = CreateQuickAddDraftSnapshot();
+        TodoItemViewModel? item = CreateAndInsertItem(
+            InputText,
+            isImportant,
+            dueDate,
+            colorMarker,
+            hasDueTime,
+            recurrenceMode);
+        if (item is null)
         {
-            _suppressDraftManualOverrideTracking = true;
-            try
+            return null;
+        }
+
+        // Commit the new task and cleared composer in the same versioned
+        // store snapshot so a restart cannot replay the same input draft.
+        RestoreQuickAddDraft(new TodoWidgetQuickAddDraft());
+        long commitGeneration = Interlocked.Increment(ref _mutationGeneration);
+        if (!await PersistThroughGenerationAsync(commitGeneration))
+        {
+            Items.Remove(item);
+            if (string.Equals(_lastSingleCreatedItemId, item.Id, StringComparison.Ordinal))
             {
-                InputText = string.Empty;
-            }
-            finally
-            {
-                _suppressDraftManualOverrideTracking = false;
+                _lastSingleCreatedItemId = null;
             }
 
-            ResetDraftComposerState(clearMetadata: true);
-            if (SelectedFilter == TodoFilter.Overdue && !item.IsOverdue)
-            {
-                SelectedFilter = _showAllTab
-                    ? TodoFilter.All
-                    : _showActiveTab
-                        ? TodoFilter.Active
-                        : _showTodayTab && IsInTodayView(item)
-                            ? TodoFilter.Today
-                            : SelectedFilter;
-            }
+            RestoreQuickAddDraft(draftBeforeAdd);
+            NormalizeSortOrders();
+            RefreshVisibleItems();
+            RefreshCountProperties();
+            return null;
+        }
+
+        if (SelectedFilter == TodoFilter.Overdue && !item.IsOverdue)
+        {
+            SelectedFilter = _showAllTab
+                ? TodoFilter.All
+                : _showActiveTab
+                    ? TodoFilter.Active
+                    : _showTodayTab && IsInTodayView(item)
+                        ? TodoFilter.Today
+                        : SelectedFilter;
         }
 
         return item;
@@ -84,6 +109,30 @@ public sealed partial class TodoWidgetViewModel
         string? colorMarker = null,
         bool hasDueTime = true,
         string? recurrenceMode = null)
+    {
+        TodoItemViewModel? viewModel = CreateAndInsertItem(
+            text,
+            isImportant,
+            dueDate,
+            colorMarker,
+            hasDueTime,
+            recurrenceMode);
+        if (viewModel is null)
+        {
+            return null;
+        }
+
+        await SaveAsync();
+        return viewModel;
+    }
+
+    private TodoItemViewModel? CreateAndInsertItem(
+        string? text,
+        bool isImportant,
+        DateTimeOffset? dueDate,
+        string? colorMarker,
+        bool hasDueTime,
+        string? recurrenceMode)
     {
         string normalizedText = NormalizeText(text);
         if (string.IsNullOrWhiteSpace(normalizedText))
@@ -133,8 +182,40 @@ public sealed partial class TodoWidgetViewModel
         NormalizeSortOrders();
         RefreshVisibleItems();
         RefreshCountProperties();
-        await SaveAsync();
         return viewModel;
+    }
+
+    private TodoWidgetQuickAddDraft CreateQuickAddDraftSnapshot() => new()
+    {
+        Text = InputText,
+        IsImportant = DraftImportant,
+        DueDate = DraftDueDate,
+        HasDueTime = DraftHasDueTime,
+        RecurrenceMode = DraftRecurrenceMode,
+        UserManuallyOverrodeDue = _userManuallyOverrodeDraftDue,
+        UserManuallyOverrodeRecurrence = _userManuallyOverrodeDraftRecurrence
+    };
+
+    private void RestoreQuickAddDraft(TodoWidgetQuickAddDraft? draft)
+    {
+        draft ??= new TodoWidgetQuickAddDraft();
+        _suppressDraftManualOverrideTracking = true;
+        try
+        {
+            InputText = draft.Text ?? string.Empty;
+            DraftImportant = draft.IsImportant;
+            SetDraftDueDate(draft.DueDate, draft.HasDueTime);
+            SetDraftRecurrenceMode(draft.RecurrenceMode);
+        }
+        finally
+        {
+            _suppressDraftManualOverrideTracking = false;
+        }
+
+        _userManuallyOverrodeDraftDue = draft.UserManuallyOverrodeDue;
+        _userManuallyOverrodeDraftRecurrence = draft.UserManuallyOverrodeRecurrence;
+        _autoAppliedDraftDue = false;
+        _autoAppliedDraftRecurrence = false;
     }
 
     [GeneratedRegex(@"^\s*(?:[-*+]\s*\[(?<checked>[xX ])\]\s*|(?<box>[☐☑✓✔✅])\s*|[-*+•]\s+|\d{1,3}[.)]\s+)", RegexOptions.CultureInvariant)]
@@ -389,7 +470,7 @@ public sealed partial class TodoWidgetViewModel
 
         if (string.Equals(item.Text, normalizedText, StringComparison.Ordinal))
         {
-            return true;
+            return HasPendingChanges ? await SaveAsync() : true;
         }
 
         var now = CurrentUtcNow;

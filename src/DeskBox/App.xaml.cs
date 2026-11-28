@@ -3011,14 +3011,34 @@ public partial class App : Application
         }
     }
 
-    private void FlushSettingsForEndSession(string reason)
+    private bool FlushSettingsForEndSession(string reason)
     {
-        // The OS ends the process after this flush without the shutdown
-        // sequence, so the launch breadcrumb is closed here.
-        _startupSessionLedger?.MarkCleanExit();
+        if (string.Equals(reason, "query-end-session", StringComparison.Ordinal) &&
+            WidgetManager is { } queryManager &&
+            queryManager.HasPendingTodoEditsForEndSession())
+        {
+            Task<bool> flush = queryManager.FlushDirtyFeatureWidgetsForEndSession();
+            _ = ClearEndSessionBlockAfterFlushAsync(flush);
+            Log("[Lifecycle] Todo edits are pending; rejecting this session-end query while the async save runs.");
+            DrainLogQueue();
+            return false;
+        }
+
+        if (string.Equals(reason, "end-session", StringComparison.Ordinal))
+        {
+            _startupSessionLedger?.MarkCleanExit();
+        }
+
         try
         {
-            WidgetManager?.FlushDirtyFeatureWidgetsForEndSession();
+            if (WidgetManager is { } widgetManager)
+            {
+                Task<bool> flush = widgetManager.FlushDirtyFeatureWidgetsForEndSession();
+                if (string.Equals(reason, "query-end-session", StringComparison.Ordinal))
+                {
+                    _ = ClearEndSessionBlockAfterFlushAsync(flush);
+                }
+            }
             _quickCaptureWindowCoordinator?.FlushAllForShutdown();
         }
         catch (Exception ex)
@@ -3035,7 +3055,7 @@ public partial class App : Application
         {
             Log($"[Lifecycle] No pending settings to flush for {reason}.");
             DrainLogQueue();
-            return;
+            return true;
         }
 
         Log($"[Lifecycle] Flushing settings for {reason}.");
@@ -3061,6 +3081,42 @@ public partial class App : Application
         // moment this returns, so the tail lines (including the flush
         // result itself) must be pushed out here or they are lost.
         DrainLogQueue();
+        return true;
+    }
+
+    private async Task ClearEndSessionBlockAfterFlushAsync(Task<bool> flushTask)
+    {
+        bool saved;
+        try
+        {
+            saved = await flushTask;
+        }
+        catch (Exception ex)
+        {
+            Log($"[Lifecycle] Todo end-session save did not complete: {ex.Message}");
+            return;
+        }
+
+        if (!saved)
+        {
+            return;
+        }
+
+        // Always defer cleanup: a flush may complete synchronously while
+        // WM_QUERYENDSESSION is still on the stack, before the watcher has
+        // created the block reason for this rejected query.
+        if (!UiDispatcherQueue.TryEnqueue(() =>
+            {
+                if (WidgetManager?.HasPendingTodoEditsForEndSession() == true)
+                {
+                    return;
+                }
+
+                _lifecycleRecoveryWatcher?.ClearEndSessionBlockReason();
+            }))
+        {
+            Log("[Lifecycle] Could not dispatch shutdown-block reason cleanup after Todo save.");
+        }
     }
 
     private void ScheduleBackgroundUpdateCheck()
@@ -6145,7 +6201,7 @@ public partial class App : Application
         _visibleIdleMemoryMaintenanceTimer.Start();
     }
 
-    private void VisibleIdleMemoryMaintenanceTimer_Tick(
+    private async void VisibleIdleMemoryMaintenanceTimer_Tick(
         Microsoft.UI.Dispatching.DispatcherQueueTimer sender,
         object args)
     {
@@ -6199,11 +6255,13 @@ public partial class App : Application
                     PerformanceSettingsPolicy.HiddenCacheCleanupScopeAllRecreatable,
                     StringComparison.Ordinal))
             {
-                WidgetManager?.ReleaseLongHiddenInactiveContent();
+                await (WidgetManager?.ReleaseLongHiddenInactiveContentAsync() ??
+                    Task.FromResult(default(LongHiddenWidgetResourceReleaseResult)));
             }
             else
             {
-                WidgetManager?.HibernateIdleNonPresentingGroupViews();
+                await (WidgetManager?.HibernateIdleNonPresentingGroupViewsAsync() ??
+                    Task.FromResult(0));
             }
 
             IconHelper.IdleIconCacheReleaseResult cacheRelease =
@@ -7011,8 +7069,8 @@ public partial class App : Application
                             StringComparison.Ordinal))
                     {
                         LongHiddenWidgetResourceReleaseResult releaseResult =
-                            WidgetManager?.ReleaseLongHiddenInactiveContent() ??
-                            default;
+                            await (WidgetManager?.ReleaseLongHiddenInactiveContentAsync() ??
+                                Task.FromResult(default(LongHiddenWidgetResourceReleaseResult)));
                         releasedCachedContents = releaseResult.CachedContentCount;
                         state.ReleasedCachedContentCount += releasedCachedContents;
                     }
@@ -7302,7 +7360,8 @@ public partial class App : Application
         }
 
         LongHiddenWidgetResourceReleaseResult preCollectRelease =
-            WidgetManager?.ReleaseLongHiddenInactiveContent() ?? default;
+            await (WidgetManager?.ReleaseLongHiddenInactiveContentAsync() ??
+                Task.FromResult(default(LongHiddenWidgetResourceReleaseResult)));
         state.ReleasedCachedContentCount += preCollectRelease.CachedContentCount;
         if (preCollectRelease.CachedContentCount > 0 ||
             preCollectRelease.EvictedHostCount > 0)
@@ -7565,6 +7624,22 @@ public partial class App : Application
         await ShutdownApplicationAsync();
     }
 
+    public async Task FlushPendingWidgetEditsAsync()
+    {
+        if (WidgetManager is not { } widgetManager)
+        {
+            return;
+        }
+
+        bool flushed = await widgetManager
+            .FlushPendingContentEditsAsync()
+            .WaitAsync(TimeSpan.FromSeconds(10));
+        if (!flushed)
+        {
+            throw new IOException("Widget edits could not be saved; the lifecycle action was canceled.");
+        }
+    }
+
     public async Task ShutdownForRestartAsync()
     {
         Log("ShutdownForRestartAsync invoked");
@@ -7574,7 +7649,14 @@ public partial class App : Application
     private async void ExitApplication()
     {
         Log("ExitApplication invoked");
-        await ShutdownApplicationAsync();
+        try
+        {
+            await ShutdownApplicationAsync();
+        }
+        catch (Exception ex)
+        {
+            Log($"[Shutdown] Exit canceled because pending content could not be saved: {ex}");
+        }
     }
 
     /// <summary>
@@ -7613,18 +7695,13 @@ public partial class App : Application
 
     private async Task ShutdownApplicationAsync()
     {
-        // Recorded first so a death anywhere inside teardown still reads as
-        // an intentional exit on the next launch (storm-guard semantics).
-        _startupSessionLedger?.MarkCleanExit();
-        // Intentional app exit (tray quit, updater, restart) must not let
-        // Windows ARSO re-launch DeskBox on next sign-in. OS reboot/logoff
-        // bypasses this path via WM_QUERYENDSESSION/WM_ENDSESSION so ARSO stays
-        // armed when AutoStart is enabled.
-        UnregisterApplicationRestartForCleanExit();
-
-        if (UiDispatcherQueue is { HasThreadAccess: false } queue &&
-            await TryDispatchShutdownToUiAsync(queue))
+        if (UiDispatcherQueue is { HasThreadAccess: false } queue)
         {
+            if (!await TryDispatchShutdownToUiAsync(queue))
+            {
+                throw new IOException("The UI dispatcher is unavailable; shutdown was canceled.");
+            }
+
             return;
         }
 
@@ -7633,6 +7710,47 @@ public partial class App : Application
 
     private async Task ShutdownApplicationOnUiCoreAsync()
     {
+        if (WidgetManager is { } widgetManager)
+        {
+            bool editsFlushed;
+            try
+            {
+                editsFlushed = await widgetManager
+                    .FlushPendingContentEditsAsync()
+                    .WaitAsync(TimeSpan.FromSeconds(10));
+            }
+            catch (Exception ex)
+            {
+                Log($"[Shutdown] Widget edit preflight failed; shutdown was canceled: {ex}");
+                throw new IOException("Widget edit preflight failed; shutdown was canceled.", ex);
+            }
+
+            if (!editsFlushed)
+            {
+                Log("[Shutdown] Widget edit preflight could not persist every draft; shutdown was canceled and widget windows remain open.");
+                throw new IOException("Widget edits could not be saved; shutdown was canceled.");
+            }
+
+            bool widgetsClosed;
+            try
+            {
+                widgetsClosed = await widgetManager
+                    .CloseAllAsync()
+                    .WaitAsync(TimeSpan.FromSeconds(10));
+            }
+            catch (Exception ex)
+            {
+                Log($"[Shutdown] Widget close preflight failed; shutdown was canceled: {ex}");
+                throw new IOException("Widget close preflight failed; shutdown was canceled.", ex);
+            }
+
+            if (!widgetsClosed)
+            {
+                Log("[Shutdown] Widget windows remained open because pending content could not be saved.");
+                throw new IOException("Widget windows remained open because pending content could not be saved.");
+            }
+        }
+
         bool dependentTeardownCompleted = true;
         try
         {
@@ -7643,6 +7761,10 @@ public partial class App : Application
             // OnUnhandledException and the whole teardown - flush, dispose,
             // Exit, backstop - would never run.
             _startupSessionLedger?.MarkCleanExit();
+            // Intentional app exit must not let Windows ARSO relaunch DeskBox
+            // after the user requested quit, update, or restart. Keep this
+            // after the edit preflight so a failed save leaves the session live.
+            UnregisterApplicationRestartForCleanExit();
             // R2 ⑧-SH01: the tail-only backstop (3s, armed after the last step)
             // covers only an Exit() that fails to unwind the XAML loop. Any sync
             // teardown step blocking on the UI thread never reaches it: no
@@ -7876,7 +7998,6 @@ public partial class App : Application
             }, shutdownGrace),
             // Hooks must be removed while their owning tray window still exists.
             ShutdownStep.Sync("global-hotkey", () => { GlobalHotkeyService?.Dispose(); GlobalHotkeyService = null; }),
-            ShutdownStep.Sync("widgets", () => WidgetManager?.CloseAll()),
             ShutdownStep.Sync("drag-toast-hud", () => DesktopToastHudService.Shared.Shutdown()),
             ShutdownStep.Sync("desktop-organization-window", () => { _desktopOrganizationWindow?.CloseForShutdown(); _desktopOrganizationWindow = null; }),
             ShutdownStep.Sync("custom-widget-studio-window", () => { ShutdownStudioHost(); ShutdownStudioIpcServer(); }),

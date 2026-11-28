@@ -240,6 +240,32 @@ public sealed class RemoteAppUpdateService : IAppUpdateService
         return result;
     }
 
+    public async Task<AppUpdateInstallResult> StartInstallerHelperAsync(
+        string installerPath,
+        bool silent = true,
+        string? appCultureName = null)
+    {
+        (bool ok, string? payload, string? error) = await _client.RequestAsync(
+            SettingsIpcMethods.UpdateStartInstaller,
+            SettingsIpcPayload.Encode(
+                new SettingsIpcStartInstaller(installerPath, silent, appCultureName),
+                SettingsIpcJsonContext.Default.SettingsIpcStartInstaller));
+        _cachedState = null;
+        if (!ok ||
+            SettingsIpcPayload.Decode(payload, SettingsIpcJsonContext.Default.AppUpdateInstallResult)
+                is not { } result)
+        {
+            throw new InvalidOperationException(error ?? "installer start failed");
+        }
+
+        return result;
+    }
+
+    public Task CancelInstallerHelperAsync() =>
+        SettingsIpcShell.RequestRequiredVoidAsync(
+            _client,
+            SettingsIpcMethods.UpdateCancelInstaller);
+
     private SettingsIpcUpdateState ReadState()
     {
         if (_cachedState is { } cached)

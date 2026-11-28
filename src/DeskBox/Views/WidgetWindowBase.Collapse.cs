@@ -957,6 +957,9 @@ public abstract partial class WidgetWindowBase
 
     protected virtual bool TryHibernateCollapsedContent() => false;
 
+    protected virtual Task<bool> TryHibernateCollapsedContentAsync() =>
+        Task.FromResult(TryHibernateCollapsedContent());
+
     protected virtual bool EnsureCollapsedContentViewAttached() => false;
 
     protected virtual void OnCollapsedSoftTrim()
@@ -1041,7 +1044,7 @@ public abstract partial class WidgetWindowBase
         OnCollapsedSoftTrim();
     }
 
-    private void OnCollapsedContentHibernationTimerElapsed()
+    private async void OnCollapsedContentHibernationTimerElapsed()
     {
         _collapsedContentHibernationTimer = null;
         if (IsKeepCapsuleContentWarmEnabled)
@@ -1065,11 +1068,20 @@ public abstract partial class WidgetWindowBase
         }
 
         CancelCompactExpansionWarmup();
-        if (TryHibernateCollapsedContent())
+        try
         {
-            InvalidateCompactExpansionReadiness();
-            App.LogVerbose(
-                $"[Compact] Hibernated collapsed content view kind={Config.WidgetKind} id={Config.Id}");
+            if (await TryHibernateCollapsedContentAsync())
+            {
+                InvalidateCompactExpansionReadiness();
+                App.LogVerbose(
+                    $"[Compact] Hibernated collapsed content view kind={Config.WidgetKind} id={Config.Id}");
+            }
+        }
+        catch (Exception ex)
+        {
+            App.Log(
+                $"[Compact] Collapsed content hibernation failed " +
+                $"kind={Config.WidgetKind} id={Config.Id}: {ex}");
         }
     }
 

@@ -112,7 +112,10 @@ public sealed class RemoteBackupRestoreActions : IBackupRestoreActions
     }
 
     public Task ShutdownForRestartAsync() =>
-        RequestVoidAsync(SettingsIpcMethods.CloudShutdownForRestart);
+        SettingsIpcShell.RequestRequiredVoidAsync(_client, SettingsIpcMethods.CloudShutdownForRestart);
+
+    public Task CancelScheduledRelaunchAsync() =>
+        SettingsIpcShell.RequestRequiredVoidAsync(_client, SettingsIpcMethods.CloudCancelScheduledRelaunch);
 
     // Fire-and-forget (batch R11 audit): the restore flow's finally block
     // runs on the UI thread; a blocking roundtrip there freezes the window

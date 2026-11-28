@@ -309,6 +309,7 @@
   "Todo.Detail.Notes": "Notes",
   "Todo.Detail.NotesPlaceholder": "Ajouter des notes en Markdown",
   "Todo.Detail.NotesSaveFailed": "Impossible d’enregistrer les notes",
+  "Lifecycle.PendingTodoSaveShutdownReason": "DeskBox enregistre les modifications Todo en attente. Réessayez de vous déconnecter une fois l’enregistrement terminé.",
   "Todo.Detail.MoreActions": "Plus d’actions",
   "Todo.Detail.ResizePanes": "Redimensionner la liste et les détails",
   "Settings.Todo.Layout.Title": "Disposition et détails",

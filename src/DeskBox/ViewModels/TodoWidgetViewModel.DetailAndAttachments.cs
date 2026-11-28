@@ -172,7 +172,14 @@ public sealed partial class TodoWidgetViewModel
         {
             if (!string.IsNullOrWhiteSpace(normalizedTitle))
             {
-                await UpdateItemTextAsync(item.Id, normalizedTitle);
+                if (!await UpdateItemTextAsync(item.Id, normalizedTitle))
+                {
+                    return null;
+                }
+            }
+            else if (!await FlushPendingChangesAsync())
+            {
+                return null;
             }
 
             if (closeDetail)
@@ -201,19 +208,9 @@ public sealed partial class TodoWidgetViewModel
         }
 
         item.Text = normalizedTitle;
+        item.EditText = normalizedTitle;
         item.UpdatedAt = DateTimeOffset.UtcNow;
-        if (closeDetail)
-        {
-            item.CancelEdit();
-        }
-        else
-        {
-            item.IsEditing = false;
-            if (string.IsNullOrWhiteSpace(item.EditText))
-            {
-                item.EditText = normalizedTitle;
-            }
-        }
+        item.IsEditing = true;
 
         if (NewTaskPosition == SettingsService.TodoNewTaskPositionBottom)
         {
@@ -225,15 +222,25 @@ public sealed partial class TodoWidgetViewModel
         }
 
         IsCreatingDetailItem = false;
-        if (closeDetail)
-        {
-            SelectedDetailItem = null;
-        }
 
         NormalizeSortOrders();
         RefreshVisibleItems();
         RefreshCountProperties();
-        await SaveAsync();
+        if (!await SaveAsync())
+        {
+            return null;
+        }
+
+        if (closeDetail)
+        {
+            item.CancelEdit();
+            SelectedDetailItem = null;
+        }
+        else
+        {
+            item.IsEditing = false;
+        }
+
         return item;
     }
 
@@ -312,8 +319,7 @@ public sealed partial class TodoWidgetViewModel
         step.Text = normalizedText;
         item.UpdatedAt = now;
         SyncStepsToDeferredOccurrence(item, now);
-        await SaveAsync();
-        return true;
+        return await SaveAsync();
     }
 
     public async Task<bool> DeleteStepAsync(string itemId, string stepId)
@@ -379,7 +385,7 @@ public sealed partial class TodoWidgetViewModel
         string? normalizedNotes = string.IsNullOrWhiteSpace(notes) ? null : notes;
         if (string.Equals(item.Item.Notes, normalizedNotes, StringComparison.Ordinal))
         {
-            return true;
+            return HasPendingChanges ? await SaveAsync() : true;
         }
 
         string? previousNotes = item.Item.Notes;

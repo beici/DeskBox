@@ -168,12 +168,14 @@ public sealed partial class ContentWidgetWindow
     private bool TryRetainGroupContent(IWidgetContent content)
     {
         int capacity = GetCachedGroupContentCapacity();
+        bool hasPendingChanges =
+            content is IWidgetContentAsyncLifecycle { HasPendingChanges: true };
         bool hasActiveDrag = content is IWidgetGroupContentCacheable
         {
             HasActiveOutboundDrag: true
         };
         if (IsClosing ||
-            (capacity <= 0 && !hasActiveDrag) ||
+            (capacity <= 0 && !hasActiveDrag && !hasPendingChanges) ||
             content is not IWidgetGroupContentCacheable ||
             string.IsNullOrWhiteSpace(content.WidgetId))
         {
@@ -182,6 +184,12 @@ public sealed partial class ContentWidgetWindow
 
         if (_cachedGroupContents.Remove(content.WidgetId, out IWidgetContent? replaced))
         {
+            if (replaced is IWidgetContentAsyncLifecycle { HasPendingChanges: true })
+            {
+                _cachedGroupContents[content.WidgetId] = replaced;
+                return false;
+            }
+
             RemoveCachedGroupContentOrderEntry(content.WidgetId);
             if (!ReferenceEquals(replaced, content))
             {
@@ -196,13 +204,18 @@ public sealed partial class ContentWidgetWindow
             cacheable.OutboundDragCompleted -= OnCachedGroupContentOutboundDragCompleted;
             cacheable.OutboundDragCompleted += OnCachedGroupContentOutboundDragCompleted;
         }
-        else if (!hasActiveDrag)
+        else if (!hasActiveDrag && !hasPendingChanges)
         {
             content.OnWindowLongHidden();
         }
         _cachedGroupContents[content.WidgetId] = content;
         _cachedGroupContentOrder.AddLast(content.WidgetId);
         App.LogVerbose($"[WidgetGroup] Cached inactive content member={content.WidgetId}");
+        if (hasPendingChanges)
+        {
+            App.Log(
+                $"[WidgetGroup] Retained dirty content beyond cache capacity member={content.WidgetId}");
+        }
         return true;
     }
 
@@ -222,7 +235,8 @@ public sealed partial class ContentWidgetWindow
         {
             LinkedListNode<string>? next = node.Next;
             if (_cachedGroupContents.TryGetValue(node.Value, out IWidgetContent? candidate) &&
-                candidate is IWidgetGroupContentCacheable { HasActiveOutboundDrag: true })
+                (candidate is IWidgetGroupContentCacheable { HasActiveOutboundDrag: true } ||
+                 candidate is IWidgetContentAsyncLifecycle { HasPendingChanges: true }))
             {
                 node = next;
                 continue;
@@ -276,20 +290,50 @@ public sealed partial class ContentWidgetWindow
         _contentHost.CurrentContent?.OnWindowLongHidden();
         ContentWidgetShell.ClearCompactBitmaps();
         ReleaseCustomBackgroundSurface();
-        int releasedCachedContents = _cachedGroupContents.Count;
+        int cachedContentCount = _cachedGroupContents.Count;
         DisposeCachedGroupContents();
-        return releasedCachedContents;
+        return cachedContentCount - _cachedGroupContents.Count;
+    }
+
+    internal async Task<int> ReleaseLongHiddenContentResourcesAsync()
+    {
+        if (Visible || IsClosing)
+        {
+            return 0;
+        }
+
+        foreach (IWidgetContent content in _cachedGroupContents.Values.ToArray())
+        {
+            if (content is IWidgetContentAsyncLifecycle lifecycle &&
+                !await lifecycle.FlushPendingChangesAsync())
+            {
+                App.Log(
+                    $"[WidgetGroup] Retained hidden cached content after flush failure member={content.WidgetId}");
+                return 0;
+            }
+        }
+
+        if (Visible || IsClosing)
+        {
+            return 0;
+        }
+
+        return ReleaseLongHiddenContentResources();
     }
 
     private void DisposeCachedGroupContents()
     {
         foreach (IWidgetContent content in _cachedGroupContents.Values.ToArray())
         {
-            DisposeCachedGroupContent(content);
-        }
+            if (content is IWidgetContentAsyncLifecycle { HasPendingChanges: true })
+            {
+                continue;
+            }
 
-        _cachedGroupContents.Clear();
-        _cachedGroupContentOrder.Clear();
+            DisposeCachedGroupContent(content);
+            _cachedGroupContents.Remove(content.WidgetId);
+            RemoveCachedGroupContentOrderEntry(content.WidgetId);
+        }
     }
 
     internal int EvictDisownedCachedGroupContents(IReadOnlyCollection<string>? retainedMemberIds = null)
@@ -300,7 +344,8 @@ public sealed partial class ContentWidgetWindow
         int evictedCount = 0;
         foreach ((string memberId, IWidgetContent content) in _cachedGroupContents.ToArray())
         {
-            if (retained is not null && retained.Contains(memberId))
+            if ((retained is not null && retained.Contains(memberId)) ||
+                content is IWidgetContentAsyncLifecycle { HasPendingChanges: true })
             {
                 continue;
             }
@@ -380,6 +425,73 @@ public sealed partial class ContentWidgetWindow
         return released;
     }
 
+    internal async Task<int> HibernateCollapsedInactiveGroupContentsAsync(
+        bool evictIdleAdapters = false,
+        Func<bool>? canHibernate = null)
+    {
+        if (IsClosing || !IsTargetCollapsed)
+        {
+            return 0;
+        }
+
+        ContentWidgetShell.ClearCompactBitmaps();
+        return await HibernateDetachedInactiveGroupContentsAsync(
+            evictIdleAdapters,
+            canHibernate);
+    }
+
+    internal async Task<int> HibernateDetachedInactiveGroupContentsAsync(
+        bool evictIdleAdapters = false,
+        Func<bool>? canHibernate = null)
+    {
+        if (IsClosing)
+        {
+            return 0;
+        }
+
+        int released = 0;
+        foreach (IWidgetContent content in _cachedGroupContents.Values.ToArray())
+        {
+            if (content is IWidgetGroupContentCacheable { HasActiveOutboundDrag: true })
+            {
+                continue;
+            }
+
+            if (content is IWidgetContentAsyncLifecycle lifecycle &&
+                !await lifecycle.FlushPendingChangesAsync())
+            {
+                App.Log(
+                    $"[WidgetGroup] Cached content hibernation blocked by save failure member={content.WidgetId}");
+                continue;
+            }
+
+            if ((canHibernate is not null && !canHibernate()) ||
+                IsClosing ||
+                !_cachedGroupContents.TryGetValue(content.WidgetId, out IWidgetContent? current) ||
+                !ReferenceEquals(current, content))
+            {
+                continue;
+            }
+
+            content.OnWindowLongHidden();
+            if (await ContentWidgetShell.HibernateDetachedGroupMemberViewAsync(
+                    content,
+                    canHibernate))
+            {
+                released++;
+            }
+        }
+
+        if (evictIdleAdapters && (canHibernate is null || canHibernate()) && !IsClosing)
+        {
+            int before = _cachedGroupContents.Count;
+            TrimCachedGroupContentsToCapacity(0);
+            released += Math.Max(0, before - _cachedGroupContents.Count);
+        }
+
+        return released;
+    }
+
     private void RemoveCachedGroupContentOrderEntry(string widgetId)
     {
         LinkedListNode<string>? node = _cachedGroupContentOrder.First;
@@ -419,6 +531,13 @@ public sealed partial class ContentWidgetWindow
 
     private void DisposeCachedGroupContent(IWidgetContent content)
     {
+        if (content is IWidgetContentAsyncLifecycle { HasPendingChanges: true })
+        {
+            App.Log(
+                $"[WidgetGroup] Retained cached content with pending edits member={content.WidgetId}");
+            return;
+        }
+
         try
         {
             if (content is IWidgetGroupContentCacheable cacheable)
@@ -520,6 +639,12 @@ public sealed partial class ContentWidgetWindow
 
             try
             {
+                if (!await _owner.FlushPendingContentEditsAsync())
+                {
+                    throw new IOException(
+                        $"Pending edits could not be saved before switching widget member '{_previousConfig.Id}'.");
+                }
+
                 _owner.ApplyMemberContext(
                     _targetConfig,
                     _targetDescriptor,

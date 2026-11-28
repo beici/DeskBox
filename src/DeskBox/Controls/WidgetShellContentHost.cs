@@ -354,6 +354,43 @@ public sealed class WidgetShellContentHost
             HasMaterializedView: false
         };
 
+    internal bool HasPendingLifecycleChanges =>
+        EnumerateOwnedContents().Any(content =>
+            content is IWidgetContentAsyncLifecycle { HasPendingChanges: true });
+
+    internal async Task<bool> FlushPendingLifecycleChangesAsync()
+    {
+        foreach (IWidgetContent content in EnumerateOwnedContents())
+        {
+            if (content is IWidgetContentAsyncLifecycle lifecycle &&
+                !await lifecycle.FlushPendingChangesAsync())
+            {
+                return false;
+            }
+        }
+
+        return !HasPendingLifecycleChanges;
+    }
+
+    internal IEnumerable<IWidgetContent> EnumerateOwnedContents()
+    {
+        HashSet<IWidgetContent> seen = new(ReferenceEqualityComparer.Instance);
+        if (CurrentContent is { } current && seen.Add(current))
+        {
+            yield return current;
+        }
+
+        if (_activeTransition?.OutgoingContent is { } outgoing && seen.Add(outgoing))
+        {
+            yield return outgoing;
+        }
+
+        if (_pendingContent is { } pending && seen.Add(pending))
+        {
+            yield return pending;
+        }
+    }
+
     internal bool TryHibernateCurrentContentView()
     {
         if (_isDisposed ||
@@ -365,6 +402,20 @@ public sealed class WidgetShellContentHost
         }
 
         return _hibernateContentView?.Invoke() == true;
+    }
+
+    internal async Task<bool> TryHibernateCurrentContentViewAsync(
+        Func<bool>? canHibernate = null)
+    {
+        if (_isDisposed ||
+            _activeTransition is not null ||
+            _pendingContent is not null ||
+            CurrentContent is null)
+        {
+            return false;
+        }
+
+        return await _shell.HibernateHostedContentViewAsync(canHibernate);
     }
 
     internal bool EnsureCurrentContentViewAttached()
@@ -409,6 +460,12 @@ public sealed class WidgetShellContentHost
     {
         if (_isDisposed && CurrentContent is null && _pendingContent is null)
         {
+            return;
+        }
+
+        if (HasPendingLifecycleChanges)
+        {
+            App.Log("[WidgetContentHost] Retained host with pending content edits during synchronous dispose.");
             return;
         }
 
@@ -535,7 +592,10 @@ public sealed class WidgetShellContentHost
             CurrentContent = null;
         }
 
-        DisposeContentOnce(incomingContent);
+        if (!TryRetainContent(incomingContent))
+        {
+            DisposeContentOnce(incomingContent);
+        }
         transition.MarkCompleted();
     }
 
@@ -586,6 +646,13 @@ public sealed class WidgetShellContentHost
 
     private void DisposeContentOnce(IWidgetContent? content)
     {
+        if (content is IWidgetContentAsyncLifecycle { HasPendingChanges: true })
+        {
+            App.Log(
+                $"[WidgetSurface] Retained content with pending edits during disposal member={content.WidgetId}");
+            return;
+        }
+
         if (content is not IDisposable disposable)
         {
             return;

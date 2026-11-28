@@ -309,6 +309,7 @@
   "Todo.Detail.Notes": "Notes",
   "Todo.Detail.NotesPlaceholder": "Add notes with Markdown",
   "Todo.Detail.NotesSaveFailed": "Notes couldn't be saved",
+  "Lifecycle.PendingTodoSaveShutdownReason": "DeskBox is saving pending Todo edits. Retry signing out after the save finishes.",
   "Todo.Detail.MoreActions": "More actions",
   "Todo.Detail.ResizePanes": "Resize task list and details",
   "Settings.Todo.Layout.Title": "Layout and details",

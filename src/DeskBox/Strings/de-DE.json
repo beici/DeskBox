@@ -309,6 +309,7 @@
   "Todo.Detail.Notes": "Notizen",
   "Todo.Detail.NotesPlaceholder": "Notizen mit Markdown hinzufügen",
   "Todo.Detail.NotesSaveFailed": "Notizen konnten nicht gespeichert werden",
+  "Lifecycle.PendingTodoSaveShutdownReason": "DeskBox speichert ausstehende Todo-Änderungen. Versuchen Sie die Abmeldung erneut, sobald der Speichervorgang abgeschlossen ist.",
   "Todo.Detail.MoreActions": "Weitere Aktionen",
   "Todo.Detail.ResizePanes": "Breite von Aufgabenliste und Details ändern",
   "Settings.Todo.Layout.Title": "Layout und Details",

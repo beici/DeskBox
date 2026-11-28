@@ -555,21 +555,45 @@ public sealed partial class SettingsWindow
             return;
         }
 
-        var result = ViewModel.StartDownloadedUpdateInstall();
-        if (!result.Success)
+        bool installerStarted = false;
+        try
         {
-            if (result.BlockedByPolicy)
+            await _appActions.FlushPendingWidgetEditsAsync();
+            AppUpdateInstallResult result = await ViewModel.StartDownloadedUpdateInstallAsync();
+            if (!result.Success)
             {
-                await ShowUpdateInstallResultDialogAsync("blocked-by-policy");
+                if (result.BlockedByPolicy)
+                {
+                    await ShowUpdateInstallResultDialogAsync("blocked-by-policy");
+                    return;
+                }
+
+                await ShowInstallStartFailedDialogAsync(
+                    result.ErrorMessage ?? _localizationService.T("Settings.Update.InstallStartFailedBody"));
                 return;
             }
 
-            await ShowInstallStartFailedDialogAsync(
-                result.ErrorMessage ?? _localizationService.T("Settings.Update.InstallStartFailedBody"));
-            return;
+            installerStarted = true;
+            await _appActions.ShutdownForUpdateAsync();
         }
+        catch (Exception ex)
+        {
+            App.Log($"[Update] Install handoff canceled: {ex}");
+            if (installerStarted)
+            {
+                try
+                {
+                    await ViewModel.CancelDownloadedUpdateInstallAsync();
+                }
+                catch (Exception cancelException)
+                {
+                    App.Log($"[Update] Canceling installer helper failed: {cancelException}");
+                }
+            }
 
-        await _appActions.ShutdownForUpdateAsync();
+            await ShowInstallStartFailedDialogAsync(
+                ex.Message ?? _localizationService.T("Settings.Update.InstallStartFailedBody"));
+        }
     }
 
     private async Task ShowInstallStartFailedDialogAsync(string message)

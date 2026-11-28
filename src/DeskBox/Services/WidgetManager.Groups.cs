@@ -805,6 +805,14 @@ public sealed partial class WidgetManager
                 await _widgetSurfaceSwitchGates.AcquireManyAsync(
                     [sourceGroup?.SurfaceId, targetGroup?.SurfaceId]);
 
+            IEnumerable<string> affectedMemberIds =
+                (sourceGroup?.MemberIds ?? [sourceWidgetId])
+                .Concat(targetGroup?.MemberIds ?? [targetWidgetId]);
+            if (!await FlushGroupMemberContentAsync(affectedMemberIds))
+            {
+                return false;
+            }
+
             bool preserveRaisedLayer = ShouldPreserveRaisedWidgetLayer(
                 sourceGroup?.ActiveMemberId ?? sourceWidgetId,
                 targetGroup?.ActiveMemberId ?? targetWidgetId);
@@ -1055,7 +1063,10 @@ public sealed partial class WidgetManager
                     continue;
                 }
 
-                RetireLoadedWindowForGroup(memberId, keepConfigVisible: mergedGroup.IsVisible);
+                if (!await RetireLoadedWindowForGroupAsync(memberId, keepConfigVisible: mergedGroup.IsVisible))
+                {
+                    throw new IOException($"Widget content could not be saved before retiring '{memberId}'.");
+                }
             }
 
             if (sourceGroup is not null &&
@@ -1176,8 +1187,12 @@ public sealed partial class WidgetManager
         {
             try
             {
-                RetireSpecificLoadedWindowForGroup(
-                    host.Config.Id, host, keepConfigVisible: committedGroup.IsVisible);
+                if (!await RetireSpecificLoadedWindowForGroupAsync(
+                        host.Config.Id, host, keepConfigVisible: committedGroup.IsVisible))
+                {
+                    App.Log($"[WidgetGroup] Retained host with pending edits during committed merge recovery id={host.Config.Id}");
+                    return false;
+                }
             }
             catch (Exception retirementError)
             {
@@ -1186,7 +1201,10 @@ public sealed partial class WidgetManager
                     $"group={committedGroup.Id}: {retirementError}");
                 try
                 {
-                    CloseFailedGroupReplacement(host.Config.Id, host);
+                    if (!CloseFailedGroupReplacement(host.Config.Id, host))
+                    {
+                        return false;
+                    }
                 }
                 catch (Exception cleanupError)
                 {
@@ -1453,6 +1471,16 @@ public sealed partial class WidgetManager
         if (!_contentWindowRegistration.CanRebind(targetConfig.Id, persistentWindow))
         {
             App.Log($"[WidgetGroup] In-place switch rejected: content registration missing or conflicting id={targetConfig.Id}");
+            return false;
+        }
+
+        // Flush the current and cached members before taking ownership of a
+        // cached target or preparing the visual transition. A failed write
+        // must leave the existing Surface and its content cache untouched.
+        if (!await persistentWindow.FlushPendingContentEditsAsync())
+        {
+            App.Log(
+                $"[WidgetGroup] In-place switch canceled because pending content could not be saved group={group.Id} target={targetConfig.Id}");
             return false;
         }
 
@@ -1738,6 +1766,10 @@ public sealed partial class WidgetManager
             using IDisposable surfaceSwitch =
                 await _widgetSurfaceSwitchGates.AcquireManyAsync(
                     [group.SurfaceId]);
+            if (!await FlushGroupMemberContentAsync(group.MemberIds))
+            {
+                return false;
+            }
 
             var detachCommitStopwatch = System.Diagnostics.Stopwatch.StartNew();
             string previousActiveId = group.ActiveMemberId;
@@ -1900,9 +1932,12 @@ public sealed partial class WidgetManager
                         {
                             if (!string.Equals(memberId, previousActiveId, StringComparison.Ordinal))
                             {
-                                RetireLoadedWindowForGroup(
-                                    memberId,
-                                    keepConfigVisible: FindConfig(memberId)?.IsVisible == true);
+                                if (!await RetireLoadedWindowForGroupAsync(
+                                        memberId,
+                                        keepConfigVisible: FindConfig(memberId)?.IsVisible == true))
+                                {
+                                    throw new IOException($"Widget content could not be saved before retiring '{memberId}'.");
+                                }
                             }
                         }
 
@@ -1933,9 +1968,12 @@ public sealed partial class WidgetManager
                     {
                         foreach (string memberId in previousMembers)
                         {
-                            RetireLoadedWindowForGroup(
-                                memberId,
-                                keepConfigVisible: FindConfig(memberId)?.IsVisible == true);
+                            if (!await RetireLoadedWindowForGroupAsync(
+                                    memberId,
+                                    keepConfigVisible: FindConfig(memberId)?.IsVisible == true))
+                            {
+                                throw new IOException($"Widget content could not be saved before retiring '{memberId}'.");
+                            }
                         }
 
                         // Closed may arrive after the replacement starts creating.
@@ -2058,6 +2096,10 @@ public sealed partial class WidgetManager
             using IDisposable surfaceSwitch =
                 await _widgetSurfaceSwitchGates.AcquireManyAsync(
                     [group.SurfaceId]);
+            if (!await FlushGroupMemberContentAsync(group.MemberIds))
+            {
+                return false;
+            }
 
             bool preserveRaisedLayer =
                 ShouldPreserveRaisedWidgetLayer(group.ActiveMemberId);
@@ -2120,9 +2162,12 @@ public sealed partial class WidgetManager
             {
                 foreach (WidgetConfig member in members)
                 {
-                    RetireLoadedWindowForGroup(
-                        member.Id,
-                        keepConfigVisible: member.IsVisible);
+                    if (!await RetireLoadedWindowForGroupAsync(
+                            member.Id,
+                            keepConfigVisible: member.IsVisible))
+                    {
+                        throw new IOException($"Widget content could not be saved before retiring '{member.Id}'.");
+                    }
                 }
                 _widgetSurfaces.RemoveSurface(group.SurfaceId);
                 foreach (WidgetConfig member in members.Where(member => member.IsVisible))
@@ -2684,10 +2729,13 @@ public sealed partial class WidgetManager
                 try
                 {
                     bool restoredVisibility = replacementHost.Config.IsVisible;
-                    RetireSpecificLoadedWindowForGroup(
-                        replacementHost.Config.Id,
-                        replacementHost,
-                        keepConfigVisible: restoredVisibility);
+                    if (!await RetireSpecificLoadedWindowForGroupAsync(
+                            replacementHost.Config.Id,
+                            replacementHost,
+                            keepConfigVisible: restoredVisibility))
+                    {
+                        throw new IOException($"Widget content could not be saved before retiring replacement '{replacementHost.Config.Id}'.");
+                    }
                 }
                 catch (Exception retirementError)
                 {
@@ -2696,9 +2744,12 @@ public sealed partial class WidgetManager
                         $"group={originalGroup.Id}: {retirementError}");
                     try
                     {
-                        CloseFailedGroupReplacement(
+                        if (!CloseFailedGroupReplacement(
                             replacementHost.Config.Id,
-                            replacementHost);
+                            replacementHost))
+                        {
+                            return WidgetGroupDetachSurfaceReuseResult.Failed;
+                        }
                     }
                     catch (Exception cleanupError)
                     {
@@ -2707,7 +2758,6 @@ public sealed partial class WidgetManager
                             $"group={originalGroup.Id}: {cleanupError}");
                     }
                 }
-                _widgetSurfaces.UnregisterHost(replacementHost);
             }
 
             _widgetSurfaces.UnregisterHost(detachedHost);
@@ -2946,10 +2996,18 @@ public sealed partial class WidgetManager
         await content.WaitForFirstPresentedFrameAsync(frameTimeout.Token);
     }
 
-    private void CloseFailedGroupReplacement(
+    private bool CloseFailedGroupReplacement(
         string widgetId,
         IDesktopWidgetWindow window)
     {
+        if (window is ContentWidgetWindow pendingContent &&
+            pendingContent.HasPendingContentEdits)
+        {
+            App.Log(
+                $"[WidgetGroup] Kept failed replacement registered and visible because its content is dirty widget={widgetId}");
+            return false;
+        }
+
         try
         {
             if (window is ContentWidgetWindow content)
@@ -2986,6 +3044,7 @@ public sealed partial class WidgetManager
                 $"widget={widgetId}: {ex}");
         }
         CloseFailedCreatedWindow(widgetId, window, preserveVisibility: true);
+        return window is not ContentWidgetWindow closedContent || closedContent.IsClosing;
     }
 
     private async Task RecoverFailedGroupReplacementAsync(
@@ -3043,9 +3102,16 @@ public sealed partial class WidgetManager
         {
             if (originalHost is not null && closed.Add(originalHost))
             {
-                CloseFailedGroupReplacement(
+                if (!CloseFailedGroupReplacement(
                     originalGroup.ActiveMemberId,
-                    originalHost);
+                    originalHost))
+                {
+                    App.Log(
+                        $"[WidgetGroup] Preserving original host after rollback because it still owns pending edits group={originalGroup.Id}");
+                    RaiseWidgetGroupsChanged();
+                    ApplyCapsuleArrangementIfChanged(force: true);
+                    return;
+                }
             }
             _widgetSurfaces.RemoveSurface(originalGroup.SurfaceId);
 
@@ -3126,25 +3192,36 @@ public sealed partial class WidgetManager
         }
     }
 
-    private void RetireLoadedWindowForGroup(string widgetId, bool keepConfigVisible)
+    private async Task<bool> RetireLoadedWindowForGroupAsync(
+        string widgetId,
+        bool keepConfigVisible)
     {
         IDesktopWidgetWindow? window = GetLoadedWindow(widgetId);
         if (window is null)
         {
-            return;
+            return true;
         }
 
-        RetireSpecificLoadedWindowForGroup(
+        return await RetireSpecificLoadedWindowForGroupAsync(
             widgetId,
             window,
             keepConfigVisible);
     }
 
-    private void RetireSpecificLoadedWindowForGroup(
+    private async Task<bool> RetireSpecificLoadedWindowForGroupAsync(
         string widgetId,
         IDesktopWidgetWindow window,
         bool keepConfigVisible)
     {
+        ContentWidgetWindow? contentWindow = window as ContentWidgetWindow;
+        bool previousVisibility = window.Config.IsVisible;
+        if (contentWindow is not null &&
+            !await contentWindow.FlushPendingContentEditsAsync())
+        {
+            App.Log($"[WidgetGroup] Retained host because content save failed during retirement id={widgetId}");
+            return false;
+        }
+
         IWidgetTransientStateContent? transientStateSource =
             window as IWidgetTransientStateContent ??
             (window as ContentWidgetWindow)?.CurrentContent
@@ -3165,42 +3242,80 @@ public sealed partial class WidgetManager
         _suppressClosedVisibilityPersistence.Add(widgetId);
         try
         {
-            RemoveFileWidgetSessionsForHost(window);
-            _widgetSurfaces.UnregisterHost(window);
-            if (window is ContentWidgetWindow content &&
-                _contentWindowRegistration.Unregister(content).Count > 0)
+            window.Config.IsVisible = keepConfigVisible;
+            if (contentWindow is not null)
+            {
+                if (!await contentWindow.CloseWindowAfterFlushAsync())
+                {
+                    window.Config.IsVisible = previousVisibility;
+                    return false;
+                }
+
+                try
+                {
+                    contentWindow.DisposeHostedContentEarly();
+                }
+                catch (Exception ex)
+                {
+                    App.Log($"[WidgetGroup] Content dispose failed after close id={widgetId}: {ex}");
+                }
+            }
+            else
             {
                 try
                 {
-                    (content.CurrentContent as IDisposable)?.Dispose();
+                    Win32Helper.ShowWindow(window.WindowHandle, Win32Helper.SW_HIDE);
                 }
-                catch
+                catch (Exception ex)
                 {
+                    App.Log($"[WidgetGroup] Hide failed id={widgetId}: {ex}");
                 }
-            }
-
-            window.Config.IsVisible = keepConfigVisible;
-            try
-            {
-                Win32Helper.ShowWindow(window.WindowHandle, Win32Helper.SW_HIDE);
-            }
-            catch (Exception ex)
-            {
-                App.Log($"[WidgetGroup] Hide failed id={widgetId}: {ex}");
-            }
-            try
-            {
                 window.CloseWindow();
             }
-            catch (Exception ex)
+
+            RemoveFileWidgetSessionsForHost(window);
+            _widgetSurfaces.UnregisterHost(window);
+            if (contentWindow is not null)
             {
-                App.Log($"[WidgetGroup] Close failed id={widgetId}: {ex}");
+                _contentWindowRegistration.Unregister(contentWindow);
             }
+            return true;
         }
         finally
         {
             _suppressClosedVisibilityPersistence.Remove(widgetId);
         }
+    }
+
+    private async Task<bool> FlushGroupMemberContentAsync(
+        IEnumerable<string> memberIds)
+    {
+        HashSet<ContentWidgetWindow> windows =
+            new(ReferenceEqualityComparer.Instance);
+        foreach (string memberId in memberIds.Distinct(StringComparer.Ordinal))
+        {
+            if (_contentWidgets.TryGetValue(memberId, out ContentWidgetWindow? registered))
+            {
+                windows.Add(registered);
+            }
+
+            if (GetLoadedWindow(memberId) is ContentWidgetWindow loaded)
+            {
+                windows.Add(loaded);
+            }
+        }
+
+        foreach (ContentWidgetWindow window in windows)
+        {
+            if (!await window.FlushPendingContentEditsAsync())
+            {
+                App.Log(
+                    $"[WidgetGroup] Topology change canceled because content could not be saved member={window.Identity.WidgetId}");
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private void RaiseWidgetGroupsChanged()

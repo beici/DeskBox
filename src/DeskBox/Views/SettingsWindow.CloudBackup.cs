@@ -530,6 +530,7 @@ public sealed partial class SettingsWindow
                 throw new InvalidOperationException("The pending restore is no longer available.");
             }
 
+            await _appActions.FlushPendingWidgetEditsAsync();
             AppRelaunchScheduleResult relaunch = _backupRestoreActions.ScheduleRelaunch();
             if (!relaunch.Started)
             {
@@ -543,7 +544,17 @@ public sealed partial class SettingsWindow
             }
 
             restartScheduled = true;
-            await _backupRestoreActions.ShutdownForRestartAsync();
+            try
+            {
+                await _backupRestoreActions.ShutdownForRestartAsync();
+            }
+            catch
+            {
+                restartScheduled = false;
+                await _backupRestoreActions.CancelScheduledRelaunchAsync();
+                await _backupRestoreActions.CancelPendingRestoreAsync();
+                throw;
+            }
         }
         // A mid-download cancellation with a still-current visit is a
         // transport failure (timeout/disconnect), not staleness — let it

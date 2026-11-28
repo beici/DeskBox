@@ -309,6 +309,7 @@
   "Todo.Detail.Notes": "নোট",
   "Todo.Detail.NotesPlaceholder": "Markdown দিয়ে নোট যোগ করুন",
   "Todo.Detail.NotesSaveFailed": "নোট সংরক্ষণ করা যায়নি",
+  "Lifecycle.PendingTodoSaveShutdownReason": "DeskBox অপেক্ষমাণ Todo পরিবর্তনগুলি সংরক্ষণ করছে। সংরক্ষণ শেষ হলে আবার সাইন আউট করার চেষ্টা করুন।",
   "Todo.Detail.MoreActions": "আরও কাজ",
   "Todo.Detail.ResizePanes": "কাজের তালিকা ও বিস্তারিত অংশের আকার বদলান",
   "Settings.Todo.Layout.Title": "লেআউট ও বিস্তারিত",

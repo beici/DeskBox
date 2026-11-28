@@ -309,6 +309,7 @@
   "Todo.Detail.Notes": "Notas",
   "Todo.Detail.NotesPlaceholder": "Adicionar notas com Markdown",
   "Todo.Detail.NotesSaveFailed": "Não foi possível salvar as notas",
+  "Lifecycle.PendingTodoSaveShutdownReason": "O DeskBox está salvando alterações pendentes do Todo. Tente sair novamente quando o salvamento terminar.",
   "Todo.Detail.MoreActions": "Mais ações",
   "Todo.Detail.ResizePanes": "Redimensionar a lista de tarefas e os detalhes",
   "Settings.Todo.Layout.Title": "Layout e detalhes",

@@ -566,24 +566,30 @@ public sealed partial class TodoWidgetContent
         ShowTodoStatus("Todo.Status.Saved");
     }
 
-    private void CommitOrCloseTodoInlineEdit()
+    private async Task<bool> CommitTodoInlineEditAsync()
     {
         if (_editingItem is { } editingItem &&
             TodoInlineEditor is { Visibility: Visibility.Visible } &&
             ViewModel is { } vm)
         {
             string editedText = TodoInlineEditor.Text;
-            CloseTodoEdit();
-            if (!string.IsNullOrWhiteSpace(editedText) &&
-                !string.Equals(editingItem.Text, editedText.Trim(), StringComparison.Ordinal))
+            if (string.IsNullOrWhiteSpace(editedText))
             {
-                _ = vm.UpdateItemTextAsync(editingItem.Id, editedText);
+                CloseTodoEdit();
+                return true;
             }
 
-            return;
+            if (!await vm.UpdateItemTextAsync(editingItem.Id, editedText))
+            {
+                return false;
+            }
+
+            CloseTodoEdit();
+            return true;
         }
 
         CloseTodoEdit();
+        return ViewModel is null || await ViewModel.FlushPendingChangesAsync();
     }
 
     private void CloseTodoEdit()

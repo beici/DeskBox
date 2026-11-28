@@ -309,6 +309,7 @@
   "Todo.Detail.Notes": "नोट्स",
   "Todo.Detail.NotesPlaceholder": "Markdown में नोट्स जोड़ें",
   "Todo.Detail.NotesSaveFailed": "नोट्स सहेजे नहीं जा सके",
+  "Lifecycle.PendingTodoSaveShutdownReason": "DeskBox लंबित Todo बदलाव सहेज रहा है। सहेजना पूरा होने के बाद फिर से साइन आउट करें।",
   "Todo.Detail.MoreActions": "ज़्यादा कार्रवाइयाँ",
   "Todo.Detail.ResizePanes": "कार्य सूची और विवरण का आकार बदलें",
   "Settings.Todo.Layout.Title": "लेआउट और विवरण",

@@ -578,6 +578,9 @@ public partial class SettingsViewModel
         return result;
     }
 
+    public Task CancelDownloadedUpdateInstallAsync() =>
+        _appUpdateService.CancelInstallerHelperAsync();
+
     private void ApplyCachedUpdateResult()
     {
         if (_appUpdateService.LastCheckResult is { } result)

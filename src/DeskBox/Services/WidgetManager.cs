@@ -2444,6 +2444,13 @@ public sealed partial class WidgetManager
             return await RunOnUiThreadAsync(() => RemoveWidgetAsync(widgetId, removalAction, ownerWindowHandle));
         }
 
+        if (_contentWidgets.TryGetValue(widgetId, out ContentWidgetWindow? pendingWindow) &&
+            !await pendingWindow.FlushPendingContentEditsAsync())
+        {
+            App.Log($"[WidgetManager] Removal retained because pending content could not be saved widget={widgetId}");
+            return false;
+        }
+
         var config = FindConfig(widgetId);
         if (config is not null)
         {
@@ -2491,6 +2498,13 @@ public sealed partial class WidgetManager
             }
 
         }
+
+        if (_contentWidgets.TryGetValue(widgetId, out pendingWindow) &&
+            !await pendingWindow.FlushPendingContentEditsAsync())
+        {
+            App.Log($"[WidgetManager] Removal retained after preparation because pending content could not be saved widget={widgetId}");
+            return false;
+        }
         _deletedWidgetIds.Add(widgetId);
 
         if (_fileWidgets.TryGetValue(widgetId, out var fileSession))
@@ -2502,7 +2516,6 @@ public sealed partial class WidgetManager
         if (_contentWidgets.TryGetValue(widgetId, out var contentWindow))
         {
             App.Log($"[WidgetManager] Retiring content widget window for delete: {widgetId}");
-            _contentWindowRegistration.UnregisterIfMatch(widgetId, contentWindow);
             try
             {
                 await contentWindow.PlayDeleteExitAnimationAsync();
@@ -2511,6 +2524,13 @@ public sealed partial class WidgetManager
             {
                 App.Log($"[WidgetManager] Delete exit animation failed: {ex.Message}");
             }
+            if (!await contentWindow.FlushPendingContentEditsAsync())
+            {
+                _deletedWidgetIds.Remove(widgetId);
+                App.Log($"[WidgetManager] Removal canceled because pending content changed during close animation widget={widgetId}");
+                return false;
+            }
+            _contentWindowRegistration.UnregisterIfMatch(widgetId, contentWindow);
             // Explicitly dispose content (e.g. MusicWidgetViewModel) BEFORE
             // closing the window.  The Closed event handler also calls
             // DisposeContent, but if the event is delayed or fails, the
@@ -3110,6 +3130,14 @@ public sealed partial class WidgetManager
     /// </summary>
     public void CloseAll()
     {
+        if (_contentWidgets.Values
+            .DistinctBy(candidate => candidate.WindowHandle)
+            .Any(window => window.HasPendingContentEdits))
+        {
+            App.Log("[WidgetManager] Synchronous CloseAll refused because widget content still has pending edits.");
+            return;
+        }
+
         CancelAllWidgetSurfaceSwitches();
         StopTrayLayerRestoreMonitor();
         StopDesktopPinnedBeddingWatchdog();
@@ -3162,6 +3190,52 @@ public sealed partial class WidgetManager
         _widgetSurfaces.Clear();
         _widgetSurfaceSwitchGates.Clear();
         _sessionManager.MarkHidden("close-all");
+    }
+
+    internal async Task<bool> CloseAllAsync()
+    {
+        if (!HasUiThreadAccess())
+        {
+            return await RunOnUiThreadAsync(CloseAllAsync);
+        }
+
+        ContentWidgetWindow[] windows = _contentWidgets.Values
+            .DistinctBy(candidate => candidate.WindowHandle)
+            .ToArray();
+        foreach (ContentWidgetWindow window in windows)
+        {
+            if (!await window.FlushPendingContentEditsAsync())
+            {
+                App.Log(
+                    $"[WidgetManager] Shutdown retained widget windows because pending content could not be saved id={window.Identity.WidgetId}");
+                return false;
+            }
+        }
+
+        CloseAll();
+        return windows.All(window => window.IsClosing || !window.HasPendingContentEdits);
+    }
+
+    internal async Task<bool> FlushPendingContentEditsAsync()
+    {
+        if (!HasUiThreadAccess())
+        {
+            return await RunOnUiThreadAsync(FlushPendingContentEditsAsync);
+        }
+
+        foreach (ContentWidgetWindow window in _contentWidgets.Values
+                     .DistinctBy(candidate => candidate.WindowHandle)
+                     .ToArray())
+        {
+            if (!await window.FlushPendingContentEditsAsync())
+            {
+                App.Log(
+                    $"[WidgetManager] Pending widget edits could not be saved; lifecycle operation canceled id={window.Identity.WidgetId}");
+                return false;
+            }
+        }
+
+        return true;
     }
 
     public int GetDefaultManagedStorageWidgetCount()

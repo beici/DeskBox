@@ -118,6 +118,8 @@ public sealed partial class AppUpdateService : IAppUpdateService
     private string? _lastDownloadedSha256;
     private int _downloadInProgress;
     private volatile bool _installerHelperArmed;
+    private readonly object _installerHelperGate = new();
+    private Process? _installerHelperProcess;
 
     public string? LastDownloadedInstallerPath => _lastDownloadedInstallerPath;
     public bool IsDownloadInProgress => Volatile.Read(ref _downloadInProgress) != 0;
@@ -859,18 +861,42 @@ public sealed partial class AppUpdateService : IAppUpdateService
 
             // Latch right before launch and clear if Process.Start fails so a
             // failed helper start does not permanently suppress cleanup.
-            _installerHelperArmed = true;
-            if (Process.Start(startInfo) is null)
+            lock (_installerHelperGate)
             {
-                _installerHelperArmed = false;
+                if (_installerHelperArmed)
+                {
+                    return AppUpdateInstallResult.Failed("An update helper is already waiting for DeskBox to exit.");
+                }
+
+                _installerHelperArmed = true;
+            }
+
+            Process? helper = Process.Start(startInfo);
+            if (helper is null)
+            {
+                lock (_installerHelperGate)
+                {
+                    _installerHelperArmed = false;
+                }
+
                 return AppUpdateInstallResult.Failed("DeskBox.Updater.exe did not start.");
+            }
+
+            lock (_installerHelperGate)
+            {
+                _installerHelperProcess = helper;
             }
 
             return AppUpdateInstallResult.Started();
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or System.ComponentModel.Win32Exception)
         {
-            _installerHelperArmed = false;
+            lock (_installerHelperGate)
+            {
+                _installerHelperArmed = false;
+                _installerHelperProcess?.Dispose();
+                _installerHelperProcess = null;
+            }
             int? nativeError = ex is System.ComponentModel.Win32Exception win32 ? win32.NativeErrorCode : null;
             App.Log(
                 $"[Update] StartInstallerHelper failed: exception={ex.GetType().Name} " +
@@ -883,6 +909,41 @@ public sealed partial class AppUpdateService : IAppUpdateService
 
             return AppUpdateInstallResult.Failed(ex.Message);
         }
+    }
+
+    public Task CancelInstallerHelperAsync()
+    {
+        Process? helper;
+        lock (_installerHelperGate)
+        {
+            helper = _installerHelperProcess;
+            _installerHelperProcess = null;
+            _installerHelperArmed = false;
+        }
+
+        if (helper is null)
+        {
+            return Task.CompletedTask;
+        }
+
+        try
+        {
+            if (!helper.HasExited)
+            {
+                helper.Kill(entireProcessTree: true);
+                App.Log("[Update] Canceled pending installer helper after shutdown preflight failure.");
+            }
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception)
+        {
+            App.Log($"[Update] Could not cancel pending installer helper: {ex.Message}");
+        }
+        finally
+        {
+            helper.Dispose();
+        }
+
+        return Task.CompletedTask;
     }
 
     internal static bool IsPolicyOrSignatureBlockWin32Error(int nativeErrorCode)

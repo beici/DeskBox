@@ -309,6 +309,7 @@
   "Todo.Detail.Notes": "メモ",
   "Todo.Detail.NotesPlaceholder": "Markdown でメモを追加",
   "Todo.Detail.NotesSaveFailed": "メモを保存できませんでした",
+  "Lifecycle.PendingTodoSaveShutdownReason": "DeskBox は未保存の Todo の変更を保存しています。保存が完了したら、もう一度サインアウトしてください。",
   "Todo.Detail.MoreActions": "その他の操作",
   "Todo.Detail.ResizePanes": "タスクリストと詳細の幅を調整",
   "Settings.Todo.Layout.Title": "レイアウトと詳細",

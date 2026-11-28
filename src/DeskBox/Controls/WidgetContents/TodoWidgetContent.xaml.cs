@@ -160,9 +160,15 @@ public sealed partial class TodoWidgetContent : UserControl, IDisposable
         get => DataContext as TodoWidgetViewModel;
         set
         {
-            if (DataContext is TodoWidgetViewModel oldViewModel)
+            if (DataContext is TodoWidgetViewModel oldViewModel &&
+                !ReferenceEquals(oldViewModel, value))
             {
-                _ = SaveActiveNotesAsync(keepEditing: false);
+                if (HasPendingEdits)
+                {
+                    throw new InvalidOperationException(
+                        "Todo content cannot change view-model ownership before pending edits are saved.");
+                }
+
                 _notesAutosaveTimer.Stop();
                 _titleAutosaveTimer.Stop();
                 _notesEditingItemId = null;
@@ -280,16 +286,9 @@ public sealed partial class TodoWidgetContent : UserControl, IDisposable
         _detailTransitionGeneration++;
         _notesAutosaveTimer.Stop();
         _titleAutosaveTimer.Stop();
-        if (!_isDisposed && !_isFlushingTeardown)
-        {
-            _ = SaveActiveNotesAsync(keepEditing: false);
-            _ = FlushDetailTitleAsync(finalizeBlankDraft: false, closeDetailOnFinalize: false);
-            CommitOrCloseTodoInlineEdit();
-        }
-        else
-        {
-            CloseTodoEdit();
-        }
+        // Unloaded is not a persistence boundary: group switches can unload a
+        // view that remains cached. Durable edits are flushed by the owning
+        // adapter before hibernation or disposal.
 
         if (DetailPage is not null)
         {
@@ -1377,9 +1376,14 @@ public sealed partial class TodoWidgetContent : UserControl, IDisposable
             }
 
             if (!string.IsNullOrWhiteSpace(trimmed) &&
-                !string.Equals(item.Text, trimmed, StringComparison.Ordinal))
+                !await ViewModel.UpdateItemTextAsync(item.Id, currentText))
             {
-                await ViewModel.UpdateItemTextAsync(item.Id, currentText);
+                return null;
+            }
+            else if (string.IsNullOrWhiteSpace(trimmed) &&
+                     !await ViewModel.FlushPendingChangesAsync())
+            {
+                return null;
             }
 
             if (closeDetailOnFinalize)
@@ -1473,33 +1477,118 @@ public sealed partial class TodoWidgetContent : UserControl, IDisposable
     private bool _isDisposed;
     private bool _isFlushingTeardown;
 
-    internal void FlushPendingEditsBeforeTeardown()
+    internal bool HasPendingEdits
+    {
+        get
+        {
+            if (ViewModel is not { } viewModel)
+            {
+                return false;
+            }
+
+            if (viewModel.HasPendingChanges)
+            {
+                return true;
+            }
+
+            if (_editingItem is { } editingItem &&
+                TodoInlineEditor is { Visibility: Visibility.Visible } &&
+                !string.Equals(
+                    editingItem.Text,
+                    TodoInlineEditor.Text?.Trim(),
+                    StringComparison.Ordinal))
+            {
+                return true;
+            }
+
+            if (viewModel.SelectedDetailItem is not { } detailItem)
+            {
+                return false;
+            }
+
+            if (DetailTitleTextBox is not null &&
+                !string.Equals(
+                    detailItem.Text,
+                    DetailTitleTextBox.Text?.Trim(),
+                    StringComparison.Ordinal) &&
+                (!viewModel.IsCreatingDetailItem ||
+                 !string.IsNullOrWhiteSpace(DetailTitleTextBox.Text)))
+            {
+                return true;
+            }
+
+            if (_notesEditingItemId is not null &&
+                DetailNotesEditor is not null &&
+                !string.Equals(
+                    detailItem.Notes,
+                    DetailNotesEditor.Text,
+                    StringComparison.Ordinal))
+            {
+                return true;
+            }
+
+            if (DetailStepsItemsControl is not null)
+            {
+                for (int index = 0; index < DetailStepsItemsControl.Items.Count; index++)
+                {
+                    if (DetailStepsItemsControl.ContainerFromIndex(index) is DependencyObject container &&
+                        FindVisualChild<TextBox>(container, "DetailStepTextBox") is { } stepTextBox &&
+                        stepTextBox.DataContext is TodoStepViewModel step &&
+                        !string.Equals(
+                            step.Text,
+                            stepTextBox.Text?.Trim(),
+                            StringComparison.Ordinal))
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            return false;
+        }
+    }
+
+    internal async Task<bool> FlushPendingEditsBeforeTeardownAsync()
     {
         if (_isDisposed || _isFlushingTeardown)
         {
-            return;
+            return !_isFlushingTeardown &&
+                ViewModel?.HasPendingChanges != true;
         }
 
         _isFlushingTeardown = true;
         try
         {
-            CommitOrCloseTodoInlineEdit();
             if (ViewModel is not { } vm)
             {
-                return;
+                return true;
+            }
+
+            if (!await CommitTodoInlineEditAsync() ||
+                !await SaveActiveNotesAsync(keepEditing: false))
+            {
+                return false;
             }
 
             if (vm.SelectedDetailItem is { } detailItem)
             {
-                if (vm.IsCreatingDetailItem)
+                if (!vm.IsCreatingDetailItem &&
+                    DetailTitleTextBox is not null &&
+                    string.IsNullOrWhiteSpace(DetailTitleTextBox.Text))
                 {
-                    _ = vm.FinalizeDetailAsync(DetailTitleTextBox?.Text, closeDetail: false);
+                    // Empty titles are invalid for persisted tasks. Restore the
+                    // last saved title so this editor no longer blocks teardown.
+                    detailItem.EditText = detailItem.Text;
                 }
-                else if (DetailTitleTextBox is not null &&
-                         !string.IsNullOrWhiteSpace(DetailTitleTextBox.Text) &&
-                         !string.Equals(detailItem.Text, DetailTitleTextBox.Text.Trim(), StringComparison.Ordinal))
+
+                TodoItemViewModel? finalized = await FlushDetailTitleAsync(
+                    finalizeBlankDraft: false,
+                    closeDetailOnFinalize: false);
+                if (vm.IsCreatingDetailItem &&
+                    !string.IsNullOrWhiteSpace(DetailTitleTextBox?.Text) &&
+                    finalized is null)
                 {
-                    _ = vm.UpdateItemTextAsync(detailItem.Id, DetailTitleTextBox.Text);
+                    return false;
                 }
             }
 
@@ -1512,20 +1601,32 @@ public sealed partial class TodoWidgetContent : UserControl, IDisposable
                     if (DetailStepsItemsControl.ContainerFromIndex(index) is DependencyObject container &&
                         FindVisualChild<TextBox>(container, "DetailStepTextBox") is { } stepTextBox &&
                         stepTextBox.DataContext is TodoStepViewModel step &&
-                        !string.IsNullOrWhiteSpace(stepTextBox.Text) &&
-                        !string.Equals(step.Text, stepTextBox.Text.Trim(), StringComparison.Ordinal))
+                        !string.Equals(step.Text, stepTextBox.Text?.Trim(), StringComparison.Ordinal))
                     {
-                        _ = vm.UpdateStepTextAsync(persistedDetailItem.Id, step.Id, stepTextBox.Text);
+                        if (string.IsNullOrWhiteSpace(stepTextBox.Text))
+                        {
+                            // Match LostFocus behavior: blank step text is invalid,
+                            // so restore the persisted value before teardown.
+                            stepTextBox.Text = step.Text;
+                            continue;
+                        }
+
+                        if (!await vm.UpdateStepTextAsync(
+                                persistedDetailItem.Id,
+                                step.Id,
+                                stepTextBox.Text))
+                        {
+                            return false;
+                        }
                     }
                 }
             }
 
             _titleAutosaveTimer.Stop();
             _notesAutosaveTimer.Stop();
-            if (_notesEditingItemId is not null)
-            {
-                _ = SaveActiveNotesAsync(keepEditing: false);
-            }
+            CloseTodoEdit();
+            bool saved = await vm.FlushPendingChangesAsync();
+            return saved && !vm.HasPendingChanges;
         }
         finally
         {
@@ -1540,7 +1641,12 @@ public sealed partial class TodoWidgetContent : UserControl, IDisposable
             return;
         }
 
-        FlushPendingEditsBeforeTeardown();
+        if (HasPendingEdits)
+        {
+            App.Log("[Todo] Refusing to dispose content while edits are pending.");
+            return;
+        }
+
         CancelAllCompletionDwells();
         _isDisposed = true;
         ReleaseTransientRenderingSubscriptions();

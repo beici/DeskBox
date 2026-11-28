@@ -119,6 +119,25 @@ public sealed partial class ContentWidgetWindow : WidgetWindowBase, IDesktopWidg
     protected override bool TryHibernateCollapsedContent() =>
         _contentHost.TryHibernateCurrentContentView() |
         HibernateCollapsedInactiveGroupContents() > 0;
+    protected override async Task<bool> TryHibernateCollapsedContentAsync()
+    {
+        bool CanHibernate() => !IsClosing && IsTargetCollapsed;
+        if (!CanHibernate())
+        {
+            return false;
+        }
+
+        bool currentReleased = await _contentHost.TryHibernateCurrentContentViewAsync(CanHibernate);
+        if (!CanHibernate())
+        {
+            return currentReleased;
+        }
+
+        int cachedReleased = await HibernateCollapsedInactiveGroupContentsAsync(
+            evictIdleAdapters: false,
+            CanHibernate);
+        return currentReleased || cachedReleased > 0;
+    }
     protected override bool EnsureCollapsedContentViewAttached() =>
         _contentHost.EnsureCurrentContentViewAttached();
     protected override bool IsCompactExpansionWarmupContentReady =>
@@ -1445,10 +1464,72 @@ IsHideAnimationRunning = true;
             return;
         }
 
+        if (HasPendingContentEdits)
+        {
+            App.Log(
+                $"[ContentWidget] Refusing synchronous close with pending edits id={_config.Id}");
+            return;
+        }
+
         IsClosing = true;
         TrayAnimation.RevealWindowForTrayShow();
         WidgetLayerService.ReleaseWindow(HWnd);
         Close();
+    }
+
+    internal bool HasPendingContentEdits =>
+        EnumerateOwnedContents().Any(content =>
+            content is IWidgetContentAsyncLifecycle { HasPendingChanges: true });
+
+    internal IEnumerable<IWidgetContent> EnumerateOwnedContents()
+    {
+        HashSet<IWidgetContent> seen = new(ReferenceEqualityComparer.Instance);
+        foreach (IWidgetContent content in _contentHost.EnumerateOwnedContents())
+        {
+            if (seen.Add(content))
+            {
+                yield return content;
+            }
+        }
+
+        foreach (IWidgetContent content in _cachedGroupContents.Values)
+        {
+            if (seen.Add(content))
+            {
+                yield return content;
+            }
+        }
+    }
+
+    internal async Task<bool> FlushPendingContentEditsAsync()
+    {
+        if (IsClosing)
+        {
+            return !HasPendingContentEdits;
+        }
+
+        IWidgetContent[] ownedContents = EnumerateOwnedContents().ToArray();
+        foreach (IWidgetContent content in ownedContents)
+        {
+            if (content is IWidgetContentAsyncLifecycle lifecycle &&
+                !await lifecycle.FlushPendingChangesAsync())
+            {
+                return false;
+            }
+        }
+
+        return !HasPendingContentEdits;
+    }
+
+    internal async Task<bool> CloseWindowAfterFlushAsync()
+    {
+        if (!await FlushPendingContentEditsAsync())
+        {
+            return false;
+        }
+
+        CloseWindow();
+        return IsClosing;
     }
 
     // ── Event setup ────────────────────────────────────────────

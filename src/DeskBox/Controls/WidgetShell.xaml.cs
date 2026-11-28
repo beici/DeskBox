@@ -2183,7 +2183,8 @@ public sealed partial class WidgetShell : UserControl
             _isContentSnapshotTransitionActive ||
             OutgoingContentPresenter.Content is not null ||
             _hostedContent is not DeskBox.Controls.WidgetContents.WidgetContentAdapterBase adapter ||
-            !adapter.HasMaterializedView)
+            !adapter.HasMaterializedView ||
+            adapter.HasPendingLifecycleChanges)
         {
             return false;
         }
@@ -2191,7 +2192,55 @@ public sealed partial class WidgetShell : UserControl
         AbortCompactExpansionRenderWarmup();
         EndShellDragSession(notifyCompact: true);
         ShellContent = null;
-        return adapter.HibernateCollapsedView();
+        if (adapter.HibernateCollapsedView())
+        {
+            return true;
+        }
+
+        ShellContent = adapter.View;
+        return false;
+    }
+
+    internal async Task<bool> HibernateHostedContentViewAsync(
+        Func<bool>? canHibernate = null)
+    {
+        if ((!_isCollapsed && IsHostWindowVisible) ||
+            _isCompactTransitionActive ||
+            _isContentSnapshotTransitionActive ||
+            OutgoingContentPresenter.Content is not null ||
+            _hostedContent is not WidgetContentAdapterBase adapter ||
+            !adapter.HasMaterializedView)
+        {
+            return false;
+        }
+
+        if (adapter is IWidgetContentAsyncLifecycle lifecycle &&
+            !await lifecycle.FlushPendingChangesAsync())
+        {
+            return false;
+        }
+
+        if ((canHibernate is not null && !canHibernate()) ||
+            (! _isCollapsed && IsHostWindowVisible) ||
+            _isCompactTransitionActive ||
+            _isContentSnapshotTransitionActive ||
+            OutgoingContentPresenter.Content is not null ||
+            !ReferenceEquals(adapter, _hostedContent) ||
+            adapter.HasPendingLifecycleChanges)
+        {
+            return false;
+        }
+
+        AbortCompactExpansionRenderWarmup();
+        EndShellDragSession(notifyCompact: true);
+        ShellContent = null;
+        if (adapter.HibernateCollapsedView())
+        {
+            return true;
+        }
+
+        ShellContent = adapter.View;
+        return false;
     }
 
     internal bool EnsureHostedContentViewAttached()
@@ -2219,7 +2268,42 @@ public sealed partial class WidgetShell : UserControl
             OutgoingContentPresenter.Content is not null ||
             ReferenceEquals(content, _hostedContent) ||
             content is not DeskBox.Controls.WidgetContents.WidgetContentAdapterBase adapter ||
+            !adapter.HasMaterializedView ||
+            adapter.HasPendingLifecycleChanges)
+        {
+            return false;
+        }
+
+        return adapter.HibernateCollapsedView();
+    }
+
+    internal async Task<bool> HibernateDetachedGroupMemberViewAsync(
+        IWidgetContent content,
+        Func<bool>? canHibernate = null)
+    {
+        if (_isCompactTransitionActive ||
+            _isContentSnapshotTransitionActive ||
+            OutgoingContentPresenter.Content is not null ||
+            ReferenceEquals(content, _hostedContent) ||
+            content is not WidgetContentAdapterBase adapter ||
             !adapter.HasMaterializedView)
+        {
+            return false;
+        }
+
+        if (adapter is IWidgetContentAsyncLifecycle lifecycle &&
+            !await lifecycle.FlushPendingChangesAsync())
+        {
+            return false;
+        }
+
+        if ((canHibernate is not null && !canHibernate()) ||
+            _isCompactTransitionActive ||
+            _isContentSnapshotTransitionActive ||
+            OutgoingContentPresenter.Content is not null ||
+            ReferenceEquals(content, _hostedContent) ||
+            !ReferenceEquals(adapter, content) ||
+            adapter.HasPendingLifecycleChanges)
         {
             return false;
         }

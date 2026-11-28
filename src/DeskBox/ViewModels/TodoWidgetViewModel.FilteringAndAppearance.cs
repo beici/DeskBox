@@ -123,6 +123,75 @@ public sealed partial class TodoWidgetViewModel
 
     internal async Task<bool> SaveAsync()
     {
+        Interlocked.Increment(ref _mutationGeneration);
+        return await PersistPendingChangesAsync();
+    }
+
+    internal async Task<bool> FlushPendingChangesAsync()
+    {
+        return !HasPendingChanges || await PersistPendingChangesAsync();
+    }
+
+    private async Task<bool> PersistThroughGenerationAsync(long requiredGeneration)
+    {
+        await _saveGate.WaitAsync();
+        try
+        {
+            while (Interlocked.Read(ref _persistedGeneration) < requiredGeneration)
+            {
+                long snapshotGeneration = Interlocked.Read(ref _mutationGeneration);
+                TodoWidgetData snapshot = CreatePersistenceSnapshot();
+                await _store.SaveAsync(snapshot);
+                Interlocked.Exchange(ref _persistedGeneration, snapshotGeneration);
+            }
+
+            return true;
+        }
+        catch (Exception ex)
+        {
+            App.Log($"[Todo] Quick-add commit failed: {ex}");
+            SaveFailed?.Invoke(this, EventArgs.Empty);
+            return false;
+        }
+        finally
+        {
+            _saveGate.Release();
+        }
+    }
+
+    private async Task<bool> PersistPendingChangesAsync()
+    {
+        await _saveGate.WaitAsync();
+        try
+        {
+            while (HasPendingChanges)
+            {
+                long snapshotGeneration = Interlocked.Read(ref _mutationGeneration);
+                TodoWidgetData snapshot = CreatePersistenceSnapshot();
+                await _store.SaveAsync(snapshot);
+                Interlocked.Exchange(ref _persistedGeneration, snapshotGeneration);
+            }
+
+            return true;
+        }
+        catch (Exception ex)
+        {
+            // The in-memory state is what the user already sees and stays
+            // authoritative — the next successful save persists the same
+            // state. Report the failure instead of letting it escape into a
+            // fire-and-forget/async void caller where it would be lost.
+            App.Log($"[Todo] Save failed: {ex}");
+            SaveFailed?.Invoke(this, EventArgs.Empty);
+            return false;
+        }
+        finally
+        {
+            _saveGate.Release();
+        }
+    }
+
+    private TodoWidgetData CreatePersistenceSnapshot()
+    {
         NormalizeSortOrders();
         var liveIds = new HashSet<string>(
             Items.Select(item => item.Item.Id),
@@ -136,29 +205,16 @@ public sealed partial class TodoWidgetViewModel
             .ToList();
         _tombstones.Clear();
         _tombstones.AddRange(persistedTombstones);
-        try
+
+        // A queued store write must own its full snapshot. Item and
+        // attachment lists can change while the file writer is awaiting I/O;
+        // sharing those lists would make committed references differ from the
+        // state the caller submitted.
+        return TodoWidgetStore.CloneData(new TodoWidgetData
         {
-            // A queued store write must own its full snapshot. Item and
-            // attachment lists can change while the file writer is awaiting
-            // I/O; sharing those lists would make its committed references
-            // differ from the state the caller submitted.
-            TodoWidgetData snapshot = TodoWidgetStore.CloneData(new TodoWidgetData
-            {
-                Items = Items.Select(item => item.Item).Concat(persistedTombstones).ToList()
-            });
-            await _store.SaveAsync(snapshot);
-            return true;
-        }
-        catch (Exception ex)
-        {
-            // The in-memory state is what the user already sees and stays
-            // authoritative — the next successful save persists the same
-            // state. Report the failure instead of letting it escape into a
-            // fire-and-forget/async void caller where it would be lost.
-            App.Log($"[Todo] Save failed: {ex}");
-            SaveFailed?.Invoke(this, EventArgs.Empty);
-            return false;
-        }
+            Items = Items.Select(item => item.Item).Concat(persistedTombstones).ToList(),
+            QuickAddDraft = CreateQuickAddDraftSnapshot()
+        });
     }
 
     private void RefreshVisibleItems(TodoItemViewModel? preferredMovedItem = null)

@@ -20,7 +20,8 @@ public sealed class TodoWidgetContentAdapter :
     IWidgetResponsiveLayoutContent,
     IWidgetInteractiveResizeContent,
     IWidgetGroupContentCacheable,
-    IWidgetPerformanceAwareContent
+    IWidgetPerformanceAwareContent,
+    IWidgetContentAsyncLifecycle
 {
     public TodoWidgetContentAdapter(WidgetConfig config, LocalizationService localizationService)
         : this(config, new TodoWidgetStore(config.Id), localizationService)
@@ -68,6 +69,27 @@ public sealed class TodoWidgetContentAdapter :
     }
 
     public TodoWidgetViewModel ViewModel { get; }
+
+    public bool HasPendingChanges =>
+        ViewModel.HasPendingChanges ||
+        MaterializedView is TodoWidgetContent todoContent && todoContent.HasPendingEdits;
+
+    public async Task<bool> FlushPendingChangesAsync()
+    {
+        if (IsDisposed)
+        {
+            return !ViewModel.HasPendingChanges;
+        }
+
+        if (MaterializedView is TodoWidgetContent todoContent &&
+            !await todoContent.FlushPendingEditsBeforeTeardownAsync())
+        {
+            return false;
+        }
+
+        bool saved = await ViewModel.FlushPendingChangesAsync();
+        return saved && !ViewModel.HasPendingChanges;
+    }
 
     public bool IsReadyForReuse => ViewModel.IsInitialized && !IsDisposed;
 
@@ -187,13 +209,8 @@ public sealed class TodoWidgetContentAdapter :
         }
     }
 
-    internal void FlushPendingEditsForShutdown()
-    {
-        if (!IsDisposed && MaterializedView is TodoWidgetContent todoContent)
-        {
-            todoContent.FlushPendingEditsBeforeTeardown();
-        }
-    }
+    internal Task<bool> FlushPendingEditsForShutdownAsync() =>
+        FlushPendingChangesAsync();
 
     internal void RefreshForDateRollover()
     {
@@ -549,7 +566,6 @@ public sealed class TodoWidgetContentAdapter :
     {
         if (view is TodoWidgetContent todoContent)
         {
-            todoContent.FlushPendingEditsBeforeTeardown();
             todoContent.FeedbackRequested -= TodoContent_FeedbackRequested;
             todoContent.Dispose();
         }
@@ -562,7 +578,6 @@ public sealed class TodoWidgetContentAdapter :
     {
         if (MaterializedView is TodoWidgetContent todoContent)
         {
-            todoContent.FlushPendingEditsBeforeTeardown();
             todoContent.ReleaseTransientRenderingSubscriptions();
             todoContent.FeedbackRequested -= TodoContent_FeedbackRequested;
             todoContent.Dispose();

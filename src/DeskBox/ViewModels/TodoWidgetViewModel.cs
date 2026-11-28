@@ -75,6 +75,7 @@ internal sealed record TodoUndoSnapshot(
 public sealed partial class TodoWidgetViewModel : ObservableObject, IDisposable
 {
     private readonly TodoWidgetStore _store;
+    private readonly SemaphoreSlim _saveGate = new(1, 1);
     private readonly LocalizationService _localizationService;
     private readonly WidgetConfig _config;
     private readonly SettingsService? _settingsService;
@@ -124,7 +125,11 @@ public sealed partial class TodoWidgetViewModel : ObservableObject, IDisposable
     private const int MaxRetainedTombstones = 500;
     private bool _isInitialized;
     private bool _isDisposed;
+    private long _mutationGeneration;
+    private long _persistedGeneration;
     internal bool IsDisposed => _isDisposed;
+    internal bool HasPendingChanges =>
+        Interlocked.Read(ref _mutationGeneration) != Interlocked.Read(ref _persistedGeneration);
     internal SettingsService? SettingsService => _settingsService;
     internal string PreviewCacheScope => TodoAttachmentViewModel.GetTodoPreviewCacheScope(_config.Id);
     private readonly HashSet<string> _expandedRecurringHistoryGroupKeys = new(StringComparer.Ordinal);
@@ -198,6 +203,7 @@ public sealed partial class TodoWidgetViewModel : ObservableObject, IDisposable
         {
             if (SetProperty(ref _inputText, value))
             {
+                Interlocked.Increment(ref _mutationGeneration);
                 OnPropertyChanged(nameof(CanAddInput));
                 ApplyNaturalDateRecognitionForCurrentDraft(value);
             }
@@ -264,6 +270,7 @@ public sealed partial class TodoWidgetViewModel : ObservableObject, IDisposable
         {
             if (SetProperty(ref _draftImportant, value))
             {
+                Interlocked.Increment(ref _mutationGeneration);
                 OnPropertyChanged(nameof(DraftImportantGlyph));
                 OnPropertyChanged(nameof(DraftImportantTooltipText));
             }
@@ -289,7 +296,11 @@ public sealed partial class TodoWidgetViewModel : ObservableObject, IDisposable
     {
         if (!_suppressDraftManualOverrideTracking)
         {
-            _userManuallyOverrodeDraftDue = true;
+            if (!_userManuallyOverrodeDraftDue)
+            {
+                _userManuallyOverrodeDraftDue = true;
+                Interlocked.Increment(ref _mutationGeneration);
+            }
             _autoAppliedDraftDue = false;
         }
 
@@ -309,6 +320,7 @@ public sealed partial class TodoWidgetViewModel : ObservableObject, IDisposable
 
         if (dateChanged || timeFlagChanged)
         {
+            Interlocked.Increment(ref _mutationGeneration);
             OnPropertyChanged(nameof(DraftDueDateText));
             OnPropertyChanged(nameof(DraftDueDateActive));
         }
@@ -317,11 +329,16 @@ public sealed partial class TodoWidgetViewModel : ObservableObject, IDisposable
         {
             if (!_suppressDraftManualOverrideTracking)
             {
-                _userManuallyOverrodeDraftRecurrence = true;
+                if (!_userManuallyOverrodeDraftRecurrence)
+                {
+                    _userManuallyOverrodeDraftRecurrence = true;
+                    Interlocked.Increment(ref _mutationGeneration);
+                }
                 _autoAppliedDraftRecurrence = false;
             }
 
             _draftRecurrenceMode = TodoRecurrenceMode.None;
+            Interlocked.Increment(ref _mutationGeneration);
             OnPropertyChanged(nameof(DraftRecurrenceMode));
             OnPropertyChanged(nameof(DraftRecurrenceActive));
             OnPropertyChanged(nameof(DraftRecurrenceText));
@@ -344,7 +361,11 @@ public sealed partial class TodoWidgetViewModel : ObservableObject, IDisposable
     {
         if (!_suppressDraftManualOverrideTracking)
         {
-            _userManuallyOverrodeDraftRecurrence = true;
+            if (!_userManuallyOverrodeDraftRecurrence)
+            {
+                _userManuallyOverrodeDraftRecurrence = true;
+                Interlocked.Increment(ref _mutationGeneration);
+            }
             _autoAppliedDraftRecurrence = false;
         }
 
@@ -366,6 +387,7 @@ public sealed partial class TodoWidgetViewModel : ObservableObject, IDisposable
 
         if (SetProperty(ref _draftRecurrenceMode, normalized, nameof(DraftRecurrenceMode)))
         {
+            Interlocked.Increment(ref _mutationGeneration);
             OnPropertyChanged(nameof(DraftRecurrenceActive));
             OnPropertyChanged(nameof(DraftRecurrenceText));
             OnPropertyChanged(nameof(DraftRecurrenceTooltipText));
@@ -389,8 +411,12 @@ public sealed partial class TodoWidgetViewModel : ObservableObject, IDisposable
             _suppressDraftManualOverrideTracking = false;
         }
 
-        _userManuallyOverrodeDraftDue = false;
-        _userManuallyOverrodeDraftRecurrence = false;
+        if (_userManuallyOverrodeDraftDue || _userManuallyOverrodeDraftRecurrence)
+        {
+            _userManuallyOverrodeDraftDue = false;
+            _userManuallyOverrodeDraftRecurrence = false;
+            Interlocked.Increment(ref _mutationGeneration);
+        }
         _autoAppliedDraftDue = false;
         _autoAppliedDraftRecurrence = false;
     }

@@ -114,6 +114,13 @@ public sealed class BackupRestoreActions : IBackupRestoreActions
 
     public Task ShutdownForRestartAsync() => _shutdownForRestart();
 
+    public Task CancelScheduledRelaunchAsync()
+    {
+        AppRelaunchService.CancelScheduledRestart();
+        lock (_operationGate) _preservePendingRestore = false;
+        return Task.CompletedTask;
+    }
+
     public void DeleteTemporaryDownload(string? directory)
     {
         if (directory is null) return;

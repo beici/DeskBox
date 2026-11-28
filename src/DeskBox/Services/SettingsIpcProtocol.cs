@@ -174,6 +174,8 @@ public static class SettingsIpcMethods
     // ── App facade (batch 3c-2) ─────────────────────────────────────
     public const string AppShutdownForRestart = "app.shutdown-for-restart";
     public const string AppShutdownForUpdate = "app.shutdown-for-update";
+    public const string AppFlushPendingWidgetEdits = "app.flush-pending-widget-edits";
+    public const string AppCancelScheduledRestart = "app.cancel-scheduled-restart";
     public const string AppScheduleRestart = "app.schedule-restart";
     public const string AppRelaunchAsExplorerUser = "app.relaunch-as-explorer-user";
     public const string AppShowOnboarding = "app.show-onboarding";
@@ -231,6 +233,7 @@ public static class SettingsIpcMethods
     public const string CloudSetReplaceMode = "cloud.set-replace-mode";
     public const string CloudScheduleRelaunch = "cloud.schedule-relaunch";
     public const string CloudShutdownForRestart = "cloud.shutdown-for-restart";
+    public const string CloudCancelScheduledRelaunch = "cloud.cancel-scheduled-relaunch";
     public const string CloudDeleteTemporaryDownload = "cloud.delete-temporary-download";
 
     // ── Update service (IAppUpdateService, batch 3c-3a) ────────────
@@ -240,6 +243,7 @@ public static class SettingsIpcMethods
     // (update.clear-installer / update.prune-stale removed in deep review
     // R13-2: no host caller ever existed — dead wires, D19 audit.)
     public const string UpdateStartInstaller = "update.start-installer";
+    public const string UpdateCancelInstaller = "update.cancel-installer";
     public const string UpdateCheckCompleted = "update.check-completed";
     public const string UpdateDownloadProgress = "update.download-progress";
     public const string UpdateDownloadCompleted = "update.download-completed";

@@ -299,9 +299,11 @@ public sealed partial class WidgetManager
             ReferenceEqualityComparer.Instance);
         foreach ((string memberId, IDesktopWidgetWindow host) in created)
         {
-            if (!ReferenceEquals(host, originalHost) && closed.Add(host))
+            if (!ReferenceEquals(host, originalHost) &&
+                !closed.Contains(host) &&
+                CloseFailedGroupReplacement(memberId, host))
             {
-                CloseFailedGroupReplacement(memberId, host);
+                closed.Add(host);
             }
         }
 

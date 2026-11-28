@@ -41,5 +41,7 @@ public interface IBackupRestoreActions
 
     Task ShutdownForRestartAsync();
 
+    Task CancelScheduledRelaunchAsync();
+
     void DeleteTemporaryDownload(string? directory);
 }

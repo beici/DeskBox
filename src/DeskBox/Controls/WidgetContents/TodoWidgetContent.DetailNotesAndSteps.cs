@@ -337,20 +337,6 @@ public sealed partial class TodoWidgetContent
 
         string source = DetailNotesEditor?.Text ?? _notesOriginalText;
         TodoWidgetViewModel viewModel = ViewModel;
-        if (!keepEditing &&
-            (_isDisposed || _isFlushingTeardown) &&
-            string.Equals(_inFlightNotesSaveItemId, itemId, StringComparison.Ordinal) &&
-            string.Equals(_inFlightNotesSaveSource, source, StringComparison.Ordinal))
-        {
-            _notesEditingItemId = null;
-            return true;
-        }
-
-        if (_isFlushingTeardown && !keepEditing)
-        {
-            _notesEditingItemId = null;
-        }
-
         bool saved = false;
         _inFlightNotesSaveItemId = itemId;
         _inFlightNotesSaveSource = source;
@@ -384,7 +370,7 @@ public sealed partial class TodoWidgetContent
             _notesSaveGate.Release();
         }
 
-        if (_isDisposed || _isFlushingTeardown)
+        if (_isDisposed)
         {
             return saved;
         }

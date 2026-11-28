@@ -826,9 +826,12 @@ public sealed partial class WidgetManager
             }
             config.IsDisabled = true;
             config.IsVisible = false;
-            if (_contentWidgets.TryGetValue(config.Id, out ContentWidgetWindow? window))
+            if (_contentWidgets.TryGetValue(config.Id, out ContentWidgetWindow? window) &&
+                !await CloseFeatureWidgetInstanceAsync(window))
             {
-                CloseFeatureWidgetInstance(window);
+                config.IsDisabled = false;
+                config.IsVisible = true;
+                return;
             }
 
             await _settingsService.SaveAsync();
@@ -1223,12 +1226,27 @@ public sealed partial class WidgetManager
             {
                 throw new IOException(LocalizeOrKey("Settings.Persistence.SaveFailedBody"));
             }
+            bool wasVisible = config.IsVisible;
+            bool wasDisabled = config.IsDisabled;
+            bool hadParkedMarker = config.Metadata.ContainsKey(CustomParkedByUserMetadataKey);
+            string? previousParkedMarker = config.Metadata.GetValueOrDefault(CustomParkedByUserMetadataKey);
             config.Metadata[CustomParkedByUserMetadataKey] = "true";
             config.IsDisabled = true;
             config.IsVisible = false;
-            if (_contentWidgets.TryGetValue(config.Id, out ContentWidgetWindow? window))
+            if (_contentWidgets.TryGetValue(config.Id, out ContentWidgetWindow? window) &&
+                !await CloseFeatureWidgetInstanceAsync(window))
             {
-                CloseFeatureWidgetInstance(window);
+                if (hadParkedMarker)
+                {
+                    config.Metadata[CustomParkedByUserMetadataKey] = previousParkedMarker!;
+                }
+                else
+                {
+                    config.Metadata.Remove(CustomParkedByUserMetadataKey);
+                }
+                config.IsVisible = wasVisible;
+                config.IsDisabled = wasDisabled;
+                return;
             }
 
             await _settingsService.SaveAsync();
@@ -1630,7 +1648,14 @@ public sealed partial class WidgetManager
             return;
         }
 
-        await DetachFeatureWidgetsFromGroupsAsync(WidgetKind.QuickCapture);
+        if (!await DetachFeatureWidgetsFromGroupsAsync(WidgetKind.QuickCapture))
+        {
+            throw new IOException(LocalizeOrKey("Settings.Persistence.SaveFailedBody"));
+        }
+        if (!await CloseLoadedQuickCaptureWidgetsAsync())
+        {
+            throw new IOException(LocalizeOrKey("Settings.Persistence.SaveFailedBody"));
+        }
         SetFeatureWidgetEnabledState(WidgetKind.QuickCapture, false);
         foreach (var config in _settingsService.Settings.Widgets.Where(widget =>
                      widget.WidgetKind == WidgetKind.QuickCapture &&
@@ -1639,8 +1664,6 @@ public sealed partial class WidgetManager
             config.IsVisible = false;
             config.IsDisabled = false;
         }
-
-        await CloseLoadedQuickCaptureWidgetsAsync();
         await _settingsService.SaveAsync();
     }
 
@@ -1655,15 +1678,20 @@ public sealed partial class WidgetManager
         }
     }
 
-    private async Task CloseLoadedQuickCaptureWidgetsAsync()
+    private async Task<bool> CloseLoadedQuickCaptureWidgetsAsync()
     {
         foreach (ContentWidgetWindow window in _contentWidgets.Values
                      .Where(window => window.Config.WidgetKind == WidgetKind.QuickCapture)
                      .DistinctBy(window => window.WindowHandle)
                      .ToList())
         {
-            await CloseFeatureWidgetInstanceAsync(window);
+            if (!await CloseFeatureWidgetInstanceAsync(window))
+            {
+                return false;
+            }
         }
+
+        return true;
     }
 
     public IReadOnlyList<QuickCaptureFileWidgetTarget> GetQuickCaptureFileWidgetTargets()
@@ -2424,7 +2452,6 @@ public sealed partial class WidgetManager
             return;
         }
 
-        await DetachFeatureWidgetsFromGroupsAsync(kind);
         var suppressedClosedIds = _settingsService.Settings.Widgets
             .Where(widget => widget.WidgetKind == kind)
             .Select(widget => widget.Id)
@@ -2436,7 +2463,15 @@ public sealed partial class WidgetManager
 
         try
         {
-            await CloseLoadedFeatureWidgetWindowsAsync(kind);
+            if (!await DetachFeatureWidgetsFromGroupsAsync(kind))
+            {
+                return;
+            }
+
+            if (!await CloseLoadedFeatureWidgetWindowsAsync(kind))
+            {
+                return;
+            }
 
             var configs = _settingsService.Settings.Widgets
                 .Where(widget => widget.WidgetKind == kind)
@@ -2665,20 +2700,24 @@ public sealed partial class WidgetManager
         }
     }
 
-    private async Task CloseLoadedFeatureWidgetWindowsAsync(WidgetKind kind)
+    private async Task<bool> CloseLoadedFeatureWidgetWindowsAsync(WidgetKind kind)
     {
         if (kind == WidgetKind.QuickCapture)
         {
-            await CloseLoadedQuickCaptureWidgetsAsync();
-            return;
+            return await CloseLoadedQuickCaptureWidgetsAsync();
         }
 
         foreach (var window in _contentWidgets.Values
                      .Where(window => window.Config.WidgetKind == kind)
                      .ToList())
         {
-            await CloseFeatureWidgetInstanceAsync(window);
+            if (!await CloseFeatureWidgetInstanceAsync(window))
+            {
+                return false;
+            }
         }
+
+        return true;
     }
 
     public async Task SetTodoEnabledAsync(bool enabled, bool reveal = true)
@@ -2707,7 +2746,14 @@ public sealed partial class WidgetManager
             return;
         }
 
-        await DetachFeatureWidgetsFromGroupsAsync(WidgetKind.Todo);
+        if (!await DetachFeatureWidgetsFromGroupsAsync(WidgetKind.Todo))
+        {
+            throw new IOException(LocalizeOrKey("Settings.Persistence.SaveFailedBody"));
+        }
+        if (!await HideAndCloseFeatureWidgetCoreAsync(WidgetKind.Todo))
+        {
+            throw new IOException(LocalizeOrKey("Settings.Persistence.SaveFailedBody"));
+        }
         SetFeatureWidgetEnabledState(WidgetKind.Todo, false);
         foreach (var config in _settingsService.Settings.Widgets.Where(widget =>
                      widget.WidgetKind == WidgetKind.Todo &&
@@ -2716,8 +2762,6 @@ public sealed partial class WidgetManager
             config.IsVisible = false;
             config.IsDisabled = false;
         }
-
-        await HideAndCloseFeatureWidgetCoreAsync(WidgetKind.Todo);
         await _settingsService.SaveAsync();
     }
 
@@ -2746,7 +2790,18 @@ public sealed partial class WidgetManager
             return;
         }
 
-        await DetachFeatureWidgetsFromGroupsAsync(kind);
+        if (!await DetachFeatureWidgetsFromGroupsAsync(kind))
+        {
+            throw new IOException(LocalizeOrKey("Settings.Persistence.SaveFailedBody"));
+        }
+        // Close the content window (including its exit animation) while
+        // feature-owned services are still available. Search content, for
+        // example, must unsubscribe from the exact SearchHistoryService
+        // instance before that service is released.
+        if (!await HideAndCloseFeatureWidgetCoreAsync(kind))
+        {
+            throw new IOException(LocalizeOrKey("Settings.Persistence.SaveFailedBody"));
+        }
         foreach (var config in _settingsService.Settings.Widgets.Where(widget =>
                      widget.WidgetKind == kind &&
                      !IsDeleted(widget.Id)))
@@ -2754,17 +2809,11 @@ public sealed partial class WidgetManager
             config.IsVisible = false;
             config.IsDisabled = false;
         }
-
-        // Close the content window (including its exit animation) while
-        // feature-owned services are still available. Search content, for
-        // example, must unsubscribe from the exact SearchHistoryService
-        // instance before that service is released.
-        await HideAndCloseFeatureWidgetCoreAsync(kind);
         await CommitFeatureWidgetStateAsync(kind, false);
         await _settingsService.SaveAsync();
     }
 
-    private async Task DetachFeatureWidgetsFromGroupsAsync(WidgetKind kind)
+    private async Task<bool> DetachFeatureWidgetsFromGroupsAsync(WidgetKind kind)
     {
         List<string> groupedIds = _settingsService.Settings.Widgets
             .Where(widget =>
@@ -2775,8 +2824,15 @@ public sealed partial class WidgetManager
 
         foreach (string widgetId in groupedIds)
         {
-            await RemoveWidgetFromGroupAsync(widgetId, revealStandalone: false);
+            if (!await RemoveWidgetFromGroupAsync(widgetId, revealStandalone: false))
+            {
+                App.Log(
+                    $"[WidgetManager] Feature change canceled because group member detach failed kind={kind} id={widgetId}");
+                return false;
+            }
         }
+
+        return true;
     }
 
     private Task SetWeatherFeatureWidgetEnabledAsync(bool enabled, bool reveal)
@@ -2812,15 +2868,35 @@ public sealed partial class WidgetManager
             return;
         }
 
-        await DetachFeatureWidgetsFromGroupsAsync(WidgetKind.Glance);
         List<WidgetConfig> configs = _settingsService.Settings.Widgets
             .Where(widget =>
                 widget.WidgetKind == WidgetKind.Glance &&
                 !IsDeleted(widget.Id))
             .ToList();
+        var originalStates = configs
+            .Select(config => (Config: config, config.IsDisabled, config.IsVisible))
+            .ToArray();
         ApplyGlanceMasterState(configs, enabled: false);
 
-        await CloseLoadedFeatureWidgetWindowsAsync(WidgetKind.Glance);
+        if (!await CloseLoadedFeatureWidgetWindowsAsync(WidgetKind.Glance))
+        {
+            foreach (var state in originalStates)
+            {
+                state.Config.IsDisabled = state.IsDisabled;
+                state.Config.IsVisible = state.IsVisible;
+            }
+            return;
+        }
+        if (!await DetachFeatureWidgetsFromGroupsAsync(WidgetKind.Glance))
+        {
+            foreach (var state in originalStates)
+            {
+                state.Config.IsDisabled = state.IsDisabled;
+                state.Config.IsVisible = state.IsVisible;
+            }
+            await CreateOrShowGlanceWidgetsAsync(reveal: true);
+            throw new IOException(LocalizeOrKey("Settings.Persistence.SaveFailedBody"));
+        }
         SetFeatureWidgetEnabledState(WidgetKind.Glance, false);
         await _settingsService.SaveAsync();
     }
@@ -2833,15 +2909,35 @@ public sealed partial class WidgetManager
             return;
         }
 
-        await DetachFeatureWidgetsFromGroupsAsync(WidgetKind.Custom);
         List<WidgetConfig> configs = _settingsService.Settings.WidgetLayout.Widgets
             .Where(widget =>
                 widget.WidgetKind == WidgetKind.Custom &&
                 !IsDeleted(widget.Id))
             .ToList();
+        var originalStates = configs
+            .Select(config => (Config: config, config.IsDisabled, config.IsVisible))
+            .ToArray();
         ApplyGlanceMasterState(configs, enabled: false);
 
-        await CloseLoadedFeatureWidgetWindowsAsync(WidgetKind.Custom);
+        if (!await CloseLoadedFeatureWidgetWindowsAsync(WidgetKind.Custom))
+        {
+            foreach (var state in originalStates)
+            {
+                state.Config.IsDisabled = state.IsDisabled;
+                state.Config.IsVisible = state.IsVisible;
+            }
+            return;
+        }
+        if (!await DetachFeatureWidgetsFromGroupsAsync(WidgetKind.Custom))
+        {
+            foreach (var state in originalStates)
+            {
+                state.Config.IsDisabled = state.IsDisabled;
+                state.Config.IsVisible = state.IsVisible;
+            }
+            await CreateOrShowCustomWidgetsAsync(reveal: true);
+            throw new IOException(LocalizeOrKey("Settings.Persistence.SaveFailedBody"));
+        }
         SetFeatureWidgetEnabledState(WidgetKind.Custom, false);
         await _settingsService.SaveAsync();
     }
@@ -2900,62 +2996,90 @@ public sealed partial class WidgetManager
         }
     }
 
-    private async Task HideAndCloseFeatureWidgetCoreAsync(WidgetKind kind)
+    private async Task<bool> HideAndCloseFeatureWidgetCoreAsync(WidgetKind kind)
     {
         var existing = GetFeatureWidget(kind);
         if (existing is not null)
         {
-            await CloseFeatureWidgetInstanceAsync(existing);
+            return await CloseFeatureWidgetInstanceAsync(existing);
         }
+
+        return true;
     }
 
     private void CloseFeatureWidgetInstance(IDesktopWidgetWindow window)
     {
-        _ = CloseFeatureWidgetInstanceAsync(window);
+        _ = ObserveFeatureWidgetCloseAsync(window);
     }
 
-    private async Task CloseFeatureWidgetInstanceAsync(IDesktopWidgetWindow window)
+    private async Task ObserveFeatureWidgetCloseAsync(IDesktopWidgetWindow window)
+    {
+        try
+        {
+            if (!await CloseFeatureWidgetInstanceAsync(window))
+            {
+                App.Log(
+                    $"[WidgetManager] Feature widget close retained because content could not be saved id={window.Identity.WidgetId}");
+            }
+        }
+        catch (Exception ex)
+        {
+            App.Log($"[WidgetManager] Feature widget close failed id={window.Identity.WidgetId}: {ex}");
+        }
+    }
+
+    private async Task<bool> CloseFeatureWidgetInstanceAsync(IDesktopWidgetWindow window)
     {
         if (!HasUiThreadAccess())
         {
-            await RunOnUiThreadAsync(() => CloseFeatureWidgetInstanceAsync(window));
-            return;
+            return await RunOnUiThreadAsync(() => CloseFeatureWidgetInstanceAsync(window));
+        }
+
+        ContentWidgetWindow? contentWindow = window as ContentWidgetWindow;
+        bool wasVisible = window.Config.IsVisible;
+        if (contentWindow is not null &&
+            !await contentWindow.FlushPendingContentEditsAsync())
+        {
+            return false;
         }
 
         window.Config.IsVisible = false;
 
-        RemoveFileWidgetSessionsForHost(window);
-
-        if (window is ContentWidgetWindow contentWindow)
+        if (contentWindow is { Visible: true })
         {
-            _contentWindowRegistration.Unregister(contentWindow);
-            if (contentWindow.Visible)
+            await RetireFeatureWidgetWindowAnimatedAsync(contentWindow);
+            if (!await contentWindow.CloseWindowAfterFlushAsync())
             {
-                await RetireFeatureWidgetWindowAnimatedAsync(contentWindow);
-                _settingsService.SaveDebounced();
-                if (FeatureWidgetSettings.IsFeatureWidget(window.Config.WidgetKind))
-                {
-                    App.ScheduleLightMemoryCleanup(completedHeavyOperation: true);
-                }
-
-                return;
+                window.Config.IsVisible = wasVisible;
+                return false;
             }
         }
-
-        EnsureXamlLoopLifelineAction?.Invoke();
-        try
+        else if (contentWindow is not null)
         {
+            if (!await contentWindow.CloseWindowAfterFlushAsync())
+            {
+                window.Config.IsVisible = wasVisible;
+                return false;
+            }
+        }
+        else
+        {
+            EnsureXamlLoopLifelineAction?.Invoke();
             window.CloseWindow();
         }
-        catch
-        {
-        }
 
+        RemoveFileWidgetSessionsForHost(window);
+        if (contentWindow is not null)
+        {
+            _contentWindowRegistration.Unregister(contentWindow);
+        }
         _settingsService.SaveDebounced();
         if (FeatureWidgetSettings.IsFeatureWidget(window.Config.WidgetKind))
         {
             App.ScheduleLightMemoryCleanup(completedHeavyOperation: true);
         }
+
+        return true;
     }
 
     private async Task RetireFeatureWidgetWindowAnimatedAsync(ContentWidgetWindow window)
@@ -2969,13 +3093,6 @@ public sealed partial class WidgetManager
         }
 
         EnsureXamlLoopLifelineAction?.Invoke();
-        try
-        {
-            window.CloseWindow();
-        }
-        catch
-        {
-        }
     }
 
     internal void RefreshTodoWidgetsForDateRollover()
@@ -2990,26 +3107,84 @@ public sealed partial class WidgetManager
         }
     }
 
-    internal void FlushDirtyFeatureWidgetsForEndSession()
+    private Task<bool>? _endSessionFeatureWidgetFlush;
+
+    internal bool HasPendingTodoEditsForEndSession()
     {
-        foreach (ContentWidgetWindow window in _contentWidgets.Values.ToArray())
+        return _contentWidgets.Values
+            .Distinct()
+            .Any(window => window.EnumerateOwnedContents()
+                .OfType<TodoWidgetContentAdapter>()
+                .Any(content => content.HasPendingChanges));
+    }
+
+    internal Task<bool> FlushDirtyFeatureWidgetsForEndSession()
+    {
+        if (_endSessionFeatureWidgetFlush is { IsCompleted: false } pending)
         {
-            try
+            return pending;
+        }
+
+        Task<bool> flush = FlushDirtyFeatureWidgetsForEndSessionAsync();
+        _endSessionFeatureWidgetFlush = flush;
+        _ = ClearEndSessionFeatureWidgetFlushAsync(flush);
+        return flush;
+    }
+
+    private async Task ClearEndSessionFeatureWidgetFlushAsync(Task<bool> flush)
+    {
+        try
+        {
+            await flush;
+        }
+        catch (Exception ex)
+        {
+            App.Log($"[Lifecycle] End-session widget flush did not complete: {ex.Message}");
+        }
+        finally
+        {
+            if (ReferenceEquals(_endSessionFeatureWidgetFlush, flush))
             {
-                if (window.CurrentContent is TodoWidgetContentAdapter todo)
-                {
-                    todo.FlushPendingEditsForShutdown();
-                }
-                else if (window.CurrentContent is QuickCaptureWidgetContentAdapter quickCapture)
-                {
-                    quickCapture.FlushPendingEditsForShutdown();
-                }
-            }
-            catch (Exception ex)
-            {
-                App.Log($"[Lifecycle] Feature widget flush failed id={window.Identity.WidgetId}: {ex.Message}");
+                _endSessionFeatureWidgetFlush = null;
             }
         }
+    }
+
+    private async Task<bool> FlushDirtyFeatureWidgetsForEndSessionAsync()
+    {
+        bool succeeded = true;
+        ContentWidgetWindow[] windows = _contentWidgets.Values.Distinct().ToArray();
+        foreach (ContentWidgetWindow window in windows)
+        {
+            Contracts.IWidgetContent[] contents = window.EnumerateOwnedContents().ToArray();
+            foreach (Contracts.IWidgetContent content in contents)
+            {
+                try
+                {
+                    if (content is TodoWidgetContentAdapter todo)
+                    {
+                        if (!await todo.FlushPendingEditsForShutdownAsync())
+                        {
+                            succeeded = false;
+                            App.Log(
+                                $"[Lifecycle] Todo draft remains dirty at end-session boundary id={todo.WidgetId}");
+                        }
+                    }
+                    else if (content is QuickCaptureWidgetContentAdapter quickCapture)
+                    {
+                        quickCapture.FlushPendingEditsForShutdown();
+                    }
+                }
+                catch (Exception ex)
+                {
+                    succeeded = false;
+                    App.Log(
+                        $"[Lifecycle] Feature widget flush failed id={content.WidgetId}: {ex.Message}");
+                }
+            }
+        }
+
+        return succeeded;
     }
 
 }

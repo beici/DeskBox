@@ -309,6 +309,7 @@
   "Todo.Detail.Notes": "備註",
   "Todo.Detail.NotesPlaceholder": "使用 Markdown 新增備註",
   "Todo.Detail.NotesSaveFailed": "備註儲存失敗",
+  "Lifecycle.PendingTodoSaveShutdownReason": "DeskBox 正在儲存尚未儲存的待辦變更。儲存完成後，請重新嘗試登出。",
   "Todo.Detail.MoreActions": "更多操作",
   "Todo.Detail.ResizePanes": "調整待辦清單和詳情寬度",
   "Settings.Todo.Layout.Title": "佈局與詳情",

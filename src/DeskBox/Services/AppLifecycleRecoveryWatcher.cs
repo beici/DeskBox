@@ -21,11 +21,12 @@ internal sealed class AppLifecycleRecoveryWatcher : IDisposable
     private readonly IntPtr _hWnd;
     private readonly DispatcherQueueTimer _timer;
     private readonly Action<string> _recoveryAction;
-    private readonly Action<string>? _endSessionAction;
+    private readonly Func<string, bool>? _endSessionAction;
     private readonly Win32Helper.SubclassProc _subclassProc;
     private bool _isDisposed;
     private bool _isSubclassInstalled;
     private bool _sessionNotificationRegistered;
+    private bool _shutdownBlockReasonSet;
     private IntPtr _powerNotifyHandle;
     private string _pendingReasons = string.Empty;
 
@@ -42,7 +43,7 @@ internal sealed class AppLifecycleRecoveryWatcher : IDisposable
         IntPtr hWnd,
         DispatcherQueue dispatcherQueue,
         Action<string> recoveryAction,
-        Action<string>? endSessionAction = null,
+        Func<string, bool>? endSessionAction = null,
         Action<string>? gateEventAction = null)
     {
         _hWnd = hWnd;
@@ -142,8 +143,39 @@ internal sealed class AppLifecycleRecoveryWatcher : IDisposable
         }
         else if (message == WmQueryEndSession)
         {
-            InvokeEndSessionAction("query-end-session");
-            return new IntPtr(1);
+            bool allowEndSession = InvokeEndSessionAction("query-end-session");
+            if (allowEndSession)
+            {
+                ClearShutdownBlockReason();
+                return new IntPtr(1);
+            }
+
+            if (!_shutdownBlockReasonSet)
+            {
+                try
+                {
+                    string reason = App.Current?.LocalizationService?.T(
+                        "Lifecycle.PendingTodoSaveShutdownReason") ??
+                        "DeskBox is saving pending Todo edits. Retry sign-out after saving finishes.";
+                    _shutdownBlockReasonSet = Win32Helper.ShutdownBlockReasonCreate(
+                        _hWnd,
+                        reason);
+                    if (!_shutdownBlockReasonSet)
+                    {
+                        App.Log("[Lifecycle] Could not set the Todo save shutdown-block reason.");
+                    }
+                }
+                catch (EntryPointNotFoundException ex)
+                {
+                    App.Log($"[Lifecycle] Shutdown-block reason API is unavailable; session-end remains blocked: {ex.Message}");
+                }
+                catch (Exception ex)
+                {
+                    App.Log($"[Lifecycle] Could not set the Todo save shutdown-block reason; session-end remains blocked: {ex.Message}");
+                }
+            }
+
+            return IntPtr.Zero;
         }
         else if (message == WmEndSession)
         {
@@ -151,6 +183,8 @@ internal sealed class AppLifecycleRecoveryWatcher : IDisposable
             {
                 InvokeEndSessionAction("end-session");
             }
+
+            ClearShutdownBlockReason();
         }
         else if (message == WmNcDestroy)
         {
@@ -160,15 +194,32 @@ internal sealed class AppLifecycleRecoveryWatcher : IDisposable
         return Win32Helper.DefSubclassProc(hWnd, message, wParam, lParam);
     }
 
-    private void InvokeEndSessionAction(string reason)
+    private bool InvokeEndSessionAction(string reason)
     {
         try
         {
-            _endSessionAction?.Invoke(reason);
+            return _endSessionAction?.Invoke(reason) ?? true;
         }
         catch (Exception ex)
         {
             App.Log($"[Lifecycle] End-session callback failed: {ex.Message}");
+            return false;
+        }
+    }
+
+    internal void ClearEndSessionBlockReason() => ClearShutdownBlockReason();
+
+    private void ClearShutdownBlockReason()
+    {
+        if (!_shutdownBlockReasonSet)
+        {
+            return;
+        }
+
+        _shutdownBlockReasonSet = false;
+        if (!Win32Helper.ShutdownBlockReasonDestroy(_hWnd))
+        {
+            App.Log("[Lifecycle] Could not clear the Todo save shutdown-block reason.");
         }
     }
 
@@ -274,5 +325,7 @@ internal sealed class AppLifecycleRecoveryWatcher : IDisposable
             Win32Helper.RemoveWindowSubclass(_hWnd, _subclassProc, SubclassId);
             _isSubclassInstalled = false;
         }
+
+        ClearShutdownBlockReason();
     }
 }

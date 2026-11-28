@@ -309,6 +309,7 @@
   "Todo.Detail.Notes": "메모",
   "Todo.Detail.NotesPlaceholder": "Markdown으로 메모 추가",
   "Todo.Detail.NotesSaveFailed": "메모를 저장하지 못했습니다",
+  "Lifecycle.PendingTodoSaveShutdownReason": "DeskBox에서 저장하지 않은 Todo 변경 사항을 저장하고 있습니다. 저장이 끝난 뒤 다시 로그아웃하세요.",
   "Todo.Detail.MoreActions": "작업 더 보기",
   "Todo.Detail.ResizePanes": "할 일 목록과 세부 정보 너비 조정",
   "Settings.Todo.Layout.Title": "레이아웃 및 세부 정보",

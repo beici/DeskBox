@@ -47,6 +47,14 @@ public sealed class InProcessSettingsAppActions : ISettingsAppActions
 
     public Task ShutdownForUpdateAsync() => _app.ShutdownForUpdateAsync();
 
+    public Task FlushPendingWidgetEditsAsync() => _app.FlushPendingWidgetEditsAsync();
+
+    public Task CancelScheduledRestartAsync()
+    {
+        AppRelaunchService.CancelScheduledRestart();
+        return Task.CompletedTask;
+    }
+
     public AppRelaunchScheduleResult ScheduleRestartAfterCurrentProcessExit() =>
         AppRelaunchService.ScheduleAfterCurrentProcessExit();
 

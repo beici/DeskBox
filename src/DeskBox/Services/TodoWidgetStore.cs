@@ -16,6 +16,9 @@ namespace DeskBox.Services;
 [JsonSerializable(
     typeof(TodoItem),
     TypeInfoPropertyName = "TodoItem")]
+[JsonSerializable(
+    typeof(TodoWidgetQuickAddDraft),
+    TypeInfoPropertyName = "QuickAddDraft")]
 internal sealed partial class TodoJsonContext : JsonSerializerContext
 {
 }
@@ -198,7 +201,7 @@ public sealed class TodoWidgetStore
                 committed = new TodoWidgetData();
             }
 
-            if (_hasUnparseableFutureSchema || committed.Version > 4)
+            if (_hasUnparseableFutureSchema || committed.Version > TodoWidgetData.CurrentVersion)
             {
                 throw new InvalidOperationException("Cannot reclaim attachments for a newer Todo document.");
             }
@@ -272,7 +275,7 @@ public sealed class TodoWidgetStore
             json => ResilientJsonStore.DeserializeWithFutureSchemaFallback(
                 _storePath,
                 json,
-                currentVersion: 4,
+                currentVersion: TodoWidgetData.CurrentVersion,
                 raw => JsonSerializer.Deserialize(raw, TodoJsonContext.Default.StoreData),
                 static d => d.Version,
                 parsed => Normalize(
@@ -291,7 +294,7 @@ public sealed class TodoWidgetStore
         _canReclaimAttachments = recoveryMarkerAbsent && IsRecoveryMarkerAbsent() &&
             cached?.CanReclaimAttachments != false &&
             (result.Source is ResilientJsonLoadSource.Primary or ResilientJsonLoadSource.DefaultMissing) &&
-            !unparseableFuture && result.Value.Version <= 4;
+            !unparseableFuture && result.Value.Version <= TodoWidgetData.CurrentVersion;
 
         UpdateSnapshotCacheAfterLoad(
             _storePath, result.Value, result.Source, _canReclaimAttachments, unparseableFuture);
@@ -374,15 +377,15 @@ public sealed class TodoWidgetStore
 
     private async Task SaveUnsafeAsync(TodoWidgetData data)
     {
-        if (_hasUnparseableFutureSchema || data.Version > 4 ||
-            ResilientJsonStore.HasFutureSchemaOnDisk(_storePath, 4, out _))
+        if (_hasUnparseableFutureSchema || data.Version > TodoWidgetData.CurrentVersion ||
+            ResilientJsonStore.HasFutureSchemaOnDisk(_storePath, TodoWidgetData.CurrentVersion, out _))
         {
             App.Log($"[TodoWidgetStore] Skipping write to preserve unparseable newer schema document '{_storePath}'.");
             throw new InvalidOperationException("The Todo store was written by a newer build and is read-only.");
         }
 
         data = Normalize(data);
-        data.Version = 4;
+        data.Version = TodoWidgetData.CurrentVersion;
         // Stream the UTF-8 directly into the temp file instead of paying the
         // transient whole-document string on every save.
         await ResilientJsonStore.SaveAsync(
@@ -455,8 +458,23 @@ public sealed class TodoWidgetStore
         bool migrateLegacyDueTime = (data is not null && data.Version < 4) || forceDowngradeDueTimeRecovery;
         bool treatMidnightAsAllDay = forceDowngradeDueTimeRecovery && data is { Version: >= 4 };
         data ??= new TodoWidgetData();
-        data.Version = Math.Max(4, data.Version);
+        data.Version = Math.Max(TodoWidgetData.CurrentVersion, data.Version);
         data.Items ??= [];
+        data.QuickAddDraft ??= new TodoWidgetQuickAddDraft();
+        data.QuickAddDraft.Text ??= string.Empty;
+        data.QuickAddDraft.RecurrenceMode = TodoRecurrenceMode.Normalize(data.QuickAddDraft.RecurrenceMode);
+        if (data.QuickAddDraft.DueDate is { } draftDueDate)
+        {
+            data.QuickAddDraft.DueDate = data.QuickAddDraft.HasDueTime
+                ? draftDueDate
+                : NormalizeAllDayDueDate(draftDueDate);
+        }
+        else
+        {
+            data.QuickAddDraft.HasDueTime = false;
+            data.QuickAddDraft.RecurrenceMode = TodoRecurrenceMode.None;
+            data.QuickAddDraft.UserManuallyOverrodeRecurrence = false;
+        }
 
         int fallbackSortOrder = 0;
         foreach (var item in data.Items.Where(item => item is not null))
@@ -1091,7 +1109,19 @@ public sealed class TodoWidgetStore
         return new TodoWidgetData
         {
             Version = data.Version,
-            Items = (data.Items ?? []).Select(CloneItem).ToList()
+            Items = (data.Items ?? []).Select(CloneItem).ToList(),
+            QuickAddDraft = data.QuickAddDraft is { } draft
+                ? new TodoWidgetQuickAddDraft
+                {
+                    Text = draft.Text ?? string.Empty,
+                    IsImportant = draft.IsImportant,
+                    DueDate = draft.DueDate,
+                    HasDueTime = draft.HasDueTime,
+                    RecurrenceMode = TodoRecurrenceMode.Normalize(draft.RecurrenceMode),
+                    UserManuallyOverrodeDue = draft.UserManuallyOverrodeDue,
+                    UserManuallyOverrodeRecurrence = draft.UserManuallyOverrodeRecurrence
+                }
+                : new TodoWidgetQuickAddDraft()
         };
     }
 

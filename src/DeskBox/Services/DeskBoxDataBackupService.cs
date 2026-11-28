@@ -1342,11 +1342,25 @@ public sealed partial class DeskBoxDataBackupService
             int nextSortOrder = target.Items.Count == 0
                 ? 0
                 : target.Items.Max(item => item?.SortOrder ?? 0) + 1;
+            var mergedSourceIds = new List<string>();
 
             foreach (DeskBoxTodoWidgetRemap merge in group)
             {
                 var orphanStore = new TodoWidgetStore(stagedWidgetsDirectory, merge.SourceWidgetId);
                 TodoWidgetData orphan = await orphanStore.LoadAsync();
+                bool targetHasDraft = HasQuickAddDraftContent(target.QuickAddDraft);
+                bool sourceHasDraft = HasQuickAddDraftContent(orphan.QuickAddDraft);
+                if (!targetHasDraft && sourceHasDraft)
+                {
+                    target.QuickAddDraft = CloneQuickAddDraft(orphan.QuickAddDraft);
+                }
+                else if (targetHasDraft && sourceHasDraft &&
+                         !QuickAddDraftsEqual(target.QuickAddDraft, orphan.QuickAddDraft))
+                {
+                    throw new InvalidDataException(
+                        "Scoped Todo restore found conflicting quick-add drafts for a merged widget; both source stores were retained in staging.");
+                }
+
                 int appended = 0;
                 foreach (TodoItem item in orphan.Items ?? [])
                 {
@@ -1362,11 +1376,15 @@ public sealed partial class DeskBoxDataBackupService
                     appended++;
                 }
 
-                TryDeleteDirectory(Path.Combine(stagedWidgetsDirectory, merge.SourceWidgetId));
+                mergedSourceIds.Add(merge.SourceWidgetId);
                 App.Log($"[DataBackup] Scoped restore merged {appended} todo item(s) from '{merge.SourceWidgetId}' into '{merge.TargetWidgetId}'.");
             }
 
             await targetStore.SaveAsync(target);
+            foreach (string sourceId in mergedSourceIds)
+            {
+                TryDeleteDirectory(Path.Combine(stagedWidgetsDirectory, sourceId));
+            }
         }
     }
 
@@ -2225,6 +2243,18 @@ public sealed partial class DeskBoxDataBackupService
             TodoWidgetData stagedData = await stagedStore.LoadAsync();
             TodoWidgetData liveData = await liveStore.LoadAsync();
             liveData.Items ??= [];
+            bool liveHasDraft = HasQuickAddDraftContent(liveData.QuickAddDraft);
+            bool stagedHasDraft = HasQuickAddDraftContent(stagedData.QuickAddDraft);
+            if (!liveHasDraft && stagedHasDraft)
+            {
+                liveData.QuickAddDraft = CloneQuickAddDraft(stagedData.QuickAddDraft);
+            }
+            else if (liveHasDraft && stagedHasDraft &&
+                     !QuickAddDraftsEqual(liveData.QuickAddDraft, stagedData.QuickAddDraft))
+            {
+                App.Log($"[DataBackup] Kept the live Todo quick-add draft while merging staged data for '{widgetId}'.");
+            }
+
             var liveIndexById = new Dictionary<string, int>(StringComparer.Ordinal);
             for (int index = 0; index < liveData.Items.Count; index++)
             {
@@ -3389,9 +3419,59 @@ public sealed partial class DeskBoxDataBackupService
 
     private static int GetMaxCurrentSchemaVersion(Type type) =>
         type == typeof(AppSettings) ? SettingsMigrationPipeline.CurrentSchemaVersion :
-        type == typeof(QuickCaptureStoreData) || type == typeof(TodoWidgetData) ? 4 :
+        type == typeof(QuickCaptureStoreData) ? 4 :
+        type == typeof(TodoWidgetData) ? TodoWidgetData.CurrentVersion :
         type == typeof(GlanceWidgetData) ? GlanceWidgetData.CurrentVersion :
         type == typeof(WidgetLayoutDocument) ? WidgetLayoutStore.CurrentSchemaVersion : 1;
+
+    private static bool HasQuickAddDraftContent(TodoWidgetQuickAddDraft? draft) =>
+        draft is not null &&
+        (!string.IsNullOrEmpty(draft.Text) ||
+         draft.IsImportant ||
+         draft.DueDate is not null ||
+         draft.HasDueTime ||
+         draft.UserManuallyOverrodeDue ||
+         draft.UserManuallyOverrodeRecurrence ||
+         !string.Equals(
+             TodoRecurrenceMode.Normalize(draft.RecurrenceMode),
+             TodoRecurrenceMode.None,
+             StringComparison.Ordinal));
+
+    private static bool QuickAddDraftsEqual(
+        TodoWidgetQuickAddDraft? left,
+        TodoWidgetQuickAddDraft? right)
+    {
+        if (ReferenceEquals(left, right))
+        {
+            return true;
+        }
+
+        return left is not null && right is not null &&
+               string.Equals(left.Text, right.Text, StringComparison.Ordinal) &&
+               left.IsImportant == right.IsImportant &&
+               Nullable.Equals(left.DueDate, right.DueDate) &&
+               left.HasDueTime == right.HasDueTime &&
+               string.Equals(
+                   TodoRecurrenceMode.Normalize(left.RecurrenceMode),
+                   TodoRecurrenceMode.Normalize(right.RecurrenceMode),
+                   StringComparison.Ordinal) &&
+               left.UserManuallyOverrodeDue == right.UserManuallyOverrodeDue &&
+               left.UserManuallyOverrodeRecurrence == right.UserManuallyOverrodeRecurrence;
+    }
+
+    private static TodoWidgetQuickAddDraft CloneQuickAddDraft(TodoWidgetQuickAddDraft? draft) =>
+        draft is null
+            ? new TodoWidgetQuickAddDraft()
+            : new TodoWidgetQuickAddDraft
+            {
+                Text = draft.Text ?? string.Empty,
+                IsImportant = draft.IsImportant,
+                DueDate = draft.DueDate,
+                HasDueTime = draft.HasDueTime,
+                RecurrenceMode = TodoRecurrenceMode.Normalize(draft.RecurrenceMode),
+                UserManuallyOverrodeDue = draft.UserManuallyOverrodeDue,
+                UserManuallyOverrodeRecurrence = draft.UserManuallyOverrodeRecurrence
+            };
 
     private async Task RebaseManagedAttachmentPathsAsync(
         string stagedDataDirectory,
@@ -3849,7 +3929,8 @@ public sealed partial class DeskBoxDataBackupService
         string rawTodo = await File.ReadAllTextAsync(path, cancellationToken);
         TodoWidgetData? data;
         try { data = JsonSerializer.Deserialize(rawTodo, s_todoDataJsonContext.StoreData); }
-        catch (JsonException) when (ResilientJsonStore.TryReadSchemaVersion(rawTodo, out int v) && v > 4) { return; }
+        catch (JsonException) when (ResilientJsonStore.TryReadSchemaVersion(rawTodo, out int v) &&
+                                    v > TodoWidgetData.CurrentVersion) { return; }
         if (data is null) throw new InvalidDataException("Todo backup data is invalid.");
         string currentWidgetId = Path.GetFileName(Path.GetDirectoryName(path)!);
         var storeRelativePaths = new List<string>

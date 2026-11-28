@@ -309,6 +309,7 @@
   "Todo.Detail.Notes": "ملاحظات",
   "Todo.Detail.NotesPlaceholder": "أضف ملاحظات باستخدام Markdown",
   "Todo.Detail.NotesSaveFailed": "تعذر حفظ الملاحظات",
+  "Lifecycle.PendingTodoSaveShutdownReason": "يحفظ DeskBox تغييرات المهام المعلّقة. أعد محاولة تسجيل الخروج بعد اكتمال الحفظ.",
   "Todo.Detail.MoreActions": "إجراءات إضافية",
   "Todo.Detail.ResizePanes": "تغيير حجم قائمة المهام والتفاصيل",
   "Settings.Todo.Layout.Title": "التخطيط والتفاصيل",

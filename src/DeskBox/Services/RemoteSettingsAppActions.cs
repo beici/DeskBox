@@ -101,10 +101,18 @@ public sealed class RemoteSettingsAppActions : ISettingsAppActions
     }
 
     public Task ShutdownForRestartAsync() =>
-        RequestVoidAsync(SettingsIpcMethods.AppShutdownForRestart);
+        SettingsIpcShell.RequestRequiredVoidAsync(
+            _client,
+            SettingsIpcMethods.AppShutdownForRestart);
 
     public Task ShutdownForUpdateAsync() =>
-        RequestVoidAsync(SettingsIpcMethods.AppShutdownForUpdate);
+        SettingsIpcShell.RequestRequiredVoidAsync(_client, SettingsIpcMethods.AppShutdownForUpdate);
+
+    public Task FlushPendingWidgetEditsAsync() =>
+        SettingsIpcShell.RequestRequiredVoidAsync(_client, SettingsIpcMethods.AppFlushPendingWidgetEdits);
+
+    public Task CancelScheduledRestartAsync() =>
+        SettingsIpcShell.RequestRequiredVoidAsync(_client, SettingsIpcMethods.AppCancelScheduledRestart);
 
     public AppRelaunchScheduleResult ScheduleRestartAfterCurrentProcessExit()
     {

@@ -309,6 +309,7 @@
   "Todo.Detail.Notes": "Заметки",
   "Todo.Detail.NotesPlaceholder": "Добавьте заметки в Markdown",
   "Todo.Detail.NotesSaveFailed": "Не удалось сохранить заметки",
+  "Lifecycle.PendingTodoSaveShutdownReason": "DeskBox сохраняет несохранённые изменения Todo. Повторите выход после завершения сохранения.",
   "Todo.Detail.MoreActions": "Дополнительные действия",
   "Todo.Detail.ResizePanes": "Изменить ширину списка и области сведений",
   "Settings.Todo.Layout.Title": "Макет и сведения",

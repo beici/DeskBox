@@ -886,12 +886,22 @@ public sealed class SettingsIpcMethodRouter
 
             case SettingsIpcMethods.AppShutdownForRestart:
                 if (_appActions is null) return unavailable(method);
-                _ = _appActions.ShutdownForRestartAsync();
+                await _appActions.ShutdownForRestartAsync();
                 return (true, null, null);
 
             case SettingsIpcMethods.AppShutdownForUpdate:
                 if (_appActions is null) return unavailable(method);
-                _ = _appActions.ShutdownForUpdateAsync();
+                await _appActions.ShutdownForUpdateAsync();
+                return (true, null, null);
+
+            case SettingsIpcMethods.AppFlushPendingWidgetEdits:
+                if (_appActions is null) return unavailable(method);
+                await _appActions.FlushPendingWidgetEditsAsync();
+                return (true, null, null);
+
+            case SettingsIpcMethods.AppCancelScheduledRestart:
+                if (_appActions is null) return unavailable(method);
+                await _appActions.CancelScheduledRestartAsync();
                 return (true, null, null);
 
             case SettingsIpcMethods.AppScheduleRestart:
@@ -1272,7 +1282,12 @@ public sealed class SettingsIpcMethodRouter
 
             case SettingsIpcMethods.CloudShutdownForRestart:
                 if (_backupRestore is null) return unavailable(method);
-                _ = _backupRestore.ShutdownForRestartAsync();
+                await _backupRestore.ShutdownForRestartAsync();
+                return (true, null, null);
+
+            case SettingsIpcMethods.CloudCancelScheduledRelaunch:
+                if (_backupRestore is null) return unavailable(method);
+                await _backupRestore.CancelScheduledRelaunchAsync();
                 return (true, null, null);
 
             case SettingsIpcMethods.CloudDeleteTemporaryDownload:
@@ -1341,13 +1356,18 @@ public sealed class SettingsIpcMethodRouter
                     return (false, null, "missing payload");
                 }
 
-                AppUpdateInstallResult installResult = _appUpdate.StartInstallerHelper(
+                AppUpdateInstallResult installResult = await _appUpdate.StartInstallerHelperAsync(
                     installer.InstallerPath,
                     installer.Silent,
                     installer.AppCultureName);
                 return (true, SettingsIpcPayload.Encode(
                     installResult,
                     SettingsIpcJsonContext.Default.AppUpdateInstallResult), null);
+
+            case SettingsIpcMethods.UpdateCancelInstaller:
+                if (_appUpdate is null) return unavailable(method);
+                await _appUpdate.CancelInstallerHelperAsync();
+                return (true, null, null);
 
             // ── Everything integration (batch 3d follow-up) ──────────
 

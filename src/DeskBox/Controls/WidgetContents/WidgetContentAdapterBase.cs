@@ -83,6 +83,9 @@ public abstract class WidgetContentAdapterBase : IWidgetContent, IDisposable
     /// </summary>
     internal bool HasMaterializedView => _view is not null;
 
+    internal bool HasPendingLifecycleChanges =>
+        this is IWidgetContentAsyncLifecycle lifecycle && lifecycle.HasPendingChanges;
+
     /// <summary>
     /// The materialized leaf, or null when it was never attached. Reading
     /// this never constructs the view; cache probes rely on that.
@@ -125,25 +128,45 @@ public abstract class WidgetContentAdapterBase : IWidgetContent, IDisposable
     /// alive), and clears the materialized view reference so the next View
     /// access rematerializes and restores transient state seamlessly.
     /// </summary>
-    internal bool HibernateCollapsedView()
+    internal async Task<bool> HibernateCollapsedViewAsync()
     {
-        if (_isDisposed ||
-            _view is null ||
-            this is IWidgetGroupContentCacheable { HasActiveOutboundDrag: true })
+        if (!CanHibernateCollapsedView())
         {
             return false;
         }
 
+        if (this is IWidgetContentAsyncLifecycle lifecycle &&
+            !await lifecycle.FlushPendingChangesAsync())
+        {
+            return false;
+        }
+
+        return HibernateCollapsedView();
+    }
+
+    internal bool HibernateCollapsedView()
+    {
+        if (!CanHibernateCollapsedView() || HasPendingLifecycleChanges)
+        {
+            return false;
+        }
+
+        FrameworkElement view = _view!;
         if (this is IWidgetTransientStateContent transientContent)
         {
             _hibernatedTransientState = transientContent.CaptureTransientState();
             _hasHibernatedTransientState = true;
         }
 
-        FrameworkElement view = _view;
         ReleaseView();
         OnHibernatingView(view);
         return true;
+    }
+
+    private bool CanHibernateCollapsedView() =>
+        !_isDisposed &&
+        _view is not null &&
+        this is not IWidgetGroupContentCacheable { HasActiveOutboundDrag: true };
     }
 
     /// <summary>
@@ -212,6 +235,13 @@ public abstract class WidgetContentAdapterBase : IWidgetContent, IDisposable
     {
         if (_isDisposed)
         {
+            return;
+        }
+
+        if (HasPendingLifecycleChanges)
+        {
+            App.Log(
+                $"[WidgetContent] Retained adapter with pending edits widget={WidgetId} kind={WidgetKind}");
             return;
         }
 

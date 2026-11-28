@@ -158,6 +158,12 @@ public sealed partial class WidgetManager
                 },
                 commitAndRetireLegacyAsync: async candidate =>
                 {
+                    if (loaded is ContentWidgetWindow retiringContent &&
+                        !await retiringContent.FlushPendingContentEditsAsync())
+                    {
+                        throw new IOException(
+                            $"Widget content could not be saved before Surface promotion id={group.ActiveMemberId}.");
+                    }
                     if (beforeRetireAsync is not null)
                     {
                         await beforeRetireAsync();
@@ -170,10 +176,14 @@ public sealed partial class WidgetManager
                     {
                         try
                         {
-                            RetireSpecificLoadedWindowForGroup(
-                                group.ActiveMemberId,
-                                loaded,
-                                keepConfigVisible: group.IsVisible);
+                            if (!await RetireSpecificLoadedWindowForGroupAsync(
+                                    group.ActiveMemberId,
+                                    loaded,
+                                    keepConfigVisible: group.IsVisible))
+                            {
+                                throw new IOException(
+                                    $"Widget content could not be saved before legacy host retirement id={group.ActiveMemberId}.");
+                            }
                         }
                         catch (Exception retirementError)
                         {

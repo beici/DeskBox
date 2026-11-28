@@ -29,6 +29,12 @@ public interface ISettingsAppActions
 
     Task ShutdownForUpdateAsync();
 
+    /// <summary>Persists all loaded widget drafts before a restart/update is scheduled.</summary>
+    Task FlushPendingWidgetEditsAsync();
+
+    /// <summary>Cancels a relaunch helper when shutdown cannot proceed.</summary>
+    Task CancelScheduledRestartAsync();
+
     /// <summary>Schedules the app restart that outlives this process.</summary>
     AppRelaunchScheduleResult ScheduleRestartAfterCurrentProcessExit();
 

@@ -12,15 +12,25 @@ namespace DeskBox.Controls.WidgetContents;
 
 public sealed partial class TodoWidgetContent
 {
-    internal async Task FlushPendingEditsForExportAsync()
+    internal async Task<bool> FlushPendingEditsForExportAsync()
     {
         if (_isDisposed || ViewModel is not { } vm)
         {
-            return;
+            return !_isDisposed;
         }
 
-        CommitOrCloseTodoInlineEdit();
-        await FlushDetailTitleAsync(finalizeBlankDraft: false, closeDetailOnFinalize: false);
+        if (!await CommitTodoInlineEditAsync())
+        {
+            return false;
+        }
+
+        TodoItemViewModel? finalized = await FlushDetailTitleAsync(
+            finalizeBlankDraft: false,
+            closeDetailOnFinalize: false);
+        if (vm.SelectedDetailItem is not null && finalized is null)
+        {
+            return false;
+        }
 
         if (vm.SelectedDetailItem is { } persistedDetailItem &&
             DetailStepsItemsControl is not null)
@@ -34,7 +44,13 @@ public sealed partial class TodoWidgetContent
                     !string.IsNullOrWhiteSpace(stepTextBox.Text) &&
                     !string.Equals(step.Text, stepTextBox.Text.Trim(), StringComparison.Ordinal))
                 {
-                    await vm.UpdateStepTextAsync(persistedDetailItem.Id, step.Id, stepTextBox.Text);
+                    if (!await vm.UpdateStepTextAsync(
+                            persistedDetailItem.Id,
+                            step.Id,
+                            stepTextBox.Text))
+                    {
+                        return false;
+                    }
                 }
             }
         }
@@ -42,8 +58,13 @@ public sealed partial class TodoWidgetContent
         _notesAutosaveTimer.Stop();
         if (_notesEditingItemId is not null)
         {
-            await SaveActiveNotesAsync(keepEditing: true);
+            if (!await SaveActiveNotesAsync(keepEditing: true))
+            {
+                return false;
+            }
         }
+
+        return await vm.FlushPendingChangesAsync();
     }
 
     internal async Task ExportSelectedItemsAsync(
@@ -55,7 +76,10 @@ public sealed partial class TodoWidgetContent
             return;
         }
 
-        await FlushPendingEditsForExportAsync();
+        if (!await FlushPendingEditsForExportAsync())
+        {
+            return;
+        }
 
         TodoItem[] snapshot = selectedItems
             .Select(vm => vm.Item)

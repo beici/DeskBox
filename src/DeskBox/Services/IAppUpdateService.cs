@@ -45,8 +45,10 @@ public interface IAppUpdateService
     // caller — the main process invokes its own service directly (deep
     // review R13-2 removed the dead IPC wires that used to mirror them).
 
-    AppUpdateInstallResult StartInstallerHelper(
+    Task<AppUpdateInstallResult> StartInstallerHelperAsync(
         string installerPath,
         bool silent = true,
         string? appCultureName = null);
+
+    Task CancelInstallerHelperAsync();
 }
