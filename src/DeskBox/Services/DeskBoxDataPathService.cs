@@ -17,6 +17,8 @@ public sealed class DeskBoxDataPathService
     private static DeskBoxDataPathService? s_current;
 
     private readonly string _recoveryDirectory;
+    private readonly string _storeDurableRoot;
+    private readonly string _storeRecoveryDirectory;
     private readonly string _legacyLocalAppDataRoot;
     private readonly string _legacyRecoveryRoot;
     private readonly bool _isMicrosoftStore;
@@ -97,6 +99,11 @@ public sealed class DeskBoxDataPathService
             userProfilePath,
             "DeskBox",
             StoreDurableSubdirectoryName));
+        _storeDurableRoot = storeDurableRoot;
+        _storeRecoveryDirectory = Path.GetFullPath(Path.Combine(
+            userProfilePath,
+            "DeskBox",
+            StoreDurableRecoverySubdirectoryName));
         string productionRoot = isMicrosoftStore && !string.IsNullOrWhiteSpace(userProfilePath)
             ? storeDurableRoot
             : legacyLocalAppDataRoot;
@@ -146,15 +153,17 @@ public sealed class DeskBoxDataPathService
     internal string LegacyLocalAppDataRoot => _legacyLocalAppDataRoot;
     internal string LegacyRecoveryRoot => _legacyRecoveryRoot;
     internal bool IsMicrosoftStoreRoot => _isMicrosoftStore;
+    internal string StoreDurableRoot => _storeDurableRoot;
+    internal string StoreDurableRecoveryDirectory => _storeRecoveryDirectory;
 
-    internal void EnsureStoreDurableRootInitialized()
+    internal bool EnsureStoreDurableRootInitialized()
     {
         if (IsDevelopmentRoot || !_isMicrosoftStore)
         {
-            return;
+            return true;
         }
 
-        StoreUserAssetMigrationFileOps.EnsureStoreDurableRootInitialized(
+        return StoreUserAssetMigrationFileOps.EnsureStoreDurableRootInitialized(
             _legacyLocalAppDataRoot,
             RootPath,
             _legacyRecoveryRoot,

@@ -37,8 +37,139 @@ internal sealed record ChannelMigrationOutcome(
 internal static class ChannelMigrationService
 {
     internal const string DirectSyncWatermarkFileName = ".direct-sync-watermark.v1";
+    internal const string DirectImportInProgressMarkerFileName = ".direct-import-in-progress.v1";
     internal const string StoreImportDeclinedMarkerFileName = ".store-import-declined.v1";
+    private const string StoreImportDeferredMarkerValue = "v1:deferred\n";
+    private const string StoreImportAcceptedMarkerValue = "v2:accepted\n";
+    private const string DirectImportAcceptedMarkerValuePrefix = "v3:accepted:";
     private static readonly TimeSpan NewerSourceSkewTolerance = TimeSpan.FromSeconds(60);
+
+    internal static bool EnsureStoreProfileReady(DeskBoxDataPathService dataPaths, Action<string>? log = null)
+    {
+        if (dataPaths.IsDevelopmentRoot)
+        {
+            return true;
+        }
+
+        string dataDirectory = Path.Combine(dataPaths.RootPath, "data");
+        if (!dataPaths.IsMicrosoftStoreRoot)
+        {
+            string storeDataDirectory = Path.Combine(dataPaths.StoreDurableRoot, "data");
+            if (!StoreUserAssetMigrationFileOps.TryRecoverStoreMigrationTransactions(
+                    dataPaths.StoreDurableRoot,
+                    dataPaths.StoreDurableRecoveryDirectory,
+                    out bool requiresStoreMigrationResume))
+            {
+                log?.Invoke("[ChannelMigration] Profile import recovery is incomplete; startup is blocked.");
+                return false;
+            }
+
+            if (File.Exists(Path.Combine(dataPaths.StoreDurableRoot, DirectImportInProgressMarkerFileName)))
+            {
+                log?.Invoke("[ChannelMigration] A Direct-to-Store import is pending completion; startup is blocked.");
+                return false;
+            }
+
+            string deferredMarker = Path.Combine(dataPaths.RootPath, StoreImportDeferredMarkerFileName);
+            if (File.Exists(deferredMarker) &&
+                (!StoreUserAssetMigrationFileOps.TryReadTextFile(deferredMarker, out string deferredMarkerValue) ||
+                 string.Equals(deferredMarkerValue, StoreImportAcceptedMarkerValue, StringComparison.Ordinal)))
+            {
+                log?.Invoke("[ChannelMigration] An accepted Store import is incomplete; startup is blocked.");
+                return false;
+            }
+
+            if (!FinalizeCommittedDirectoryCopyIfPresent(storeDataDirectory) ||
+                !FinalizeCommittedDirectoryCopyIfPresent(dataPaths.StoreDurableRecoveryDirectory) ||
+                !FinalizeCommittedDirectoryCopyIfPresent(dataDirectory) ||
+                !StoreUserAssetMigrationFileOps.TryRecoverStoreMigrationTransactions(
+                    dataPaths.StoreDurableRoot,
+                    dataPaths.StoreDurableRecoveryDirectory,
+                    out requiresStoreMigrationResume) ||
+                requiresStoreMigrationResume ||
+                StoreUserAssetMigrationFileOps.HasDirectoryCopyJournal(dataDirectory) ||
+                StoreUserAssetMigrationFileOps.HasDirectoryCopyJournal(storeDataDirectory) ||
+                StoreUserAssetMigrationFileOps.HasDirectoryCopyJournal(dataPaths.StoreDurableRecoveryDirectory))
+            {
+                log?.Invoke("[ChannelMigration] Profile import recovery is incomplete; startup is blocked.");
+                return false;
+            }
+
+            return true;
+        }
+
+        if (!dataPaths.EnsureStoreDurableRootInitialized())
+        {
+            log?.Invoke("[ChannelMigration] Store durable profile recovery or migration is incomplete; startup is blocked.");
+            return false;
+        }
+
+        string recoveryDirectory = dataPaths.StoreDurableRecoveryDirectory;
+        if (!StoreUserAssetMigrationFileOps.TryRecoverStoreMigrationTransactions(
+                dataPaths.StoreDurableRoot,
+                recoveryDirectory,
+                out bool requiresMigrationResume))
+        {
+            log?.Invoke("[ChannelMigration] Store profile has an incomplete migration transaction; startup is blocked.");
+            return false;
+        }
+
+        if (File.Exists(Path.Combine(dataPaths.StoreDurableRoot, DirectImportInProgressMarkerFileName)))
+        {
+            log?.Invoke("[ChannelMigration] A Direct-to-Store import is pending completion; startup is blocked.");
+            return false;
+        }
+
+        string storeDataDirectory = Path.Combine(dataPaths.StoreDurableRoot, "data");
+        if (!FinalizeCommittedDirectoryCopyIfPresent(storeDataDirectory) ||
+            !FinalizeCommittedDirectoryCopyIfPresent(recoveryDirectory) ||
+            !StoreUserAssetMigrationFileOps.TryRecoverStoreMigrationTransactions(
+                dataPaths.StoreDurableRoot,
+                recoveryDirectory,
+                out requiresMigrationResume) ||
+            requiresMigrationResume)
+        {
+            log?.Invoke("[ChannelMigration] Store profile has an incomplete migration transaction; startup is blocked.");
+            return false;
+        }
+        if (StoreUserAssetMigrationFileOps.HasDirectoryCopyJournal(dataDirectory) ||
+            StoreUserAssetMigrationFileOps.HasDirectoryCopyJournal(recoveryDirectory))
+        {
+            log?.Invoke("[ChannelMigration] Store durable profile still has an unfinished directory transaction; startup is blocked.");
+            return false;
+        }
+
+        return true;
+    }
+
+    private static bool FinalizeCommittedDirectoryCopyIfPresent(string targetDirectory)
+    {
+        if (!StoreUserAssetMigrationFileOps.HasDirectoryCopyJournal(targetDirectory))
+        {
+            return true;
+        }
+
+        return StoreUserAssetMigrationFileOps.TryGetCommittedDirectoryCopyTransaction(
+                   targetDirectory,
+                   out StoreUserAssetMigrationFileOps.CommittedDirectoryCopyTransaction? transaction) &&
+               transaction is not null &&
+               StoreUserAssetMigrationFileOps.FinalizeCommittedDirectoryCopyTransaction(transaction);
+    }
+
+    private static bool PathsEqual(string firstPath, string secondPath)
+    {
+        try
+        {
+            return string.Equals(
+                Path.GetFullPath(firstPath),
+                Path.GetFullPath(secondPath),
+                StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return false;
+        }
+    }
 
     internal static ChannelMigrationOutcome RunStartupChannelMigration(
         DeskBoxDataPathService dataPaths,
@@ -130,6 +261,97 @@ internal static class ChannelMigrationService
         string legacySettingsPath = Path.Combine(legacyDataDir, "settings.json");
         string storeSettingsPath = Path.Combine(storeDataDir, "settings.json");
         string inProgressMarker = Path.Combine(storeDurableRoot, StoreUserAssetMigrationFileOps.MigrationInProgressMarkerFileName);
+        string directImportInProgressMarker = Path.Combine(storeDurableRoot, DirectImportInProgressMarkerFileName);
+
+        if (!StoreUserAssetMigrationFileOps.TryRecoverStoreMigrationTransactions(
+                storeDurableRoot,
+                storeRecoveryRoot,
+                out bool requiresStoreMigrationResume))
+        {
+            log?.Invoke("[ChannelMigration] Store transaction recovery failed; profile migration is blocked.");
+            return ChannelMigrationOutcome.None;
+        }
+
+        bool hasPendingDirectImport = File.Exists(directImportInProgressMarker);
+        string directImportMarkerValue = string.Empty;
+        if (hasPendingDirectImport &&
+            (!StoreUserAssetMigrationFileOps.TryReadTextFile(
+                 directImportInProgressMarker,
+                 out directImportMarkerValue) ||
+             !IsAcceptedDirectImportMarkerValue(directImportMarkerValue)))
+        {
+            log?.Invoke("[ChannelMigration] Direct import marker is invalid; preserving both profiles.");
+            return ChannelMigrationOutcome.None;
+        }
+
+        if (hasPendingDirectImport &&
+            StoreUserAssetMigrationFileOps.HasDirectoryCopyJournal(storeDataDir))
+        {
+            if (!StoreUserAssetMigrationFileOps.TryGetCommittedDirectoryCopyTransaction(
+                    storeDataDir,
+                    out StoreUserAssetMigrationFileOps.CommittedDirectoryCopyTransaction? pendingImport) ||
+                pendingImport is null ||
+                !PathsEqual(pendingImport.SourceDirectory, legacyDataDir))
+            {
+                log?.Invoke("[ChannelMigration] Pending Direct-to-Store journal conflicts with the source profile; preserving both profiles.");
+                return ChannelMigrationOutcome.None;
+            }
+
+            if (TryParseDirectImportSourceStamp(
+                    directImportMarkerValue,
+                    out DateTime pendingSourceStamp))
+            {
+                if (!WriteDirectWatermarkUtc(storeDurableRoot, pendingSourceStamp))
+                {
+                    log?.Invoke("[ChannelMigration] Published Direct import could not update its source watermark; retaining recovery state.");
+                    return ChannelMigrationOutcome.None;
+                }
+            }
+            else if (string.Equals(
+                         directImportMarkerValue,
+                         StoreImportAcceptedMarkerValue,
+                         StringComparison.Ordinal))
+            {
+                log?.Invoke("[ChannelMigration] Resuming a legacy accepted Direct import without a saved source timestamp; no watermark will be written.");
+            }
+            else
+            {
+                log?.Invoke("[ChannelMigration] Published Direct import has no recoverable source watermark; retaining recovery state.");
+                return ChannelMigrationOutcome.None;
+            }
+
+            StoreUserAssetMigrationFileOps.TryDeleteFileQuietly(directImportInProgressMarker);
+            if (File.Exists(directImportInProgressMarker) ||
+                !StoreUserAssetMigrationFileOps.FinalizeCommittedDirectoryCopyTransaction(pendingImport))
+            {
+                log?.Invoke("[ChannelMigration] Published Direct import still needs finalization; retaining its journal.");
+                return ChannelMigrationOutcome.None;
+            }
+
+            log?.Invoke("[ChannelMigration] Resumed a published Direct-to-Store import from its verified journal.");
+            return new ChannelMigrationOutcome(ChannelMigrationOutcomeKind.MigratedFromDirectToStoreNewer);
+        }
+
+        if (!File.Exists(directImportInProgressMarker) &&
+            !File.Exists(inProgressMarker) &&
+            StoreUserAssetMigrationFileOps.HasDirectoryCopyJournal(storeDataDir))
+        {
+            if (!StoreUserAssetMigrationFileOps.TryGetCommittedDirectoryCopyTransaction(
+                    storeDataDir,
+                    out StoreUserAssetMigrationFileOps.CommittedDirectoryCopyTransaction? completedImport) ||
+                completedImport is null ||
+                !PathsEqual(completedImport.SourceDirectory, legacyDataDir) ||
+                !StoreUserAssetMigrationFileOps.FinalizeCommittedDirectoryCopyTransaction(completedImport))
+            {
+                log?.Invoke("[ChannelMigration] A published Store import has unresolved recovery state; startup is blocked.");
+                return ChannelMigrationOutcome.None;
+            }
+
+            log?.Invoke(ReadDirectWatermarkUtc(storeDurableRoot) is null
+                ? "[ChannelMigration] Finalized a published Direct-to-Store import without a watermark; future sync checks will use profile timestamps."
+                : "[ChannelMigration] Finalized a previously published Direct-to-Store import.");
+            return new ChannelMigrationOutcome(ChannelMigrationOutcomeKind.MigratedFromDirectToStoreNewer);
+        }
 
         bool legacySettingsExists = File.Exists(legacySettingsPath);
         bool storeSettingsExists = File.Exists(storeSettingsPath);
@@ -139,7 +361,7 @@ internal static class ChannelMigrationService
         // %LOCALAPPDATA%\DeskBox\data\settings.json.
         bool sourceIsLegacyLocalCache = legacySettingsExists && IsLegacyStoreLocalCachePath(legacySettingsPath, resolveFinalPath);
 
-        if (!storeSettingsExists || File.Exists(inProgressMarker))
+        if (!storeSettingsExists || File.Exists(inProgressMarker) || requiresStoreMigrationResume)
         {
             if (legacySettingsExists &&
                 !sourceIsLegacyLocalCache &&
@@ -163,21 +385,31 @@ internal static class ChannelMigrationService
                     NotifiedPreUi: notified);
             }
 
-            StoreUserAssetMigrationFileOps.EnsureStoreDurableRootInitialized(
+            DateTime? directStamp = !sourceIsLegacyLocalCache && legacySettingsExists
+                ? TryGetProfileLastWriteUtc(legacyDataDir)
+                : null;
+            bool assetsReady = StoreUserAssetMigrationFileOps.EnsureStoreDurableRootInitialized(
                 directOrLegacyRoot,
                 storeDurableRoot,
                 legacyRecoveryRoot,
                 storeRecoveryRoot);
+            if (!assetsReady)
+            {
+                log?.Invoke("[ChannelMigration] Initial Store migration is incomplete; preserving the in-progress marker for retry.");
+                return ChannelMigrationOutcome.None;
+            }
 
             if (!legacySettingsExists || !File.Exists(storeSettingsPath))
             {
                 return ChannelMigrationOutcome.None;
             }
 
-            DateTime? directStamp = TryGetProfileLastWriteUtc(legacyDataDir);
-            if (directStamp is not null && !sourceIsLegacyLocalCache)
+            if (directStamp is not null &&
+                !sourceIsLegacyLocalCache &&
+                !WriteDirectWatermarkUtc(storeDurableRoot, directStamp.Value))
             {
-                WriteDirectWatermarkUtc(storeDurableRoot, directStamp.Value);
+                log?.Invoke("[ChannelMigration] Store profile is published but its Direct sync watermark could not be saved.");
+                return ChannelMigrationOutcome.None;
             }
 
             if (sourceIsLegacyLocalCache)
@@ -208,19 +440,26 @@ internal static class ChannelMigrationService
             return ChannelMigrationOutcome.None;
         }
 
+        if (StoreUserAssetMigrationFileOps.HasDirectoryCopyJournal(storeDataDir))
+        {
+            log?.Invoke("[ChannelMigration] Store profile has an unfinished import transaction; deferring profile reads until recovery.");
+            return ChannelMigrationOutcome.None;
+        }
+
         DateTime? latestDirectUtc = TryGetProfileLastWriteUtc(legacyDataDir);
         DateTime? latestStoreUtc = TryGetProfileLastWriteUtc(storeDataDir);
-        if (latestDirectUtc is null || latestStoreUtc is null)
+        if (latestDirectUtc is null || (!hasPendingDirectImport && latestStoreUtc is null))
         {
             return ChannelMigrationOutcome.None;
         }
 
         DateTime? watermarkUtc = ReadDirectWatermarkUtc(storeDurableRoot);
-        DateTime baselineUtc = watermarkUtc is not null && watermarkUtc.Value > latestStoreUtc.Value
+        DateTime baselineUtc = watermarkUtc is not null &&
+                               (latestStoreUtc is null || watermarkUtc.Value > latestStoreUtc.Value)
             ? watermarkUtc.Value
-            : latestStoreUtc.Value;
+            : latestStoreUtc ?? DateTime.MinValue;
 
-        if (latestDirectUtc.Value <= baselineUtc + NewerSourceSkewTolerance)
+        if (!hasPendingDirectImport && latestDirectUtc.Value <= baselineUtc + NewerSourceSkewTolerance)
         {
             return ChannelMigrationOutcome.None;
         }
@@ -249,25 +488,51 @@ internal static class ChannelMigrationService
         string bodyTemplate = LocalizationService.TranslateForCulture(effectiveCulture, "ChannelCoexistence.DirectNewerPrompt.Body");
         string body = string.Format(CultureInfo.CurrentCulture, bodyTemplate, formattedTime);
 
-        if (!confirmPrompt(title, body))
+        if (!hasPendingDirectImport && !confirmPrompt(title, body))
         {
-            WriteDirectWatermarkUtc(storeDurableRoot, latestDirectUtc.Value);
+            if (!WriteDirectWatermarkUtc(storeDurableRoot, latestDirectUtc.Value))
+            {
+                return ChannelMigrationOutcome.None;
+            }
+
+            StoreUserAssetMigrationFileOps.TryDeleteFileQuietly(directImportInProgressMarker);
+            if (File.Exists(directImportInProgressMarker))
+            {
+                return ChannelMigrationOutcome.None;
+            }
             log?.Invoke("[ChannelMigration] User declined re-importing newer Direct profile into Store.");
             return new ChannelMigrationOutcome(
                 ChannelMigrationOutcomeKind.DeclinedByUser,
                 OtherChannelInstalled: otherChannelInstalledProbe());
         }
 
+        try
+        {
+            Directory.CreateDirectory(storeDurableRoot);
+            if (!StoreUserAssetMigrationFileOps.TryWriteTextAtomically(
+                    directImportInProgressMarker,
+                    CreateDirectImportAcceptedMarkerValue(latestDirectUtc.Value)))
+            {
+                log?.Invoke("[ChannelMigration] Could not record the pending Direct import; leaving the Store profile untouched.");
+                return ChannelMigrationOutcome.None;
+            }
+        }
+        catch (Exception ex)
+        {
+            log?.Invoke($"[ChannelMigration] Could not record the pending Direct import; leaving the Store profile untouched: {ex.Message}");
+            return ChannelMigrationOutcome.None;
+        }
+
         string backupDir = Path.Combine(
             storeRecoveryRoot,
-            $"pre-channel-migration-{DateTime.Now:yyyyMMdd-HHmmss}");
+            $"pre-channel-migration-{DateTime.Now:yyyyMMdd-HHmmss}-{Guid.NewGuid():N}");
         try
         {
             StoreUserAssetMigrationFileOps.EnsureHiddenDirectory(storeRecoveryRoot);
             bool backupOk = StoreUserAssetMigrationFileOps.CopyDirectoryNonDestructive(
                 storeDataDir,
                 backupDir,
-                overwriteExisting: true);
+                overwriteExisting: false);
             if (!backupOk)
             {
                 log?.Invoke("[ChannelMigration] Pre-migration Store backup was incomplete; aborting overwrite.");
@@ -280,23 +545,46 @@ internal static class ChannelMigrationService
             return ChannelMigrationOutcome.None;
         }
 
-        bool copiedCleanly = StoreUserAssetMigrationFileOps.CopyDirectoryNonDestructive(
+        bool copiedCleanly = StoreUserAssetMigrationFileOps.CopyDirectoryWithPreparation(
             legacyDataDir,
             storeDataDir,
-            overwriteExisting: true);
-        if (copiedCleanly)
+            overwriteExisting: true,
+            prepareStagingDirectory: stagedDataDir =>
+            {
+                return RemoveStaleSplitStoreFilesWhenSourcePredatesSplit(legacyDataDir, stagedDataDir) &&
+                       StoreUserAssetMigrationFileOps.RebaseMigratedJsonStorePaths(legacyDataDir, stagedDataDir, storeDataDir);
+            },
+            keepJournalUntilFinalized: true);
+        if (copiedCleanly && StoreUserAssetMigrationFileOps.TryGetCommittedDirectoryCopyTransaction(storeDataDir, out var dataTransaction) &&
+            dataTransaction is not null)
         {
-            RemoveStaleSplitStoreFilesWhenSourcePredatesSplit(legacyDataDir, storeDataDir);
-        }
+            if (!WriteDirectWatermarkUtc(storeDurableRoot, latestDirectUtc.Value))
+            {
+                log?.Invoke("[ChannelMigration] Re-import data is complete but its watermark could not be saved; preserving the pending marker for retry.");
+                return ChannelMigrationOutcome.None;
+            }
 
-        StoreUserAssetMigrationFileOps.RebaseMigratedJsonStorePaths(legacyDataDir, storeDataDir);
-        if (copiedCleanly)
+            StoreUserAssetMigrationFileOps.TryDeleteFileQuietly(directImportInProgressMarker);
+            if (File.Exists(directImportInProgressMarker))
+            {
+                log?.Invoke("[ChannelMigration] Re-import data is complete but its pending marker could not be cleared; retaining retry state.");
+                return ChannelMigrationOutcome.None;
+            }
+
+            if (!StoreUserAssetMigrationFileOps.FinalizeCommittedDirectoryCopyTransaction(dataTransaction))
+            {
+                log?.Invoke("[ChannelMigration] Re-import data is published but its journal could not be finalized; startup recovery is required.");
+                return ChannelMigrationOutcome.None;
+            }
+        }
+        else
         {
-            WriteDirectWatermarkUtc(storeDurableRoot, latestDirectUtc.Value);
+            log?.Invoke("[ChannelMigration] Re-import was incomplete; preserving the source profile and leaving the watermark unchanged for retry.");
+            return ChannelMigrationOutcome.None;
         }
 
         log?.Invoke(
-            $"[ChannelMigration] Re-imported newer Direct profile into Store (clean={copiedCleanly}, backup='{backupDir}').");
+            $"[ChannelMigration] Re-imported newer Direct profile into Store (backup='{backupDir}').");
         return new ChannelMigrationOutcome(
             ChannelMigrationOutcomeKind.MigratedFromDirectToStoreNewer,
             OtherChannelInstalled: otherChannelInstalledProbe(),
@@ -327,7 +615,61 @@ internal static class ChannelMigrationService
         string storeSettingsPath = Path.Combine(storeDataDir, "settings.json");
         string declinedMarker = Path.Combine(directRoot, StoreImportDeclinedMarkerFileName);
         string deferredMarker = Path.Combine(directRoot, StoreImportDeferredMarkerFileName);
+        if (!StoreUserAssetMigrationFileOps.TryRecoverStoreMigrationTransactions(
+                storeDurableRoot,
+                Path.Combine(Path.GetDirectoryName(storeDurableRoot) ?? storeDurableRoot, DeskBoxDataPathService.StoreDurableRecoverySubdirectoryName),
+                out bool requiresStoreMigrationResume) || requiresStoreMigrationResume)
+        {
+            log?.Invoke("[ChannelMigration] Store profile recovery is incomplete; deferring Direct import.");
+            return ChannelMigrationOutcome.None;
+        }
+
+        if (StoreUserAssetMigrationFileOps.HasDirectoryCopyJournal(directDataDir))
+        {
+            StoreUserAssetMigrationFileOps.CommittedDirectoryCopyTransaction? pendingImport = null;
+            bool committed = StoreUserAssetMigrationFileOps.TryGetCommittedDirectoryCopyTransaction(
+                directDataDir,
+                out pendingImport);
+            if (!committed && File.Exists(deferredMarker))
+            {
+                committed = StoreUserAssetMigrationFileOps.TryRecoverDirectoryCopyTransaction(directDataDir) &&
+                            StoreUserAssetMigrationFileOps.TryGetCommittedDirectoryCopyTransaction(
+                                directDataDir,
+                                out pendingImport);
+            }
+
+            if (!committed ||
+                pendingImport is null ||
+                !PathsEqual(pendingImport.SourceDirectory, storeDataDir))
+            {
+                log?.Invoke("[ChannelMigration] Store-to-Direct journal conflicts with its source or cannot be recovered; preserving both profiles.");
+                return ChannelMigrationOutcome.None;
+            }
+
+            StoreUserAssetMigrationFileOps.TryDeleteFileQuietly(deferredMarker);
+            if (File.Exists(deferredMarker) ||
+                !StoreUserAssetMigrationFileOps.FinalizeCommittedDirectoryCopyTransaction(pendingImport))
+            {
+                log?.Invoke("[ChannelMigration] Published Store import still needs finalization; retaining recovery state.");
+                return ChannelMigrationOutcome.None;
+            }
+
+            log?.Invoke("[ChannelMigration] Resumed a published Store-to-Direct import from its verified journal.");
+            return new ChannelMigrationOutcome(ChannelMigrationOutcomeKind.ImportedFromStoreToDirect);
+        }
+
         bool hadDeferredPrompt = File.Exists(deferredMarker);
+        string deferredMarkerValue = string.Empty;
+        if (hadDeferredPrompt && !StoreUserAssetMigrationFileOps.TryReadTextFile(deferredMarker, out deferredMarkerValue))
+        {
+            log?.Invoke("[ChannelMigration] Store import marker cannot be read; preserving both profiles.");
+            return ChannelMigrationOutcome.None;
+        }
+
+        bool hadAcceptedPrompt = string.Equals(
+            deferredMarkerValue,
+            StoreImportAcceptedMarkerValue,
+            StringComparison.Ordinal);
 
         if ((File.Exists(directSettingsPath) && !hadDeferredPrompt) ||
             !File.Exists(storeSettingsPath) ||
@@ -357,15 +699,16 @@ internal static class ChannelMigrationService
                 NotifiedPreUi: notified);
         }
 
-        if (!isInteractiveLaunch)
+        if (!isInteractiveLaunch && !hadAcceptedPrompt)
         {
             try
             {
                 Directory.CreateDirectory(directRoot);
-                File.WriteAllText(deferredMarker, "v1\n", Encoding.UTF8);
+                StoreUserAssetMigrationFileOps.TryWriteTextAtomically(deferredMarker, StoreImportDeferredMarkerValue);
             }
-            catch
+            catch (Exception ex)
             {
+                log?.Invoke($"[ChannelMigration] Could not save the deferred Store import marker: {ex.Message}");
             }
 
             log?.Invoke("[ChannelMigration] Store profile detected on empty Direct launch; deferring import prompt until interactive launch.");
@@ -375,13 +718,21 @@ internal static class ChannelMigrationService
         string effectiveCulture = ResolveMigrationCulture(cultureName, storeSettingsPath, directSettingsPath);
         string title = LocalizationService.TranslateForCulture(effectiveCulture, "ChannelCoexistence.StoreImportPrompt.Title");
         string body = LocalizationService.TranslateForCulture(effectiveCulture, "ChannelCoexistence.StoreImportPrompt.Body");
-        if (!confirmPrompt(title, body))
+        if (!hadAcceptedPrompt && !confirmPrompt(title, body))
         {
             try
             {
                 Directory.CreateDirectory(directRoot);
-                File.WriteAllText(declinedMarker, "v1\n", Encoding.UTF8);
+                if (!StoreUserAssetMigrationFileOps.TryWriteTextAtomically(declinedMarker, "v1\n"))
+                {
+                    return ChannelMigrationOutcome.None;
+                }
+
                 StoreUserAssetMigrationFileOps.TryDeleteFileQuietly(deferredMarker);
+                if (File.Exists(deferredMarker))
+                {
+                    return ChannelMigrationOutcome.None;
+                }
             }
             catch
             {
@@ -393,17 +744,79 @@ internal static class ChannelMigrationService
                 OtherChannelInstalled: otherChannelInstalledProbe());
         }
 
-        bool copiedCleanly = StoreUserAssetMigrationFileOps.CopyDirectoryNonDestructive(
+        try
+        {
+            Directory.CreateDirectory(directRoot);
+            if (!hadAcceptedPrompt &&
+                !StoreUserAssetMigrationFileOps.TryWriteTextAtomically(deferredMarker, StoreImportAcceptedMarkerValue))
+            {
+                log?.Invoke("[ChannelMigration] Could not record the accepted Store import; leaving profile data untouched.");
+                return ChannelMigrationOutcome.None;
+            }
+        }
+        catch (Exception ex)
+        {
+            log?.Invoke($"[ChannelMigration] Could not record the pending Store import; leaving profile data untouched: {ex.Message}");
+            return ChannelMigrationOutcome.None;
+        }
+
+        string? backupDir = null;
+        if (hadDeferredPrompt && Directory.Exists(directDataDir))
+        {
+            backupDir = Path.Combine(
+                directRoot,
+                ".store-import-backups",
+                $"pre-store-import-{DateTime.Now:yyyyMMdd-HHmmss}-{Guid.NewGuid():N}");
+            try
+            {
+                StoreUserAssetMigrationFileOps.EnsureHiddenDirectory(Path.GetDirectoryName(backupDir)!);
+                if (!StoreUserAssetMigrationFileOps.CopyDirectoryNonDestructive(
+                        directDataDir,
+                        backupDir,
+                        overwriteExisting: false))
+                {
+                    log?.Invoke("[ChannelMigration] Pre-import Direct backup was incomplete; leaving the deferred marker for retry.");
+                    return ChannelMigrationOutcome.None;
+                }
+            }
+            catch (Exception ex)
+            {
+                log?.Invoke($"[ChannelMigration] Pre-import Direct backup failed; leaving the deferred marker for retry: {ex.Message}");
+                return ChannelMigrationOutcome.None;
+            }
+        }
+
+        bool copiedCleanly = StoreUserAssetMigrationFileOps.CopyDirectoryWithPreparation(
             storeDataDir,
             directDataDir,
-            overwriteExisting: hadDeferredPrompt);
-        StoreUserAssetMigrationFileOps.RebaseMigratedJsonStorePaths(storeDataDir, directDataDir);
-        StoreUserAssetMigrationFileOps.TryDeleteFileQuietly(deferredMarker);
+            overwriteExisting: hadDeferredPrompt,
+            prepareStagingDirectory: stagedDataDir => StoreUserAssetMigrationFileOps.RebaseMigratedJsonStorePaths(storeDataDir, stagedDataDir, directDataDir),
+            keepJournalUntilFinalized: true);
+        if (!copiedCleanly ||
+            !StoreUserAssetMigrationFileOps.TryGetCommittedDirectoryCopyTransaction(directDataDir, out var importTransaction) ||
+            importTransaction is null)
+        {
+            log?.Invoke("[ChannelMigration] Store import was incomplete; preserving both profiles and leaving the deferred marker for retry.");
+            return ChannelMigrationOutcome.None;
+        }
 
-        log?.Invoke($"[ChannelMigration] Imported Store profile into Direct edition (clean={copiedCleanly}).");
+        StoreUserAssetMigrationFileOps.TryDeleteFileQuietly(deferredMarker);
+        if (File.Exists(deferredMarker))
+        {
+            return ChannelMigrationOutcome.None;
+        }
+
+        if (!StoreUserAssetMigrationFileOps.FinalizeCommittedDirectoryCopyTransaction(importTransaction))
+        {
+            log?.Invoke("[ChannelMigration] Store import data was published but finalization is incomplete; retaining recovery state.");
+            return ChannelMigrationOutcome.None;
+        }
+
+        log?.Invoke($"[ChannelMigration] Imported Store profile into Direct edition (backup='{backupDir ?? "none"}').");
         return new ChannelMigrationOutcome(
             ChannelMigrationOutcomeKind.ImportedFromStoreToDirect,
-            OtherChannelInstalled: otherChannelInstalledProbe());
+            OtherChannelInstalled: otherChannelInstalledProbe(),
+            BackupDirectory: backupDir);
     }
 
     internal static int? TryReadSettingsSchemaVersion(string settingsPath)
@@ -457,7 +870,7 @@ internal static class ChannelMigrationService
                ?? LocalizationService.ResolvePersistedOrAmbientCultureName();
     }
 
-    private static void RemoveStaleSplitStoreFilesWhenSourcePredatesSplit(
+    private static bool RemoveStaleSplitStoreFilesWhenSourcePredatesSplit(
         string sourceDataDir,
         string targetDataDir)
     {
@@ -467,13 +880,37 @@ internal static class ChannelMigrationService
         foreach (string splitFileName in new[] { "widget-layout.json", "desktop-organization-history.json" })
         {
             string sourcePath = Path.Combine(sourceDataDir, splitFileName);
-            if (!File.Exists(sourcePath))
+            if (File.Exists(sourcePath))
             {
-                string staleTargetPath = Path.Combine(targetDataDir, splitFileName);
-                StoreUserAssetMigrationFileOps.TryDeleteFileQuietly(staleTargetPath);
-                StoreUserAssetMigrationFileOps.TryDeleteFileQuietly(staleTargetPath + ".bak");
+                continue;
+            }
+
+            string staleTargetPath = Path.Combine(targetDataDir, splitFileName);
+            try
+            {
+                if (File.Exists(staleTargetPath))
+                {
+                    File.Delete(staleTargetPath);
+                }
+
+                string backupPath = staleTargetPath + ".bak";
+                if (File.Exists(backupPath))
+                {
+                    File.Delete(backupPath);
+                }
+
+                if (File.Exists(staleTargetPath) || File.Exists(backupPath))
+                {
+                    return false;
+                }
+            }
+            catch
+            {
+                return false;
             }
         }
+
+        return true;
     }
 
     private static void NotifyNewerSchemaSkipped(
@@ -554,16 +991,54 @@ internal static class ChannelMigrationService
         return null;
     }
 
-    private static void WriteDirectWatermarkUtc(string storeDurableRoot, DateTime utcStamp)
+    private static bool WriteDirectWatermarkUtc(string storeDurableRoot, DateTime utcStamp)
     {
         string markerPath = Path.Combine(storeDurableRoot, DirectSyncWatermarkFileName);
         try
         {
             StoreUserAssetMigrationFileOps.EnsureHiddenDirectory(storeDurableRoot);
-            File.WriteAllText(markerPath, utcStamp.ToUniversalTime().Ticks.ToString(CultureInfo.InvariantCulture), Encoding.UTF8);
+            return StoreUserAssetMigrationFileOps.TryWriteTextAtomically(
+                markerPath,
+                utcStamp.ToUniversalTime().Ticks.ToString(CultureInfo.InvariantCulture));
         }
         catch
         {
+            return false;
         }
+    }
+
+    private static string CreateDirectImportAcceptedMarkerValue(DateTime sourceStampUtc) =>
+        DirectImportAcceptedMarkerValuePrefix +
+        sourceStampUtc.ToUniversalTime().Ticks.ToString(CultureInfo.InvariantCulture) +
+        "\n";
+
+    private static bool IsAcceptedDirectImportMarkerValue(string markerValue) =>
+        string.Equals(
+            markerValue,
+            StoreImportAcceptedMarkerValue,
+            StringComparison.Ordinal) ||
+        TryParseDirectImportSourceStamp(markerValue, out _);
+
+    private static bool TryParseDirectImportSourceStamp(
+        string markerValue,
+        out DateTime sourceStampUtc)
+    {
+        sourceStampUtc = default;
+        if (!markerValue.StartsWith(
+                DirectImportAcceptedMarkerValuePrefix,
+                StringComparison.Ordinal) ||
+            !long.TryParse(
+                markerValue[DirectImportAcceptedMarkerValuePrefix.Length..].Trim(),
+                NumberStyles.Integer,
+                CultureInfo.InvariantCulture,
+                out long ticks) ||
+            ticks < DateTime.MinValue.Ticks ||
+            ticks > DateTime.MaxValue.Ticks)
+        {
+            return false;
+        }
+
+        sourceStampUtc = new DateTime(ticks, DateTimeKind.Utc);
+        return true;
     }
 }

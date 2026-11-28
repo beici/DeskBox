@@ -220,6 +220,23 @@ public partial class App
             DistributionService.CurrentChannel,
             isInteractiveLaunch,
             log: Log);
+
+        if (!ChannelMigrationService.EnsureStoreProfileReady(dataPaths, Log))
+        {
+            Log("[ChannelMigration] Startup stopped before settings/services were created because profile recovery is incomplete.");
+            if (isInteractiveLaunch)
+            {
+                string cultureName = LocalizationService.ResolveAmbientCultureName();
+                SingleInstanceAndActivationInterop.ShowPreUiConfirmation(
+                    LocalizationService.TranslateForCulture(cultureName, "Startup.Failure.Title"),
+                    LocalizationService.FormatForCulture(cultureName, "Startup.Fatal.Body", LogPath),
+                    yesNo: false,
+                    isRtl: CustomWidgetLocaleCatalog.IsRightToLeftCulture(cultureName));
+            }
+
+            DrainLogQueue();
+            Environment.Exit(1);
+        }
     }
 
     private void ShowPostChannelMigrationNoticeIfNeeded()
