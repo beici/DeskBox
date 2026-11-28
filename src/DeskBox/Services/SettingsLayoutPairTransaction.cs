@@ -119,7 +119,8 @@ internal static class SettingsLayoutPairTransaction
         bool writeSettings,
         byte[] layoutPayload,
         Func<Task<bool>> commitLayoutAsync,
-        Func<Task> commitSettingsAsync)
+        Func<Task> commitSettingsAsync,
+        bool writeLayout = true)
     {
         ArgumentNullException.ThrowIfNull(settingsPayload);
         ArgumentNullException.ThrowIfNull(layoutPayload);
@@ -148,9 +149,13 @@ internal static class SettingsLayoutPairTransaction
             StagedSnapshot settingsAfterBackup = writeSettings && settingsBeforePrimary.Exists
                 ? await CopySnapshotAsync(snapshotDirectory, settingsBeforePrimary, "settings-before-primary.bin", "settings-after-backup.bin").ConfigureAwait(false)
                 : await CopySnapshotAsync(snapshotDirectory, settingsBeforeBackup, "settings-before-backup.bin", "settings-after-backup.bin").ConfigureAwait(false);
-            StagedSnapshot layoutAfterPrimary = await WriteSnapshotAsync(snapshotDirectory, "layout-after-primary.bin", layoutPayload).ConfigureAwait(false);
-            StagedSnapshot layoutAfterBackup = layoutBeforePrimary.Exists
-                ? await CopySnapshotAsync(snapshotDirectory, layoutBeforePrimary, "layout-before-primary.bin", "layout-after-backup.bin").ConfigureAwait(false)
+            StagedSnapshot layoutAfterPrimary = writeLayout
+                ? await WriteSnapshotAsync(snapshotDirectory, "layout-after-primary.bin", layoutPayload).ConfigureAwait(false)
+                : await CopySnapshotAsync(snapshotDirectory, layoutBeforePrimary, "layout-before-primary.bin", "layout-after-primary.bin").ConfigureAwait(false);
+            StagedSnapshot layoutAfterBackup = writeLayout
+                ? (layoutBeforePrimary.Exists
+                    ? await CopySnapshotAsync(snapshotDirectory, layoutBeforePrimary, "layout-before-primary.bin", "layout-after-backup.bin").ConfigureAwait(false)
+                    : await CopySnapshotAsync(snapshotDirectory, layoutBeforeBackup, "layout-before-backup.bin", "layout-after-backup.bin").ConfigureAwait(false))
                 : await CopySnapshotAsync(snapshotDirectory, layoutBeforeBackup, "layout-before-backup.bin", "layout-after-backup.bin").ConfigureAwait(false);
 
             var journal = new SettingsLayoutPairTransactionJournal
@@ -171,7 +176,7 @@ internal static class SettingsLayoutPairTransaction
 
             try
             {
-                if (!await commitLayoutAsync().ConfigureAwait(false))
+                if (writeLayout && !await commitLayoutAsync().ConfigureAwait(false))
                 {
                     throw new CommitRejectedException();
                 }

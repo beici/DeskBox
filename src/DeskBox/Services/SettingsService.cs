@@ -1487,30 +1487,27 @@ settings.FocusClickedWidgetOnRaise = false;
         try
         {
             var json = await File.ReadAllTextAsync(legacyPath);
-            // Write through a temporary and rename, so a crash midway can
-            // never leave a half-written settings.json behind; the legacy
-            // source stays intact until the rename commits.
-            string temporary = $"{_settingsPath}.{Guid.NewGuid():N}.tmp";
-            try
+            // The legacy profile is a settings-only migration, but it still
+            // participates in the same pair journal. The layout side is staged
+            // as an unchanged after-state, so a crash cannot leave a newly
+            // created settings.json paired with a partially updated layout.
+            byte[] payload = System.Text.Encoding.UTF8.GetBytes(json);
+            bool committed = await SettingsLayoutPairTransaction.CommitAsync(
+                DataDirectory,
+                payload,
+                writeSettings: true,
+                layoutPayload: [],
+                commitLayoutAsync: static () => Task.FromResult(true),
+                commitSettingsAsync: () => ResilientJsonStore.SaveAsync(_settingsPath, payload),
+                writeLayout: false).ConfigureAwait(false);
+            if (!committed)
             {
-                await File.WriteAllTextAsync(temporary, json);
-                File.Move(temporary, _settingsPath);
+                App.Log("[SettingsService] Legacy settings migration was rolled back by the pair transaction.");
             }
-            finally
-            {
-                try
-                {
-                    if (File.Exists(temporary))
-                    {
-                        File.Delete(temporary);
-                    }
-                }
-                catch (IOException)
-                {
-                    // Best-effort cleanup only: the temporary file is a staging
-                    // copy, and the caller already reported the save outcome.
-                }
-            }
+        }
+        catch (SettingsLayoutPairTransaction.RecoveryPendingException)
+        {
+            throw;
         }
         catch (Exception ex)
         {
