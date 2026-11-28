@@ -388,6 +388,47 @@ public static class WidgetAnimationKinds
             EffectScreenEdgeSlide or
             EffectWipe;
     }
+
+    /// <summary>
+    /// Resolves the appearance editor's preset label from the normalized
+    /// animation fields. Preset recipes intentionally use only the easing
+    /// levels available in the current settings UI.
+    /// </summary>
+    public static string ResolvePreset(
+        string? effect,
+        string? speed,
+        string? slideDirection,
+        string? easingIntensity)
+    {
+        string normalizedEffect = NormalizeEffect(effect);
+        string normalizedSpeed = NormalizeSpeed(speed);
+        string normalizedDirection = NormalizeSlideDirectionForEffect(effect, slideDirection);
+        string normalizedEasing = NormalizeEasingIntensity(easingIntensity);
+
+        if (normalizedEffect == EffectFade &&
+            normalizedSpeed == SpeedRelaxed &&
+            normalizedEasing == EasingStandard)
+        {
+            return PresetGentle;
+        }
+
+        if (normalizedEffect == EffectSlideFade &&
+            normalizedSpeed == SpeedStandard &&
+            normalizedDirection == DirectionRight &&
+            normalizedEasing == EasingStandard)
+        {
+            return PresetStandard;
+        }
+
+        if (normalizedEffect == EffectScaleFade &&
+            normalizedSpeed == SpeedRelaxed &&
+            normalizedEasing == EasingStandard)
+        {
+            return PresetEmphasized;
+        }
+
+        return PresetCustom;
+    }
 }
 
 /// <summary>

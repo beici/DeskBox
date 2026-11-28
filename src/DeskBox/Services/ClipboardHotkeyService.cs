@@ -101,10 +101,18 @@ public sealed class ClipboardHotkeyService : IDisposable, IHookHealthProbeTarget
 
     public void RefreshRegistration()
     {
-        RefreshRegistrationCore(quiet: false, allowWhileSuspended: false);
+        RefreshRegistrationCore(quiet: false, allowWhileSuspended: false)
+            .GetAwaiter()
+            .GetResult();
     }
 
-    private void RefreshRegistrationCore(bool quiet, bool allowWhileSuspended = false)
+    public Task RefreshRegistrationAsync() =>
+        RefreshRegistrationCore(quiet: false, allowWhileSuspended: false, useAsyncHandshake: true);
+
+    private async Task RefreshRegistrationCore(
+        bool quiet,
+        bool allowWhileSuspended = false,
+        bool useAsyncHandshake = false)
     {
         bool wasRegistered = IsRegistered;
         Unregister();
@@ -163,7 +171,8 @@ public sealed class ClipboardHotkeyService : IDisposable, IHookHealthProbeTarget
 
         if (TryGetReservedHookMode(activation, out ReservedHotkeyMode reservedMode))
         {
-            ApplyReservedHookMode(reservedMode, quiet);
+            await ApplyReservedHookModeAsync(reservedMode, quiet, useAsyncHandshake)
+                .ConfigureAwait(true);
             if (!quiet && IsRegistered != wasRegistered)
             {
                 RegistrationChanged?.Invoke();
@@ -245,7 +254,10 @@ public sealed class ClipboardHotkeyService : IDisposable, IHookHealthProbeTarget
         return GlobalHotkeyService.TryResolveReservedHookMode(activation, out mode);
     }
 
-    private void ApplyReservedHookMode(ReservedHotkeyMode reservedMode, bool quiet)
+    private async Task ApplyReservedHookModeAsync(
+        ReservedHotkeyMode reservedMode,
+        bool quiet,
+        bool useAsyncHandshake)
     {
         if (IsReservedHookDisabledByEnvironment())
         {
@@ -257,11 +269,22 @@ public sealed class ClipboardHotkeyService : IDisposable, IHookHealthProbeTarget
         int hookError;
         try
         {
-            hookStarted = _reservedHotkeyHook.TryStart(
-                _windowHandle,
-                WmReservedClipboardHotkey,
-                reservedMode,
-                out hookError);
+            if (useAsyncHandshake)
+            {
+                hookStarted = await _reservedHotkeyHook.TryStartAsync(
+                    _windowHandle,
+                    WmReservedClipboardHotkey,
+                    reservedMode).ConfigureAwait(true);
+                hookError = hookStarted ? 0 : _reservedHotkeyHook.LastErrorCode;
+            }
+            else
+            {
+                hookStarted = _reservedHotkeyHook.TryStart(
+                    _windowHandle,
+                    WmReservedClipboardHotkey,
+                    reservedMode,
+                    out hookError);
+            }
         }
         catch (Exception ex)
         {
@@ -322,7 +345,9 @@ public sealed class ClipboardHotkeyService : IDisposable, IHookHealthProbeTarget
         {
             if (shouldBeActive && !IsRegistered)
             {
-                RefreshRegistrationCore(quiet: false, allowWhileSuspended: true);
+                RefreshRegistrationCore(quiet: false, allowWhileSuspended: true)
+                    .GetAwaiter()
+                    .GetResult();
                 if (!IsRegistered)
                 {
                     error = LastError ?? _localizationService.T("Settings.GlobalHotkey.Status.Conflict");
@@ -343,7 +368,9 @@ public sealed class ClipboardHotkeyService : IDisposable, IHookHealthProbeTarget
             return true;
         }
 
-        RefreshRegistrationCore(quiet: false, allowWhileSuspended: true);
+        RefreshRegistrationCore(quiet: false, allowWhileSuspended: true)
+            .GetAwaiter()
+            .GetResult();
         if (IsRegistered)
         {
             _settingsService.SaveDebounced();
@@ -401,6 +428,8 @@ public sealed class ClipboardHotkeyService : IDisposable, IHookHealthProbeTarget
 
     void IHookHealthProbeTarget.RecoverHook() => RefreshRegistration();
 
+    Task IHookHealthProbeTarget.RecoverHookAsync() => RefreshRegistrationAsync();
+
     string IHookRegistrationMaintenanceTarget.MaintenanceName => "clipboard-hotkey-registration";
 
     bool IHookRegistrationMaintenanceTarget.RegistrationMaintenanceWanted =>
@@ -419,7 +448,9 @@ public sealed class ClipboardHotkeyService : IDisposable, IHookHealthProbeTarget
         }
 
         bool wasRegistered = IsRegistered;
-        RefreshRegistrationCore(quiet: true, allowWhileSuspended: false);
+        RefreshRegistrationCore(quiet: true, allowWhileSuspended: false)
+            .GetAwaiter()
+            .GetResult();
         if (IsRegistered != wasRegistered)
         {
             App.Log($"[ClipboardHotkey] Heartbeat refreshed gesture={CurrentGestureText} registered={IsRegistered}");

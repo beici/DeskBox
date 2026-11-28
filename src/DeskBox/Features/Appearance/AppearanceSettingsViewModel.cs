@@ -82,6 +82,13 @@ public sealed partial class AppearanceSettingsViewModel : ObservableObject
         LayoutDensityKinds.MinFileNameLineCount,
         LayoutDensityKinds.MaxFileNameLineCount
     ];
+    private static readonly string[] AnimationPresets =
+    [
+        WidgetAnimationKinds.PresetGentle,
+        WidgetAnimationKinds.PresetStandard,
+        WidgetAnimationKinds.PresetEmphasized,
+        WidgetAnimationKinds.PresetCustom
+    ];
     private static readonly string[] AnimationEffects =
     [
         WidgetAnimationKinds.EffectScaleFade,
@@ -131,6 +138,7 @@ public sealed partial class AppearanceSettingsViewModel : ObservableObject
 
     private bool _isSyncingPresentation;
     private bool _isApplyingDensityPreset;
+    private bool _isApplyingAnimationPreset;
 
     private string[]? _cachedThemeNames;
     private string[]? _cachedTrayIconStyleNames;
@@ -141,6 +149,7 @@ public sealed partial class AppearanceSettingsViewModel : ObservableObject
     private string[]? _cachedCornerPreferenceNames;
     private string[]? _cachedLayoutDensityNames;
     private string[]? _cachedFileNameLineCountNames;
+    private string[]? _cachedAnimationPresetNames;
     private string[]? _cachedAnimationEffectNames;
     private string[]? _cachedAnimationSpeedNames;
     private string[]? _cachedAnimationFrameRateNames;
@@ -1497,6 +1506,53 @@ public sealed partial class AppearanceSettingsViewModel : ObservableObject
 
     // --- Animation subsection binding surface ---
 
+    public string AnimationPreset
+    {
+        get => _animationPreset;
+        set
+        {
+            string normalized = AnimationPresets.Contains(value, StringComparer.Ordinal)
+                ? value
+                : WidgetAnimationKinds.PresetStandard;
+            if (!SetProperty(ref _animationPreset, normalized))
+            {
+                return;
+            }
+
+            OnPropertyChanged(nameof(AnimationPresetText));
+            if (_isSyncingPresentation || normalized == WidgetAnimationKinds.PresetCustom)
+            {
+                return;
+            }
+
+            ApplyAnimationPreset(normalized);
+        }
+    }
+
+    public string AnimationPresetText => GetAnimationPresetDisplayName(AnimationPreset);
+
+    public IReadOnlyList<SettingsOption> AvailableAnimationPresetOptions
+    {
+        get
+        {
+            string[] keys =
+            [
+                "Settings.Animation.Preset.Gentle",
+                "Settings.Animation.Preset.Standard",
+                "Settings.Animation.Preset.Emphasized",
+                "Settings.Animation.Preset.Custom"
+            ];
+            _cachedAnimationPresetNames ??= keys.Select(_localize).ToArray();
+            var options = new SettingsOption[AnimationPresets.Length];
+            for (int index = 0; index < AnimationPresets.Length; index++)
+            {
+                options[index] = new SettingsOption(AnimationPresets[index], _cachedAnimationPresetNames[index]);
+            }
+
+            return options;
+        }
+    }
+
     public string AnimationEffect
     {
         get => _animationEffect;
@@ -1522,7 +1578,9 @@ public sealed partial class AppearanceSettingsViewModel : ObservableObject
 
             if (!_isSyncingPresentation)
             {
-                _settings.SetAnimationEffect(_animationEffect);
+                _settings.SetAnimationEffect(
+                    _animationEffect,
+                    scheduleSave: !_isApplyingAnimationPreset);
             }
 
             if (directionChanged)
@@ -1538,6 +1596,7 @@ public sealed partial class AppearanceSettingsViewModel : ObservableObject
             OnPropertyChanged(nameof(IsSpeedEnabled));
             OnPropertyChanged(nameof(IsStaggerEnabled));
             OnPropertyChanged(nameof(AnimationSummaryText));
+            SyncAnimationPresetSelection();
         }
     }
 
@@ -1617,10 +1676,13 @@ public sealed partial class AppearanceSettingsViewModel : ObservableObject
 
             if (!_isSyncingPresentation)
             {
-                _settings.SetAnimationSpeed(_animationSpeed);
+                _settings.SetAnimationSpeed(
+                    _animationSpeed,
+                    scheduleSave: !_isApplyingAnimationPreset);
             }
 
             OnPropertyChanged(nameof(AnimationSummaryText));
+            SyncAnimationPresetSelection();
         }
     }
 
@@ -1663,9 +1725,7 @@ public sealed partial class AppearanceSettingsViewModel : ObservableObject
 
             if (!_isSyncingPresentation)
             {
-                _settings.SetAnimationFrameRate(
-                    _animationFrameRate,
-                    scheduleSave: !_isApplyingAnimationPreset);
+                _settings.SetAnimationFrameRate(_animationFrameRate);
             }
         }
     }
@@ -1722,10 +1782,13 @@ public sealed partial class AppearanceSettingsViewModel : ObservableObject
 
             if (!_isSyncingPresentation)
             {
-                _settings.SetAnimationSlideDirection(_animationSlideDirection);
+                _settings.SetAnimationSlideDirection(
+                    _animationSlideDirection,
+                    scheduleSave: !_isApplyingAnimationPreset);
             }
 
             OnPropertyChanged(nameof(AnimationSummaryText));
+            SyncAnimationPresetSelection();
         }
     }
 
@@ -1770,10 +1833,13 @@ public sealed partial class AppearanceSettingsViewModel : ObservableObject
 
             if (!_isSyncingPresentation)
             {
-                _settings.SetAnimationEasingIntensity(_animationEasingIntensity);
+                _settings.SetAnimationEasingIntensity(
+                    _animationEasingIntensity,
+                    scheduleSave: !_isApplyingAnimationPreset);
             }
 
             OnPropertyChanged(nameof(AnimationSummaryText));
+            SyncAnimationPresetSelection();
         }
     }
 
@@ -1819,6 +1885,64 @@ public sealed partial class AppearanceSettingsViewModel : ObservableObject
     }
 
     // --- Editor-internal state machines ---
+
+    private void ApplyAnimationPreset(string preset)
+    {
+        // These presets use only the easing choices supported by the current
+        // upstream animation model, while preserving the fork's one-save
+        // preset behavior.
+        (string effect, string speed, string direction, string easing) = preset switch
+        {
+            WidgetAnimationKinds.PresetGentle => (
+                WidgetAnimationKinds.EffectFade,
+                WidgetAnimationKinds.SpeedRelaxed,
+                WidgetAnimationKinds.DirectionNone,
+                WidgetAnimationKinds.EasingStandard),
+            WidgetAnimationKinds.PresetEmphasized => (
+                WidgetAnimationKinds.EffectScaleFade,
+                WidgetAnimationKinds.SpeedRelaxed,
+                WidgetAnimationKinds.DirectionNone,
+                WidgetAnimationKinds.EasingStandard),
+            _ => (
+                WidgetAnimationKinds.EffectSlideFade,
+                WidgetAnimationKinds.SpeedStandard,
+                WidgetAnimationKinds.DirectionRight,
+                WidgetAnimationKinds.EasingStandard)
+        };
+
+        _isApplyingAnimationPreset = true;
+        try
+        {
+            AnimationEffect = effect;
+            AnimationSpeed = speed;
+            AnimationSlideDirection = direction;
+            AnimationEasingIntensity = easing;
+        }
+        finally
+        {
+            _isApplyingAnimationPreset = false;
+        }
+
+        AppearanceValueCommitted?.Invoke();
+    }
+
+    private void SyncAnimationPresetSelection()
+    {
+        if (_isApplyingAnimationPreset || _isSyncingPresentation)
+        {
+            return;
+        }
+
+        string resolved = WidgetAnimationKinds.ResolvePreset(
+            _animationEffect,
+            _animationSpeed,
+            _animationSlideDirection,
+            _animationEasingIntensity);
+        if (SetProperty(ref _animationPreset, resolved, nameof(AnimationPreset)))
+        {
+            OnPropertyChanged(nameof(AnimationPresetText));
+        }
+    }
 
     private void ApplyDensityPreset(string preset)
     {
@@ -1917,6 +2041,17 @@ public sealed partial class AppearanceSettingsViewModel : ObservableObject
             LayoutDensityKinds.Relaxed => _localize("Settings.Density.Relaxed"),
             LayoutDensityKinds.Custom => _localize("Settings.Density.Custom"),
             _ => _localize("Settings.Density.Standard")
+        };
+    }
+
+    private string GetAnimationPresetDisplayName(string preset)
+    {
+        return preset switch
+        {
+            WidgetAnimationKinds.PresetGentle => _localize("Settings.Animation.Preset.Gentle"),
+            WidgetAnimationKinds.PresetEmphasized => _localize("Settings.Animation.Preset.Emphasized"),
+            WidgetAnimationKinds.PresetCustom => _localize("Settings.Animation.Preset.Custom"),
+            _ => _localize("Settings.Animation.Preset.Standard")
         };
     }
 
@@ -2145,6 +2280,7 @@ public sealed partial class AppearanceSettingsViewModel : ObservableObject
         _cachedFileNameLineCountNames = null;
         _cachedTitleIconModeNames = null;
         _cachedLayoutDensityNames = null;
+        _cachedAnimationPresetNames = null;
         _cachedAnimationEffectNames = null;
         _cachedAnimationSpeedNames = null;
         _cachedAnimationFrameRateNames = null;

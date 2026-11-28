@@ -445,6 +445,17 @@
                 <toolkit:SettingsExpander.Items>
                     <toolkit:SettingsCard
                         HorizontalContentAlignment="Right"
+                        Description="{Binding AnimationPresetText}"
+                        svc:Localized.HeaderKey="Settings.Animation.Preset.Title">
+                        <ComboBox svc:Localized.AutomationNameKey="Settings.Animation.Preset.Title"
+                            MinWidth="{StaticResource SettingsControlMinWidth}"
+                            MaxWidth="{StaticResource SettingsControlMaxWidth}"
+                            ItemsSource="{Binding AvailableAnimationPresetOptions}"
+                            controls:SettingsComboBox.Value="{Binding AnimationPreset, Mode=TwoWay}" />
+                    </toolkit:SettingsCard>
+
+                    <toolkit:SettingsCard
+                        HorizontalContentAlignment="Right"
                         IsEnabled="{Binding IsDirectionEnabled}"
                         svc:Localized.DescriptionKey="Settings.Animation.Direction.Description"
                         svc:Localized.HeaderKey="Settings.Animation.Direction.Title">

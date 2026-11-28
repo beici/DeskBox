@@ -16,6 +16,7 @@ public sealed class WidgetShellContentHost
     private readonly Action<IWidgetContent> _rollbackTransition;
     private readonly Func<IWidgetContent, bool>? _retainContent;
     private readonly Func<bool>? _hibernateContentView;
+    private readonly Func<Func<bool>?, Task<bool>>? _hibernateContentViewAsync;
     private readonly Func<bool>? _ensureContentViewAttached;
     private readonly Action<bool>? _setHostWindowVisible;
     private readonly System.Runtime.CompilerServices.ConditionalWeakTable<
@@ -53,6 +54,7 @@ public sealed class WidgetShellContentHost
         _completeTransition = shell.CompleteContentTransition;
         _rollbackTransition = shell.RollbackContentTransition;
         _hibernateContentView = shell.HibernateHostedContentView;
+        _hibernateContentViewAsync = shell.HibernateHostedContentViewAsync;
         _ensureContentViewAttached = shell.EnsureHostedContentViewAttached;
         _setHostWindowVisible = visible => shell.IsHostWindowVisible = visible;
         shell.IsHostWindowVisible = _isWindowVisible;
@@ -65,7 +67,8 @@ public sealed class WidgetShellContentHost
         Action<IWidgetContent, IWidgetContent>? beginTransition = null,
         Action? completeTransition = null,
         Action<IWidgetContent>? rollbackTransition = null,
-        Func<IWidgetContent, bool>? retainContent = null)
+        Func<IWidgetContent, bool>? retainContent = null,
+        Func<Func<bool>?, Task<bool>>? hibernateContentViewAsync = null)
     {
         _setContent = setContent ?? throw new ArgumentNullException(nameof(setContent));
         _clearContent = clearContent ?? (() => { });
@@ -73,6 +76,7 @@ public sealed class WidgetShellContentHost
         _completeTransition = completeTransition ?? (() => { });
         _rollbackTransition = rollbackTransition ?? _setContent;
         _retainContent = retainContent;
+        _hibernateContentViewAsync = hibernateContentViewAsync;
     }
 
     public IWidgetContent? CurrentContent { get; private set; }
@@ -415,7 +419,19 @@ public sealed class WidgetShellContentHost
             return false;
         }
 
-        return await _shell.HibernateHostedContentViewAsync(canHibernate);
+        if (_hibernateContentViewAsync is not null)
+        {
+            return await _hibernateContentViewAsync(canHibernate);
+        }
+
+        if (!await FlushPendingLifecycleChangesAsync() ||
+            (canHibernate is not null && !canHibernate()) ||
+            HasPendingLifecycleChanges)
+        {
+            return false;
+        }
+
+        return _hibernateContentView?.Invoke() == true;
     }
 
     internal bool EnsureCurrentContentViewAttached()

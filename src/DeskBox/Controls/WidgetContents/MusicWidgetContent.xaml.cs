@@ -75,7 +75,7 @@ public sealed partial class MusicWidgetContent : UserControl, IDisposable
     private MenuFlyout? _sourceFlyout;
     private int _sourceFlyoutGeneration;
     private readonly PointerEventHandler _rootPointerPressedHandler;
-    private readonly KeyRoutedEventHandler _rootKeyDownHandler;
+    private readonly KeyEventHandler _rootKeyDownHandler;
     private readonly PointerEventHandler _inlineVolumePointerPressedHandler;
     private uint _lastInlineVolumePressedPointerId;
     private long _lastInlineVolumePressedTick;

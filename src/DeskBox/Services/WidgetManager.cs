@@ -3142,11 +3142,10 @@ public sealed partial class WidgetManager
         StopTrayLayerRestoreMonitor();
         StopDesktopPinnedBeddingWatchdog();
         StopInteractionLeakWatchdog();
-        // R18-S3-12: the group-drag dwell timer is a single lazily created,
-        // reused instance (never one per drag), so it cannot accumulate; stop
-        // and drop it here so teardown leaves no dispatcher timer armed.
-        _groupDragDwellTimer?.Stop();
-        _groupDragDwellTimer = null;
+        // Stop and release the shared group-drag monitor so teardown leaves
+        // no dispatcher timer armed.
+        _groupDragMonitorTimer?.Stop();
+        _groupDragMonitorTimer = null;
         _sessionManager.InteractionActiveChanged -= OnSessionInteractionActiveChanged;
         DisposeWidgetDetachPlacementPreview();
         _settingsService.SettingsChanged -= OnSettingsChanged;

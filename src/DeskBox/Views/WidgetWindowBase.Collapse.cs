@@ -271,6 +271,16 @@ public abstract partial class WidgetWindowBase
         !IsCompactTransitionActive &&
         _targetCollapsed;
 
+    /// <summary>
+    /// True while a compact morph or shell transition is rendering.
+    /// </summary>
+    public bool IsCompactAnimationRendering =>
+        _compactAnimationFrameTracker is not null ||
+        _isCollapseAnimationRendering ||
+        _isShellTransitionActive;
+
+    public bool IsCompactCollapsedState => IsCompactBoundsStateActive;
+
     public bool IsCompactArrangementActive => _collapseInitialized && _targetCollapsed;
 
     public void ApplyCompactArrangement(RectInt32 bounds, bool constrainSize)
@@ -377,6 +387,16 @@ public abstract partial class WidgetWindowBase
         WidgetCollapseBehaviorNames.Resolve(
             Config,
             SettingsService.Settings.WidgetCollapseBehavior);
+
+    /// <summary>
+    /// True when the capsule is this widget's resting form.
+    /// </summary>
+    protected bool RestsCollapsed => EffectiveCollapseBehavior switch
+    {
+        WidgetCollapseBehavior.Smart => true,
+        WidgetCollapseBehavior.Click => Config.IsCollapsed,
+        _ => false
+    };
 
     protected virtual bool SupportsCompactDropExpansion =>
         Config.WidgetKind is WidgetKind.File or WidgetKind.Todo or WidgetKind.QuickCapture;
@@ -517,6 +537,67 @@ public abstract partial class WidgetWindowBase
         ApplyCompactTooltips();
         ApplyEffectiveCollapseBehavior(animate: true);
         App.Current?.WidgetManager?.RefreshCapsuleBarLayout();
+    }
+
+    /// <summary>
+    /// Refreshes the persisted capsule placement after an expanded host was
+    /// moved by a non-interactive path.
+    /// </summary>
+    public void RefreshCompactPlacementAfterBoundsMove()
+    {
+        if (!DispatcherQueue.HasThreadAccess)
+        {
+            DispatcherQueue.TryEnqueue(RefreshCompactPlacementAfterBoundsMove);
+            return;
+        }
+
+        if (_targetCollapsed ||
+            IsClosing ||
+            !UsesCompactExpansionGeometry() ||
+            Config.CompactPlacement is null)
+        {
+            return;
+        }
+
+        RefreshCompactPlacementFromExpandedBounds(persist: true);
+    }
+
+    private void RefreshCompactPlacementFromExpandedBounds(bool persist)
+    {
+        if (_targetCollapsed || !UsesCompactExpansionGeometry() || IsClosing)
+        {
+            return;
+        }
+
+        // A hover peek is transient; keep the user's resting placement.
+        if (RestsCollapsed && CurrentCompactViewState == WidgetCompactViewState.Peek)
+        {
+            App.LogVerbose(
+                $"[Compact] Peek expansion keeps the capsule placement id={Config.Id} hwnd=0x{HWnd.ToInt64():X}");
+            return;
+        }
+
+        WidgetCompactExpansionAnchor automaticAnchor =
+            _compactExpansionAnchor ??
+            WidgetCompactExpansionCalculator.FromPositionAnchor(
+                Config.CompactPlacement?.PositionAnchor ?? Config.PositionAnchor) ??
+            WidgetCompactExpansionAnchor.LeftTop;
+        WidgetCompactExpansionAnchor anchor =
+            WidgetCompactExpansionDirectionPolicy.Apply(
+                EffectiveCompactExpansionDirection,
+                [automaticAnchor])[0];
+
+        Config.CompactPlacement = null;
+        InvalidateStableCompactBounds();
+        RectInt32 expanded = GetCurrentWindowBounds();
+        RectInt32 measuredCompact = GetCompactBounds(expanded);
+        PointInt32 pivot = WidgetCompactExpansionCalculator.GetPivot(expanded, anchor);
+        RectInt32 fresh = WidgetCompactExpansionCalculator.CreateBoundsFromPivot(
+            pivot,
+            new SizeInt32(measuredCompact.Width, measuredCompact.Height),
+            anchor);
+        _compactExpansionAnchor = anchor;
+        CaptureCompactPlacement(fresh, persist);
     }
 
     /// <summary>
@@ -1988,6 +2069,26 @@ public abstract partial class WidgetWindowBase
         }
 
         RunCompactHoverRecoveryProbe(cursor, GetPointerRootWindow(cursor));
+    }
+
+    /// <summary>
+    /// Clears stale compact hover state after a peer bounds morph swallowed
+    /// the routed PointerExited event.
+    /// </summary>
+    public void ReconcileStaleCompactHoverFromPhysicalCursor()
+    {
+        if (!_targetCollapsed ||
+            IsClosing ||
+            _isCollapseAnimationRendering ||
+            _isShellTransitionActive ||
+            !DispatcherQueue.HasThreadAccess ||
+            IsPointerPhysicallyInsideWindow())
+        {
+            return;
+        }
+
+        App.Log($"[HoverDiag] peer-sweep kind={Config.WidgetKind} id={Config.Id}");
+        ResetCompactPointerStateAfterPhysicalExit();
     }
 
     // ── Overlay drag cue arbitration ─────────────────────────────
