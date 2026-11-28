@@ -201,6 +201,7 @@ public abstract partial class WidgetWindowBase
     private bool _restoreDesktopLayerAfterExpandedState;
     private int _compactLayerRestoreCommittedFrames;
     private bool _isSmartPinnedOpen;
+    private bool _isTitleBarClickCollapseCandidate;
     private bool _isCompactExpansionWarmupRunning;
     private bool _isCompactExpansionWarmupUrgent;
     private bool _isCompactExpansionWarmed;
@@ -525,6 +526,58 @@ public abstract partial class WidgetWindowBase
             persistManualState: EffectiveCollapseBehavior == WidgetCollapseBehavior.Click,
             animate: true,
             allowDuringInteraction: true);
+    }
+
+    /// <summary>
+    /// Arms a plain title-bar click as a collapse candidate. The host confirms
+    /// it on release so a drag or a click that opens a flyout cannot collapse
+    /// the widget as a side effect.
+    /// </summary>
+    protected void BeginTitleBarClickCollapse(PointerRoutedEventArgs e, bool isTitleArea)
+    {
+        CancelPendingTitleBarClickCollapse();
+        if (!isTitleArea ||
+            EffectiveCollapseBehavior != WidgetCollapseBehavior.Click ||
+            _targetCollapsed ||
+            !e.GetCurrentPoint(WidgetShellControl.TitleBar).Properties.IsLeftButtonPressed)
+        {
+            return;
+        }
+
+        _isTitleBarClickCollapseCandidate = true;
+    }
+
+    protected void CompleteTitleBarClickCollapse(PointerRoutedEventArgs e, bool hasMoved)
+    {
+        bool isCandidate = _isTitleBarClickCollapseCandidate;
+        _isTitleBarClickCollapseCandidate = false;
+        if (!isCandidate ||
+            hasMoved ||
+            e.GetCurrentPoint(WidgetShellControl.TitleBar).Properties.PointerUpdateKind !=
+                Microsoft.UI.Input.PointerUpdateKind.LeftButtonReleased ||
+            EffectiveCollapseBehavior != WidgetCollapseBehavior.Click ||
+            _targetCollapsed)
+        {
+            return;
+        }
+
+        // Let pointer release finish drag cleanup before committing the
+        // collapse; no fixed delay is needed for a completed single click.
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (!IsClosing &&
+                EffectiveCollapseBehavior == WidgetCollapseBehavior.Click &&
+                !_targetCollapsed &&
+                !HasBlockingFlyoutOpen())
+            {
+                CollapseWidgetFromHost();
+            }
+        });
+    }
+
+    protected void CancelPendingTitleBarClickCollapse()
+    {
+        _isTitleBarClickCollapseCandidate = false;
     }
 
     protected void SetCollapseBehaviorOverride(WidgetCollapseBehavior behavior)

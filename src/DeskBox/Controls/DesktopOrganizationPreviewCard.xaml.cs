@@ -191,8 +191,18 @@ public sealed partial class DesktopOrganizationPreviewCard : UserControl, IDispo
         }
 
         AppSettings settings = App.Current.SettingsService.Settings;
-        WidgetConfig? config = settings.WidgetLayout.Widgets.FirstOrDefault(item =>
-            string.Equals(item.Id, _selection.ExistingWidgetId ?? _target.TargetWidgetId, StringComparison.Ordinal));
+        string? selectedWidgetId = _session.TargetSelections.TryGetValue(
+            BucketKey,
+            out DesktopOrganizationTargetSelection? selection) &&
+            selection.DestinationMode == DesktopOrganizationDestinationMode.ExistingWidget
+                ? selection.ExistingWidgetId
+                : !_target.CreatesWidget
+                    ? _target.TargetWidgetId
+                    : null;
+        WidgetConfig? config = !string.IsNullOrWhiteSpace(selectedWidgetId)
+            ? settings.WidgetLayout.Widgets.FirstOrDefault(item =>
+                string.Equals(item.Id, selectedWidgetId, StringComparison.Ordinal))
+            : null;
         _layout = FileWidgetIconLayout.Calculate(
             settings,
             config?.IconSizeOverride,

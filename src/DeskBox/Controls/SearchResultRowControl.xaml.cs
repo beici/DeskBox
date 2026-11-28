@@ -142,7 +142,6 @@ public sealed partial class SearchResultRowControl : UserControl
             _isMultiSelected = value;
             RefreshBackground();
             RefreshQuickActionsVisibility();
-            MultiSelectedIcon.Visibility = value ? Visibility.Visible : Visibility.Collapsed;
             NotifySelectionChanged();
         }
     }

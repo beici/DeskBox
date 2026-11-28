@@ -305,14 +305,31 @@ public abstract partial class WidgetWindowBase
 
     protected void BeginWindowDragCore(PointerRoutedEventArgs e, FrameworkElement captureElement)
     {
+        BeginWindowDragCore(e, captureElement, activatesTitleGroup: false);
+    }
+
+    /// <summary>
+    /// Arms a drag without raising the widget or changing its backdrop. Those
+    /// visible operations are deferred until the pointer crosses the movement
+    /// threshold, so a plain title click does not churn the desktop layer.
+    /// </summary>
+    protected void BeginWindowDragCore(
+        PointerRoutedEventArgs e,
+        FrameworkElement captureElement,
+        bool activatesTitleGroup)
+    {
         OnWidgetBoundsInteractionStarting();
         CancelPendingTitleBarDragFrame();
         _titleBarDragFrameMetrics = new BoundsInteractionFrameMetrics();
         BeginWidgetBoundsInteraction();
         IsDragging = true;
         _deferTitleBarDragConfigUpdates = true;
-        SimplifyBackdropForInteraction();
         HasMovedTitleBarDrag = false;
+        _isWindowDragEngaged = false;
+        _isCoordinatedMoveDrag = false;
+        _windowDragActivatesTitleGroup = activatesTitleGroup;
+        _windowDragRequestsCoordinatedMove =
+            Win32Helper.IsKeyPressed(Windows.System.VirtualKey.Control);
         DisplayChangeWatcher?.SuppressRestore();
         if (!Win32Helper.TryGetPointerScreenPoint(HWnd, RootElement, e, out InitialPointerPt))
         {
@@ -323,27 +340,46 @@ public abstract partial class WidgetWindowBase
         InitialWindowSize = new SizeInt32(initialBounds.Width, initialBounds.Height);
         double initScale = Win32Helper.GetDpiScaleForPoint(InitialPointerPt.X, InitialPointerPt.Y);
         _initialDragDpiScale = double.IsFinite(initScale) && initScale > 0 ? initScale : 1.0;
-        WidgetShellControl.SetDragHandleToolTipSuppressed(true);
-        App? app = App.Current;
-        WidgetManager? manager = app?.WidgetManager;
-        _isCoordinatedMoveDrag =
-            Win32Helper.IsKeyPressed(Windows.System.VirtualKey.Control) &&
-            manager?.TryBeginCoordinatedMove(HWnd) == true;
-        if (!_isCoordinatedMoveDrag)
-        {
-            ElevateForInteraction();
-        }
-
-        bool movesCapsuleBar = !_isCoordinatedMoveDrag && BeginCompactArrangementDrag();
         DragCaptureElement = captureElement;
         captureElement.CapturePointer(e.Pointer);
         e.Handled = true;
+    }
 
+    /// <summary>
+    /// Starts the expensive interaction state only after a real drag begins.
+    /// </summary>
+    private void EngageWindowDrag()
+    {
+        if (_isWindowDragEngaged)
+        {
+            return;
+        }
+
+        _isWindowDragEngaged = true;
+        SimplifyBackdropForInteraction();
+        App? app = App.Current;
+        WidgetManager? manager = app?.WidgetManager;
+        _isCoordinatedMoveDrag =
+            _windowDragRequestsCoordinatedMove &&
+            manager?.TryBeginCoordinatedMove(HWnd) == true;
+        if (!_isCoordinatedMoveDrag)
+        {
+            if (_windowDragActivatesTitleGroup && !_windowDragRequestsCoordinatedMove)
+            {
+                manager?.ActivateAllVisibleWidgetsFromTitle(HWnd);
+            }
+
+            ElevateForInteraction();
+        }
+
+        WidgetShellControl.SetDragHandleToolTipSuppressed(true);
+        bool movesCapsuleBar = !_isCoordinatedMoveDrag && BeginCompactArrangementDrag();
         if (!movesCapsuleBar && !_isCoordinatedMoveDrag)
         {
             app?.ResizeGuideOverlay.BeginDrag(HWnd, RootElement);
             if (!IsCompactBoundsStateActive)
             {
+                RectInt32 initialBounds = GetTitleBarDragOriginBounds();
                 double anchorNormX = initialBounds.Width > 0
                     ? (double)(InitialPointerPt.X - initialBounds.X) / initialBounds.Width
                     : 0.5;
@@ -388,6 +424,7 @@ public abstract partial class WidgetWindowBase
             }
 
             HasMovedTitleBarDrag = true;
+            EngageWindowDrag();
             WidgetShellControl.NotifyCompactDragMoved();
         }
 
@@ -536,9 +573,17 @@ public abstract partial class WidgetWindowBase
         string coordinatedRestoreReason,
         string normalRestoreReason)
     {
+        bool wasEngaged = _isWindowDragEngaged;
+        _isWindowDragEngaged = false;
+        _windowDragActivatesTitleGroup = false;
+        _windowDragRequestsCoordinatedMove = false;
         WidgetShellControl.SetDragHandleToolTipSuppressed(false);
         App? app = App.Current;
-        app?.ResizeGuideOverlay.EndDrag();
+        if (wasEngaged)
+        {
+            app?.ResizeGuideOverlay.EndDrag();
+        }
+
         WidgetManager? manager = app?.WidgetManager;
 
         if (_isCoordinatedMoveDrag &&
@@ -553,6 +598,18 @@ public abstract partial class WidgetWindowBase
         }
 
         _isCoordinatedMoveDrag = false;
+
+        if (!wasEngaged)
+        {
+            // A press/release below the movement threshold only acquired the
+            // lightweight interaction lease; it did not start guides, merge
+            // tracking, or alter the layer/backdrop.
+            EndWidgetBoundsInteraction();
+            DisplayChangeWatcher?.ResumeRestore();
+            HasMovedTitleBarDrag = false;
+            OnDragEnd(hasMoved);
+            return;
+        }
 
         // If the release lands on an armed merge target, cloak the dragged
         // source immediately and skip the redundant drag placement commit and

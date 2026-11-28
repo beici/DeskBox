@@ -1161,13 +1161,13 @@ public sealed class CustomWidgetDataStore
             }
 
             string? previous = previousEl.ValueKind == JsonValueKind.String ? previousEl.GetString() : null;
-            if (!string.IsNullOrWhiteSpace(previous) &&
-                !TryNormalizeGenerationId(previous, out string normalizedPrevious))
+            if (!string.IsNullOrWhiteSpace(previous))
             {
-                return new DefinitionPointerReadResult(DefinitionPointerReadStatus.Invalid);
-            }
-            else if (!string.IsNullOrWhiteSpace(previous))
-            {
+                if (!TryNormalizeGenerationId(previous, out string normalizedPrevious))
+                {
+                    return new DefinitionPointerReadResult(DefinitionPointerReadStatus.Invalid);
+                }
+
                 previous = normalizedPrevious;
             }
 

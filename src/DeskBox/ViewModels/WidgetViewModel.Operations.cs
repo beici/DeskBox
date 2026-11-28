@@ -354,14 +354,12 @@ public partial class WidgetViewModel
         {
             // R01-S6-05: a throw out of the upsert loop used to skip the
             // sort-mode restore below, so a failed import pinned the widget to
-            // Manual sort forever. Revert the config here; the batch-scope
-            // finalization in `finally` then persists the restored mode.
-            if (originalSortMode.HasValue)
+            // Manual sort forever. Restore the captured folder-scoped state; the
+            // batch-scope finalization in `finally` persists the settled items.
+            if (originalSortState is { } failedSortState)
             {
-                Config.SortMode = originalSortMode.Value;
-                Config.SortDescending = originalSortDescending;
+                RestoreCurrentFolderSortState(failedSortState, restoreItemOrder: false);
                 SortItems();
-                OnPropertyChanged(nameof(SortModeLabel));
             }
 
             App.Log($"[WidgetViewModel] Import batch failed, sort mode restored: {ex}");
@@ -394,7 +392,7 @@ public partial class WidgetViewModel
                 stackAnchor);
         }
 
-        if (originalSortState is { } capturedSortState)
+        if (originalSortState is { } completedSortState)
         {
             if (insertedAny)
             {
@@ -406,7 +404,8 @@ public partial class WidgetViewModel
             }
             else
             {
-                RestoreCurrentFolderSortState(capturedSortState);
+                RestoreCurrentFolderSortState(completedSortState, restoreItemOrder: false);
+                SortItems();
             }
         }
     }
@@ -510,13 +509,11 @@ public partial class WidgetViewModel
         {
             // R01-S6-05: the same failure mode as the import batch above — a
             // throw out of the upsert loop skipped the restore below and left
-            // the widget pinned to Manual sort.
-            if (originalSortMode.HasValue)
+            // the current folder pinned to Manual sort.
+            if (originalSortState is { } failedSortState)
             {
-                Config.SortMode = originalSortMode.Value;
-                Config.SortDescending = originalSortDescending;
+                RestoreCurrentFolderSortState(failedSortState, restoreItemOrder: false);
                 SortItems();
-                OnPropertyChanged(nameof(SortModeLabel));
             }
 
             App.Log(
@@ -532,7 +529,7 @@ public partial class WidgetViewModel
                 stackAnchor);
         }
 
-        if (originalSortState is { } capturedSortState)
+        if (originalSortState is { } completedSortState)
         {
             if (insertedCount > 0)
             {
@@ -540,7 +537,8 @@ public partial class WidgetViewModel
             }
             else
             {
-                RestoreCurrentFolderSortState(capturedSortState);
+                RestoreCurrentFolderSortState(completedSortState, restoreItemOrder: false);
+                SortItems();
             }
         }
 

@@ -1640,11 +1640,11 @@ internal sealed class StudioCommitAndWorkspaceCoordinator : IDisposable
                     _pendingCommit = new PendingStudioCommit(
                         commitSnapshot,
                         info.Id,
-                        wasEdit: false,
+                        WasEdit: false,
                         commitSource,
                         abandonedStageId,
-                        wasParkedOrHidden: false,
-                        resizeToDefault: false,
+                        WasParkedOrHidden: false,
+                        ResizeToDefault: false,
                         UserSeedPayload: userSeedPayload,
                         PreviewSampleCollections: previewSampleCollectionsSnapshot,
                         SampleDataJson: sampleDataJsonForCreate);

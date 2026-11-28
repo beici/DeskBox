@@ -54,7 +54,7 @@ internal static class ChannelMigrationService
         string dataDirectory = Path.Combine(dataPaths.RootPath, "data");
         if (!dataPaths.IsMicrosoftStoreRoot)
         {
-            string storeDataDirectory = Path.Combine(dataPaths.StoreDurableRoot, "data");
+            string durableStoreDataDirectory = Path.Combine(dataPaths.StoreDurableRoot, "data");
             if (!StoreUserAssetMigrationFileOps.TryRecoverStoreMigrationTransactions(
                     dataPaths.StoreDurableRoot,
                     dataPaths.StoreDurableRecoveryDirectory,
@@ -79,7 +79,7 @@ internal static class ChannelMigrationService
                 return false;
             }
 
-            if (!FinalizeCommittedDirectoryCopyIfPresent(storeDataDirectory) ||
+            if (!FinalizeCommittedDirectoryCopyIfPresent(durableStoreDataDirectory) ||
                 !FinalizeCommittedDirectoryCopyIfPresent(dataPaths.StoreDurableRecoveryDirectory) ||
                 !FinalizeCommittedDirectoryCopyIfPresent(dataDirectory) ||
                 !StoreUserAssetMigrationFileOps.TryRecoverStoreMigrationTransactions(
@@ -88,7 +88,7 @@ internal static class ChannelMigrationService
                     out requiresStoreMigrationResume) ||
                 requiresStoreMigrationResume ||
                 StoreUserAssetMigrationFileOps.HasDirectoryCopyJournal(dataDirectory) ||
-                StoreUserAssetMigrationFileOps.HasDirectoryCopyJournal(storeDataDirectory) ||
+                StoreUserAssetMigrationFileOps.HasDirectoryCopyJournal(durableStoreDataDirectory) ||
                 StoreUserAssetMigrationFileOps.HasDirectoryCopyJournal(dataPaths.StoreDurableRecoveryDirectory))
             {
                 log?.Invoke("[ChannelMigration] Profile import recovery is incomplete; startup is blocked.");

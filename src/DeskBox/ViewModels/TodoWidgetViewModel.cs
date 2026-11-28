@@ -181,6 +181,71 @@ public sealed partial class TodoWidgetViewModel : ObservableObject, IDisposable
         }
     }
 
+    public void ApplyExternalStoreChange(TodoItem? changedItem, TodoItem? insertedItem)
+    {
+        if (_isDisposed || !IsInitialized)
+        {
+            return;
+        }
+
+        bool listChanged = false;
+        if (changedItem is not null)
+        {
+            TodoItemViewModel? match = Items.FirstOrDefault(item =>
+                string.Equals(item.Item.Id, changedItem.Id, StringComparison.Ordinal));
+            if (match is null)
+            {
+                return;
+            }
+
+            match.Item.ReminderLastNotifiedAt = changedItem.ReminderLastNotifiedAt;
+            match.Item.ReminderDismissedForDueDate = changedItem.ReminderDismissedForDueDate;
+            match.Item.SnoozeLastNotifiedAt = changedItem.SnoozeLastNotifiedAt;
+            match.SnoozedUntil = changedItem.SnoozedUntil;
+            match.UpdatedAt = changedItem.UpdatedAt;
+
+            if (changedItem.IsCompleted && !match.Item.IsCompleted)
+            {
+                match.Item.GeneratedNextItemId = changedItem.GeneratedNextItemId;
+                match.CompletedAt = changedItem.CompletedAt;
+                match.IsCompleted = true;
+                listChanged = true;
+            }
+        }
+
+        if (insertedItem is not null && Items.All(entry =>
+                !string.Equals(entry.Item.Id, insertedItem.Id, StringComparison.Ordinal)))
+        {
+            int anchorIndex = -1;
+            if (changedItem is not null)
+            {
+                for (int index = 0; index < Items.Count; index++)
+                {
+                    if (string.Equals(Items[index].Item.Id, changedItem.Id, StringComparison.Ordinal))
+                    {
+                        anchorIndex = index;
+                        break;
+                    }
+                }
+            }
+
+            Items.Insert(
+                anchorIndex < 0 ? Items.Count : Math.Clamp(anchorIndex + 1, 0, Items.Count),
+                CreateItemViewModel(insertedItem));
+            listChanged = true;
+        }
+
+        if (listChanged)
+        {
+            RefreshVisibleItems();
+            RefreshCountProperties();
+        }
+        else
+        {
+            OnPropertyChanged(nameof(IsInitialized));
+        }
+    }
+
     public string DisplayName => _config.IsDefaultTitle
         ? _localizationService.T("Todo.Title")
         : _config.Name;

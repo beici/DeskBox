@@ -811,7 +811,7 @@ public sealed class WidgetTrayAnimationController : IDisposable
                     scaleAnim.InsertKeyFrame(1, new Vector3(toScale, toScale, 1), easing);
                     visual.StartAnimation("Scale", scaleAnim);
                 }
-                StartTiltAnimation(visual, compositor, easing, duration, isShowing, TimeSpan.Zero);
+                StartTiltAnimation(visual, compositor, easing, duration, isShowing);
                 StartWipeAnimation(visual, compositor, easing, duration, isShowing, TimeSpan.Zero);
 
                 // Seek only once. The channels then keep running independently

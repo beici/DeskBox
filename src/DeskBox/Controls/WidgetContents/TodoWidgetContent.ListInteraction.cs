@@ -519,26 +519,7 @@ public sealed partial class TodoWidgetContent
         // the container of every entry until the match.
         if (TodoListView.ContainerFromItem(item) is not FrameworkElement container)
         {
-            if (ReferenceEquals(visibleItem, item) &&
-                TodoListView.ContainerFromItem(visibleItem) is FrameworkElement container)
-            {
-                if (e.PropertyName == nameof(TodoItemViewModel.IsCompleted))
-                {
-                    var parts = _rowVisuals.GetOrResolveParts(
-                        container,
-                        static root => new DeskBox.Controls.Todo.TodoRowVisualController.RowVisualParts(
-                            FindVisualChild<Border>(root, "TodoItemHoverBackground"),
-                            FindVisualChild<Border>(root, "TodoItemActionHost"),
-                            FindVisualChild<CheckBox>(root, "TodoCompletionCheckBox")));
-                    if ((parts.CompletionCheckBox ?? FindVisualChild<CheckBox>(container, "TodoCompletionCheckBox")) is { } checkBox)
-                    {
-                        checkBox.IsChecked = item.IsCompleted;
-                    }
-                }
-
-                SetTodoItemHoverState(container, false);
-                break;
-            }
+            return;
         }
 
         if (e.PropertyName == nameof(TodoItemViewModel.IsCompleted) &&

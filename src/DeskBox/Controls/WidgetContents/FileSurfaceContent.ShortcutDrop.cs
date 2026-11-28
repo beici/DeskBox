@@ -229,6 +229,14 @@ public sealed partial class FileSurfaceContent
         string name = isDirectory
             ? Path.GetFileName(trimmed)
             : Path.GetFileNameWithoutExtension(trimmed);
+        string suffix = localizedSuffix;
+        string suffixExtension = Path.GetExtension(suffix);
+        if (string.Equals(suffixExtension, ".lnk", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(suffixExtension, ".url", StringComparison.OrdinalIgnoreCase))
+        {
+            suffix = suffix[..^suffixExtension.Length];
+        }
+
         if (string.IsNullOrWhiteSpace(name))
         {
             name = Path.GetFileName(trimmed);
@@ -237,8 +245,8 @@ public sealed partial class FileSurfaceContent
         // DEF-122: the suffix is localized (" - Shortcut.lnk" and friends).
         // With no usable source name the bare localized noun is the name.
         return string.IsNullOrWhiteSpace(name)
-            ? localizedSuffix.TrimStart(' ', '-') + extension
-            : name + localizedSuffix + extension;
+            ? suffix.TrimStart(' ', '-') + extension
+            : name + suffix + extension;
     }
 
     /// <summary>
@@ -268,30 +276,6 @@ public sealed partial class FileSurfaceContent
         string destination = Path.GetFullPath(destinationFolderPath);
         Services.DragDrop.StoreVirtualizedPathPolicy.ThrowIfWriteBlockedDestination(destination);
         Directory.CreateDirectory(destination);
-        string[] candidateSources = droppedFiles
-            .Where(static file => !file.ForceManagedCopy &&
-                !string.IsNullOrWhiteSpace(file.Path))
-            .Select(static file => file.Path)
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .ToArray();
-        DesktopOutboundDropCoordinator.BoundedSourcePathProbeResult sourceProbe =
-            await DesktopOutboundDropCoordinator.FilterExistingPathsWithBoundedNetworkProbeAsync(
-                candidateSources,
-                timeoutMs: 650);
-        if (sourceProbe.Status != DesktopOutboundDropCoordinator.BoundedPathProbeStatus.Completed)
-        {
-            App.LogVerbose(
-                $"[FileDrop] shortcut creation skipped after bounded source probe " +
-                $"status={sourceProbe.Status} paths={candidateSources.Length}");
-            return [];
-        }
-
-        var existingSources = new HashSet<string>(
-            sourceProbe.ExistingPaths.Select(Path.GetFullPath),
-            StringComparer.OrdinalIgnoreCase);
-        var existingDirectories = new HashSet<string>(
-            (sourceProbe.ExistingDirectories ?? []).Select(Path.GetFullPath),
-            StringComparer.OrdinalIgnoreCase);
         var reserved = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         int created = 0;
         foreach (ShellClipboardHelper.ShellNamespaceClipboardItem item in items)
@@ -348,7 +332,8 @@ public sealed partial class FileSurfaceContent
         IReadOnlyList<DroppedFilePath> droppedFiles,
         string destinationFolderPath,
         string shortcutDescription,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string localizedShortcutSuffix = " - Shortcut")
     {
         if (string.IsNullOrWhiteSpace(destinationFolderPath))
         {
@@ -357,6 +342,30 @@ public sealed partial class FileSurfaceContent
 
         string destination = Path.GetFullPath(destinationFolderPath);
         Services.DragDrop.StoreVirtualizedPathPolicy.ThrowIfWriteBlockedDestination(destination);
+        string[] candidateSources = droppedFiles
+            .Where(static file => !file.ForceManagedCopy &&
+                !string.IsNullOrWhiteSpace(file.Path))
+            .Select(static file => file.Path)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+        DesktopOutboundDropCoordinator.BoundedSourcePathProbeResult sourceProbe =
+            await DesktopOutboundDropCoordinator.FilterExistingPathsWithBoundedNetworkProbeAsync(
+                candidateSources,
+                timeoutMs: 650);
+        if (sourceProbe.Status != DesktopOutboundDropCoordinator.BoundedPathProbeStatus.Completed)
+        {
+            App.LogVerbose(
+                $"[FileDrop] shortcut creation skipped after bounded source probe " +
+                $"status={sourceProbe.Status} paths={candidateSources.Length}");
+            return [];
+        }
+
+        var existingSources = new HashSet<string>(
+            sourceProbe.ExistingPaths.Select(Path.GetFullPath),
+            StringComparer.OrdinalIgnoreCase);
+        var existingDirectories = new HashSet<string>(
+            (sourceProbe.ExistingDirectories ?? []).Select(Path.GetFullPath),
+            StringComparer.OrdinalIgnoreCase);
         Directory.CreateDirectory(destination);
         var reserved = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var created = new List<string>();
@@ -380,7 +389,7 @@ public sealed partial class FileSurfaceContent
             bool isDirectory = existingDirectories.Contains(source);
 
             string linkPath = FileService.GetAvailablePath(
-                Path.Combine(destination, GetShortcutDisplayName(source, isDirectory, T("Widget.CreateShortcutSuffix"))),
+                Path.Combine(destination, GetShortcutDisplayName(source, isDirectory, localizedShortcutSuffix)),
                 reserved);
             reserved.Add(linkPath);
             try
@@ -445,7 +454,8 @@ public sealed partial class FileSurfaceContent
             droppedFiles,
             destinationFolderPath,
             T("Widget.CreateShortcut"),
-            cancellationToken);
+            cancellationToken,
+            T("Widget.CreateShortcutSuffix"));
         if (created.Count > 0 &&
             !string.IsNullOrWhiteSpace(ViewModel.MappedFolderPath))
         {

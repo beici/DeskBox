@@ -1,10 +1,9 @@
 using System.Collections.Concurrent;
-using System.Drawing;
-using System.Drawing.Drawing2D;
-using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
+using Windows.Graphics.Imaging;
+using Windows.Storage.Streams;
 
 namespace DeskBox.Services;
 
@@ -132,11 +131,9 @@ internal static class ThumbnailDiskCache
     }
 
     /// <summary>
-    /// Produces the cached PNG. GDI+ cannot decode at a reduced size: it
-    /// materialises the full frame first (a 24 MP photo costs 150-400 ms and
-    /// ~96 MB before being shrunk to 96 px). The WIC path decodes straight to
-    /// the requested box, so it runs first and GDI+ stays as the fallback for
-    /// containers WIC's whitelist does not cover or when the WIC call fails.
+    /// Produces the cached PNG. The built-in WIC decoder scales the source
+    /// before returning its BMPv5 payload; WinRT then encodes that small
+    /// bitmap as PNG without loading GDI+ or third-party codecs in-process.
     /// </summary>
     private static async Task<byte[]?> CreateThumbnailBytesAsync(
         string sourcePath,
@@ -146,54 +143,53 @@ internal static class ThumbnailDiskCache
         byte[]? payload = await DeskBox.Helpers.WicBuiltInThumbnailDecoder
             .DecodeAsync(sourcePath, width)
             .ConfigureAwait(false);
-        if (payload is { Length: > 0 })
-        {
-            try
-            {
-                using var payloadStream = new MemoryStream(payload);
-                using var scaled = Image.FromStream(
-                    payloadStream,
-                    useEmbeddedColorManagement: false,
-                    validateImageData: false);
-                using var pngStream = new MemoryStream();
-                scaled.Save(pngStream, ImageFormat.Png);
-                return pngStream.ToArray();
-            }
-            catch (Exception ex) when (
-                ex is ArgumentException or ExternalException or OutOfMemoryException)
-            {
-                App.LogVerbose(
-                    $"[ThumbnailDiskCache] WIC payload re-encode failed for " +
-                    $"'{sourcePath}': {ex.Message}");
-            }
-        }
-
-        return await Task.Run(() => CreateThumbnailBytesWithGdi(sourcePath, width))
-            .ConfigureAwait(false);
-    }
-
-    private static byte[]? CreateThumbnailBytesWithGdi(string sourcePath, int requestedWidth)
-    {
-        using var source = Image.FromFile(sourcePath, useEmbeddedColorManagement: false);
-        if (source.Width <= 0 || source.Height <= 0)
+        if (payload is not { Length: > 0 })
         {
             return null;
         }
 
-        int width = Math.Clamp(requestedWidth, 24, 256);
-        int height = Math.Max(1, (int)Math.Round(source.Height * (width / (double)source.Width)));
-        using var bitmap = new Bitmap(width, height, PixelFormat.Format32bppPArgb);
-        using (Graphics graphics = Graphics.FromImage(bitmap))
+        try
         {
-            graphics.CompositingQuality = CompositingQuality.HighSpeed;
-            graphics.InterpolationMode = InterpolationMode.HighQualityBilinear;
-            graphics.PixelOffsetMode = PixelOffsetMode.HighSpeed;
-            graphics.DrawImage(source, new Rectangle(0, 0, width, height));
-        }
+            using var payloadStream = new MemoryStream(payload, writable: false);
+            using IRandomAccessStream inputStream = payloadStream.AsRandomAccessStream();
+            BitmapDecoder decoder = await BitmapDecoder.CreateAsync(
+                    BitmapDecoder.BmpDecoderId,
+                    inputStream)
+                .AsTask()
+                .ConfigureAwait(false);
+            using SoftwareBitmap bitmap = await decoder.GetSoftwareBitmapAsync(
+                    BitmapPixelFormat.Bgra8,
+                    BitmapAlphaMode.Premultiplied)
+                .AsTask()
+                .ConfigureAwait(false);
+            using var pngStream = new InMemoryRandomAccessStream();
+            BitmapEncoder encoder = await BitmapEncoder.CreateAsync(
+                    BitmapEncoder.PngEncoderId,
+                    pngStream)
+                .AsTask()
+                .ConfigureAwait(false);
+            encoder.SetSoftwareBitmap(bitmap);
+            await encoder.FlushAsync().AsTask().ConfigureAwait(false);
 
-        using var stream = new MemoryStream();
-        bitmap.Save(stream, ImageFormat.Png);
-        return stream.ToArray();
+            if (pngStream.Size == 0 || pngStream.Size > int.MaxValue)
+            {
+                return null;
+            }
+
+            byte[] pngBytes = new byte[(int)pngStream.Size];
+            pngStream.Seek(0);
+            using Stream encodedStream = pngStream.AsStreamForRead();
+            await encodedStream.ReadExactlyAsync(pngBytes.AsMemory()).ConfigureAwait(false);
+            return pngBytes;
+        }
+        catch (Exception ex) when (
+            ex is ArgumentException or ExternalException or OutOfMemoryException or IOException)
+        {
+            App.LogVerbose(
+                $"[ThumbnailDiskCache] WIC payload PNG encoding failed for " +
+                $"'{sourcePath}': {ex.Message}");
+            return null;
+        }
     }
 
     private static string GetCachePath(string sourcePath, int decodePixelWidth)

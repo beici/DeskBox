@@ -325,11 +325,12 @@ internal static class DesktopOutboundDropCoordinator
                     destinationPath,
                     timeoutMs: 1_000,
                     probeName: "drag-hover-origin-policy").ConfigureAwait(false);
-            if (result.Status != BoundedPathProbeStatus.Completed ||
-                result.Value is not { } snapshot)
+            if (result.Status != BoundedPathProbeStatus.Completed)
             {
                 return;
             }
+
+            DropOriginPolicySnapshot snapshot = result.Value;
 
             if (s_dropOriginPolicyCache.Count >= MaxDropOriginPolicyCacheEntries)
             {
@@ -465,7 +466,10 @@ internal static class DesktopOutboundDropCoordinator
             string[] ExistingPaths,
             bool ContainsNetworkPath,
             string[] ExistingDirectories)> probe =
-            await RunBoundedStaOperationAsync(
+            await RunBoundedStaOperationAsync<(
+                string[] ExistingPaths,
+                bool ContainsNetworkPath,
+                string[] ExistingDirectories)>(
                 () =>
                 {
                     var existing = new List<string>(snapshot.Length);
@@ -496,11 +500,12 @@ internal static class DesktopOutboundDropCoordinator
                 },
                 timeoutMs,
                 "source-path").ConfigureAwait(false);
-        if (probe.Status != BoundedPathProbeStatus.Completed ||
-            probe.Value is not { } value)
+        if (probe.Status != BoundedPathProbeStatus.Completed)
         {
             return new BoundedSourcePathProbeResult(probe.Status, []);
         }
+
+        var value = probe.Value;
 
         return new BoundedSourcePathProbeResult(
             BoundedPathProbeStatus.Completed,

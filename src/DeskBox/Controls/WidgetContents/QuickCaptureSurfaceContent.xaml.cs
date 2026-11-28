@@ -634,7 +634,6 @@ public sealed partial class QuickCaptureSurfaceContent :
                 hasDetailToCapture);
         bool captureEditing = shouldCaptureDetail && (isCreatingWithContent || _isDetailEditing);
         var baseState = new QuickCaptureWidgetTransientState(
-            ViewModel.InputText,
             ViewModel.SearchText,
             ViewModel.SelectedView,
             _lastFocusTarget,

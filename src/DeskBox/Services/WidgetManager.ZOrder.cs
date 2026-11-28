@@ -34,6 +34,8 @@ public sealed partial class WidgetManager
     private int _idleNormalizeAnimationDefers;
     private WidgetTemporaryRaiseLease _temporaryRaiseLease;
 
+    private const int MaxIdleNormalizeAnimationDefers = 15;
+
     /// <summary>
     /// Cap for the reason string carried by queued normalizations; chained
     /// follow-up suffixes would otherwise grow without bound in pathological

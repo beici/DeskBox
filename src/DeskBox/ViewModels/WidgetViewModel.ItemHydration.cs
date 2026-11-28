@@ -182,13 +182,10 @@ public partial class WidgetViewModel
         beforeItemsReplaced?.Invoke();
         long afterAddedMs = loadStopwatch.ElapsedMilliseconds;
         long afterSyncMs;
-        long afterSortMs;
         using (DeferStackDisplayRebuild())
         {
             SyncFolderItems(items);
             afterSyncMs = loadStopwatch.ElapsedMilliseconds;
-            SortItems();
-            afterSortMs = loadStopwatch.ElapsedMilliseconds;
         }
         if (_dispatcherQueue is null || _dispatcherQueue.HasThreadAccess)
         {
@@ -250,12 +247,12 @@ public partial class WidgetViewModel
             });
 
         IReadOnlyList<WidgetItem> finalOrder;
-        if (Config.SortMode == WidgetSortMode.Manual)
+        if (EffectiveSortMode == WidgetSortMode.Manual)
         {
             finalOrder = WidgetManualOrderPolicy.Reconcile(
                 snapshotItems,
                 Items.Select(item => item.Path).ToList(),
-                Config.Items,
+                GetPersistedManualOrderItemsForCurrentFolder(),
                 item => item.Path);
         }
         else
@@ -278,103 +275,7 @@ public partial class WidgetViewModel
 
         if (EffectiveSortMode == WidgetSortMode.Manual)
         {
-            List<string> liveOrderPaths = Items.Select(item => item.Path).ToList();
-            List<WidgetItem> snapshotItems = refreshedItems
-                .Select(refreshedItem =>
-                {
-                    if (existingByPath.TryGetValue(refreshedItem.Path, out WidgetItem? existingItem))
-                    {
-                        ApplyRuntimeItemData(
-                            existingItem,
-                            refreshedItem,
-                            preserveExistingIconWhenMissing: true);
-                        return existingItem;
-                    }
-
-                    return refreshedItem;
-                })
-                .ToList();
-            IReadOnlyList<WidgetItem> reconciled = WidgetManualOrderPolicy.Reconcile(
-                snapshotItems,
-                liveOrderPaths,
-                GetPersistedManualOrderItemsForCurrentFolder(),
-                item => item.Path);
-
-            ApplyReconciledManualOrder(reconciled);
-            NormalizeSortOrder();
             PersistManualOrderSnapshotIfChanged();
-            return;
-        }
-
-        IReadOnlyList<WidgetItem> orderedItems = refreshedItems;
-        if (Items.Count == 0 && refreshedItems.Count > 1)
-        {
-            // Pre-sorting the initial folder snapshot lets SyncFolderItems
-            // append in final order instead of inserting unsorted items and
-            // turning the trailing SortItems() into an O(N^2) Move storm.
-            var preSorted = refreshedItems.ToList();
-            preSorted.Sort(CompareItems);
-            orderedItems = preSorted;
-        }
-
-        for (int index = Items.Count - 1; index >= 0; index--)
-        {
-            if (!refreshedPaths.Contains(Items[index].Path))
-            {
-                Items.RemoveAt(index);
-            }
-        }
-
-        for (int targetIndex = 0; targetIndex < orderedItems.Count; targetIndex++)
-        {
-            var refreshedItem = orderedItems[targetIndex];
-            if (!existingByPath.TryGetValue(refreshedItem.Path, out var existingItem))
-            {
-                Items.Insert(targetIndex, refreshedItem);
-                continue;
-            }
-
-            ApplyRuntimeItemData(
-                existingItem,
-                refreshedItem,
-                preserveExistingIconWhenMissing: true);
-            int currentIndex = Items.IndexOf(existingItem);
-            if (currentIndex < 0)
-            {
-                Items.Insert(targetIndex, existingItem);
-            }
-            else if (currentIndex != targetIndex)
-            {
-                Items.Move(currentIndex, targetIndex);
-            }
-        }
-
-        NormalizeSortOrder();
-    }
-
-    private void ApplyReconciledManualOrder(IReadOnlyList<WidgetItem> reconciled)
-    {
-        var retained = reconciled.ToHashSet();
-        for (int index = Items.Count - 1; index >= 0; index--)
-        {
-            if (!retained.Contains(Items[index]))
-            {
-                Items.RemoveAt(index);
-            }
-        }
-
-        for (int targetIndex = 0; targetIndex < reconciled.Count; targetIndex++)
-        {
-            WidgetItem item = reconciled[targetIndex];
-            int currentIndex = Items.IndexOf(item);
-            if (currentIndex < 0)
-            {
-                Items.Insert(targetIndex, item);
-            }
-            else if (currentIndex != targetIndex)
-            {
-                Items.Move(currentIndex, targetIndex);
-            }
         }
     }
 

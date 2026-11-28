@@ -63,13 +63,8 @@ public partial class WidgetViewModel
                                              Path.GetDirectoryName(path)))))
                      .ToArray())
         {
-            foreach (string stalePath in Config.FileAddedAtByPath.Keys
-                         .Where(path => !currentPaths.Contains(path))
-                         .ToArray())
-            {
-                Config.FileAddedAtByPath.Remove(stalePath);
-                changed = true;
-            }
+            Config.FileAddedAtByPath.Remove(stalePath);
+            changed = true;
         }
 
         if (!Config.FileAddedAtTrackingInitialized)

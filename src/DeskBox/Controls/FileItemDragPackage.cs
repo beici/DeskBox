@@ -373,8 +373,9 @@ public static class FileItemDragPackage
         string logSource,
         out FileItemDragPackageResult result,
         bool preferNativeShellDataObject = true,
-        DataPackageOperation requestedOperation = DataPackageOperation.None) =>
-        TryPreparePathsAsync(
+        DataPackageOperation requestedOperation = DataPackageOperation.None)
+    {
+        (bool prepared, FileItemDragPackageResult preparedResult) = TryPreparePathsAsync(
                 dataPackage,
                 paths,
                 getStorageItemsAsync,
@@ -384,6 +385,9 @@ public static class FileItemDragPackage
                 requestedOperation)
             .GetAwaiter()
             .GetResult();
+        result = preparedResult;
+        return prepared;
+    }
 
     internal static async Task<(bool Prepared, FileItemDragPackageResult Result)> TryPreparePathsAsync(
         DataPackage dataPackage,

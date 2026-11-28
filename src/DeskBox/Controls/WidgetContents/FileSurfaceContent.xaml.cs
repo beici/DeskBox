@@ -1940,7 +1940,7 @@ public sealed partial class FileSurfaceContent :
 
     private bool _activeDragStartedFromStackPopover;
 
-    private void CompleteDragItemsSession(
+    private async void CompleteDragItemsSession(
         DataPackageOperation dropResult,
         bool fromStackPopover,
         WidgetItem[] eventItems)
@@ -5842,7 +5842,7 @@ public sealed partial class FileSurfaceContent :
         // sources; it must not freeze the dispatcher before the busy card
         // even appears.
         string[] pathSnapshot = paths.ToArray();
-        DroppedItemOriginKind[]? originSnapshot = itemOrigins?.ToArray();
+        DroppedItemOriginKind[]? itemOriginKindsSnapshot = itemOrigins?.ToArray();
         DesktopOutboundDropCoordinator.BoundedProbeExecutionResult<DroppedFilePath[]> sourcePreparation =
             await DesktopOutboundDropCoordinator.RunBoundedStaOperationAsync(() =>
             {
@@ -5873,13 +5873,13 @@ public sealed partial class FileSurfaceContent :
                 }
 
                 DroppedItemOriginKind originKind =
-                    originSnapshot is not null && index < originSnapshot.Length
-                        ? originSnapshot[index]
+                    itemOriginKindsSnapshot is not null && index < itemOriginKindsSnapshot.Length
+                        ? itemOriginKindsSnapshot[index]
                         : (containsTemporaryFiles ||
                            NativeDropTarget.ContainsVirtualDropStagedPaths([fullPath])
                             ? DroppedItemOriginKind.MaterializedVirtualStream
                             : DroppedItemOriginKind.RealFileSystemPath);
-                bool itemForceCopy = originSnapshot is not null && index < originSnapshot.Length
+                bool itemForceCopy = itemOriginKindsSnapshot is not null && index < itemOriginKindsSnapshot.Length
                     ? originKind != DroppedItemOriginKind.RealFileSystemPath
                     : (containsTemporaryFiles ||
                        originKind != DroppedItemOriginKind.RealFileSystemPath);

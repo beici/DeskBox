@@ -994,37 +994,9 @@ public sealed class EverythingSearchService : IDisposable, ISearchConnectionClie
     public void Dispose()
     {
         _isDisposed = true;
-        bool acquired = _nativeGate.Wait(TimeSpan.FromSeconds(1));
-        if (acquired)
-        {
-            try
-            {
-                try
-                {
-                    EverythingNativeMethods.CleanUp();
-                }
-                catch (Exception ex) when (
-                    ex is DllNotFoundException or BadImageFormatException or EntryPointNotFoundException)
-                {
-                    // The provider may never have loaded in this process.
-                }
-            }
-            finally
-            {
-                _nativeGate.Release();
-            }
-
-            _nativeGate.Dispose();
-        }
-        else
-        {
-            // FTHR-08/DEF-103: a query still holds the gate. Skipping CleanUp
-            // is the safe outcome (in-flight work owns the SDK state until it
-            // finishes), but it must not stay silent — log it for diagnosis.
-            App.Log(
-                "[Everything] Dispose timed out waiting for the native gate " +
-                "(1s); skipping native CleanUp while a query is in flight.");
-        }
+        // Everything IPC owns no process-wide native SDK state to release.
+        // Keep the semaphore alive because queries that passed the disposed
+        // check before this call may still be waiting on it or release it.
     }
 
     private sealed class EverythingIpcException(uint errorCode) : Exception

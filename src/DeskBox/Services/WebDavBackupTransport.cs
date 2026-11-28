@@ -660,7 +660,7 @@ internal sealed class WebDavBackupTransport : ICloudBackupTransport
         int maxBytes,
         CancellationToken cancellationToken)
     {
-        if (content.Headers.ContentLength is > maxBytes)
+        if (content.Headers.ContentLength is long contentLength && contentLength > maxBytes)
         {
             throw new CloudBackupTransportException(
                 $"The WebDAV metadata response exceeds the {maxBytes} byte limit.");
@@ -722,7 +722,7 @@ internal sealed class WebDavBackupTransport : ICloudBackupTransport
         long maxBytes,
         CancellationToken cancellationToken)
     {
-        if (content.Headers.ContentLength is > maxBytes)
+        if (content.Headers.ContentLength is long contentLength && contentLength > maxBytes)
         {
             throw new CloudBackupTransportException(
                 $"The WebDAV snapshot response exceeds the {maxBytes} byte limit.");

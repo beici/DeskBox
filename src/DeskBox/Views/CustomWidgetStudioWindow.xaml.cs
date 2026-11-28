@@ -252,8 +252,8 @@ public sealed partial class CustomWidgetStudioWindow : Window
             {
                 existingLogicJs = null;
             }
-            CustomWidgetLocaleCatalog? existingLocales = existingDefinition?.Locales is { HasAnyLocale: true } locales
-                ? locales
+            CustomWidgetLocaleCatalog? existingLocales = existingDefinition?.Locales is { HasAnyLocale: true } catalog
+                ? catalog
                 : null;
             _session.TargetWidgetName = _hostBridge.GetCustomWidgetInstances()
                 .FirstOrDefault(i => string.Equals(i.Id, _session.TargetWidgetId, StringComparison.Ordinal))?.Name;
@@ -641,8 +641,8 @@ public sealed partial class CustomWidgetStudioWindow : Window
             {
                 existingLogicJs = null;
             }
-            CustomWidgetLocaleCatalog? existingLocales = existingDefinition?.Locales is { HasAnyLocale: true } locales
-                ? locales
+            CustomWidgetLocaleCatalog? existingLocales = existingDefinition?.Locales is { HasAnyLocale: true } existingCatalog
+                ? existingCatalog
                 : null;
             if (!string.IsNullOrWhiteSpace(existingJson))
             {
@@ -989,7 +989,10 @@ public sealed partial class CustomWidgetStudioWindow : Window
             Content = _loc.T("CustomWidget.Onboarding.ConfigureNowButton")
         };
         configureBtn.Click += async (_, _) =>
-            await StudioUiPrimitives.SafeInvokeAsync(this, "FirstRunSetup", PromptAndApplyFirstRunSetupInStudioAsync);
+            await StudioUiPrimitives.SafeInvokeAsync(
+                this,
+                "FirstRunSetup",
+                () => PromptAndApplyFirstRunSetupInStudioAsync());
 
         ShowPageMessage(
             InfoBarSeverity.Informational,

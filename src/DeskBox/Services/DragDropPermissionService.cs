@@ -1213,6 +1213,8 @@ public static class DragDropPermissionService
     ];
     private static readonly Guid s_iid_IPersistFile =
         new("0000010b-0000-0000-C000-000000000046");
+    private static readonly Guid s_clsid_ShellLink =
+        new("00021401-0000-0000-C000-000000000046");
 
     private static readonly Guid s_iid_IShellLinkDataList =
         new("45E2B4AE-B1C3-11D0-B92F-00A0C90312E1");

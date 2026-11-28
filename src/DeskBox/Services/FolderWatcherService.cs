@@ -424,7 +424,7 @@ public sealed class FolderWatcherService : IDisposable
             }
         }
 
-        _lastEventAt = DateTimeOffset.Now;
+        MarkLastEventAt();
         switch (notification.Kind)
         {
             case ShellFolderNotificationKind.Created when !string.IsNullOrWhiteSpace(notification.Path):

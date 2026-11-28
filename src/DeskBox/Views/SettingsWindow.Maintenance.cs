@@ -392,11 +392,21 @@ public sealed partial class SettingsWindow
                 return;
             }
 
+            if (preparation.ArchivePath is not { } preparedArchivePath ||
+                preparation.PreparedAtUtc is not { } preparedAtUtc)
+            {
+                await _restoreActions.CancelPendingRestoreAsync();
+                await ShowInfoDialogAsync(
+                    _localizationService.T("Settings.DataBackup.RestoreFailedTitle"),
+                    _localizationService.Format("Settings.DataBackup.RestoreFailedBody", string.Empty));
+                return;
+            }
+
             // The pending marker was written before this dialog opened;
             // persist the confirmation now so a crash, hidden window, or
             // exit between here and the relaunch discards the restore at
             // the next launch instead of applying it unconfirmed.
-            if (!await _restoreActions.ConfirmPendingFullRestoreAsync(preparation.ArchivePath, preparation.PreparedAtUtc))
+            if (!await _restoreActions.ConfirmPendingFullRestoreAsync(preparedArchivePath, preparedAtUtc))
             {
                 await _restoreActions.CancelPendingRestoreAsync();
                 await ShowInfoDialogAsync(

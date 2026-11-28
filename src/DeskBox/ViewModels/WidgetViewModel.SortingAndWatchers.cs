@@ -1430,8 +1430,11 @@ public partial class WidgetViewModel
         target.IsFolder = source.IsFolder;
     }
 
-    private int CompareItems(WidgetItem left, WidgetItem right) =>
-        CompareItems(left, right, Config.SortMode, Config.SortDescending);
+    private int CompareItems(WidgetItem left, WidgetItem right)
+    {
+        (WidgetSortMode sortMode, bool sortDescending) = ResolveEffectiveFolderSortState();
+        return CompareItems(left, right, sortMode, sortDescending);
+    }
 
     internal static int CompareItems(
         WidgetItem left,
@@ -1444,7 +1447,6 @@ public partial class WidgetViewModel
             return left.IsFolder ? -1 : 1;
         }
 
-        (WidgetSortMode sortMode, bool sortDescending) = ResolveEffectiveFolderSortState();
         int result = sortMode switch
         {
             WidgetSortMode.Size => left.FileSize.CompareTo(right.FileSize),

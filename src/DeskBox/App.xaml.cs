@@ -182,6 +182,7 @@ public partial class App : Application
     /// their in-memory state so their next save cannot revert reminder
     /// bookkeeping or newly generated recurring occurrences.
     /// </summary>
+    internal event Action<string, TodoItem?, TodoItem?>? TodoStoreChangedByReminder;
     private NativeAppNotificationService? _nativeNotificationService;
     private NativeNotificationActivationBootstrap? _nativeNotificationBootstrap;
     private bool _initialNotificationHandled;
@@ -1814,16 +1815,7 @@ public partial class App : Application
                             return;
                         }
 
-                        if (WidgetManager.SessionManager.IsInteractionActive)
-                        {
-                            g.Close(DisplayTopologyGateReason.UserInteraction);
-                        }
-                        else
-                        {
-                            g.Open(DisplayTopologyGateReason.UserInteraction);
-                        }
-
-                        UpdateTopologyGatePollingTimerState();
+                        ApplyInteractionGateState();
                     };
                 }
             });
@@ -1881,9 +1873,7 @@ public partial class App : Application
                 // them without an owner window because the confirmation
                 // prompts are parented to it. Zero (tray window somehow
                 // missing) keeps the previous behavior as a fallback subset.
-                IntPtr recoveryOwnerHandle = _trayWindow is null
-                    ? IntPtr.Zero
-                    : WindowNative.GetWindowHandle(_trayWindow);
+                IntPtr recoveryOwnerHandle = TrayHostWindowHandle;
                 await RunOptionalStartupStepAsync(
                     "desktop-organization-recovery",
                     async () => recoveredDesktopItems = await new DesktopOrganizationTransaction(
@@ -2375,16 +2365,10 @@ public partial class App : Application
                 return;
             }
 
-            _trayIcon?.ShowNotification(
+            _ = TryShowTrayBalloonNotification(
                 title,
                 body,
-                NotificationIcon.Error,
-                customIconHandle: null,
-                largeIcon: false,
-                sound: false,
-                respectQuietTime: true,
-                realtime: false,
-                timeout: TimeSpan.FromSeconds(10));
+                TrayBalloonIconKind.Error);
         }
         catch (Exception notifyEx)
         {
@@ -2669,6 +2653,31 @@ public partial class App : Application
         };
 
         SyncFullscreenAndUpdateTopologyGatePolling();
+    }
+
+    /// <summary>
+    /// Applies the user-interaction reason on the UI thread. Session changes
+    /// can be raised from batch paths, while the topology gate is deliberately
+    /// dispatcher-owned.
+    /// </summary>
+    private void ApplyInteractionGateState()
+    {
+        var gate = _displayTopologyTransitionCoordinator?.Gate;
+        if (gate is null)
+        {
+            return;
+        }
+
+        if (WidgetManager?.SessionManager.IsInteractionActive == true)
+        {
+            gate.Close(DisplayTopologyGateReason.UserInteraction);
+        }
+        else
+        {
+            gate.Open(DisplayTopologyGateReason.UserInteraction);
+        }
+
+        UpdateTopologyGatePollingTimerState();
     }
 
     private void SyncFullscreenAndUpdateTopologyGatePolling()
@@ -3453,8 +3462,24 @@ public partial class App : Application
             !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(
                 AotTodoRecurrenceReminderSmokeEnvironmentVariable));
 #endif
+        TodoReminderService? previousService = _todoReminderService;
         bool hadSession = _todoReminderRuntime.Current is not null;
-        _todoReminderRuntime.Reconcile(_todoSettings.Read(), forceActive);
+        try
+        {
+            _todoReminderRuntime.Reconcile(_todoSettings.Read(), forceActive);
+        }
+        finally
+        {
+            // Retire the relay from the exact service that left the runtime,
+            // including the failure path where Refresh causes reconciliation
+            // to retire that session before propagating its exception.
+            if (previousService is not null &&
+                !ReferenceEquals(previousService, _todoReminderService))
+            {
+                previousService.TodoStoreChanged -= RelayTodoStoreChangedByReminder;
+            }
+        }
+
         if (!hadSession && _todoReminderRuntime.Current is not null)
             Log("[TodoReminder] Service initialized on demand");
         else if (hadSession && _todoReminderRuntime.Current is null)
@@ -3482,13 +3507,15 @@ public partial class App : Application
             TryGetAotTodoNotificationSurfaceClock() is not null ||
             TryGetAotTodoNotificationUserClickClock() is not null)
         {
-            return new TodoReminderService(
+            var service = new TodoReminderService(
                 SettingsService,
                 LocalizationService,
                 UiDispatcherQueue,
                 ShowTodoReminderNotificationAsync,
                 widgetId => new TodoWidgetStore(widgetId),
                 GetTodoNotificationActivationNow);
+            service.TodoStoreChanged += RelayTodoStoreChangedByReminder;
+            return service;
         }
 #endif
         var service = new TodoReminderService(
@@ -3497,7 +3524,16 @@ public partial class App : Application
             UiDispatcherQueue,
             ShowTodoReminderNotificationAsync,
             TryGetLiveTodoViewModel);
+        service.TodoStoreChanged += RelayTodoStoreChangedByReminder;
         return service;
+    }
+
+    private void RelayTodoStoreChangedByReminder(
+        string widgetId,
+        TodoItem? changedItem,
+        TodoItem? insertedItem)
+    {
+        TodoStoreChangedByReminder?.Invoke(widgetId, changedItem, insertedItem);
     }
 
     /// <summary>

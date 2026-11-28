@@ -71,6 +71,7 @@ internal sealed class QuiescenceWorkingSetTrimTracker
     private DateTimeOffset? _lastTrimAt;
     private long? _settledWorkingSetBaseline;
     private bool _episodeTrimAvailable = true;
+    private bool _episodeTrimInFlight;
     private bool _trimmedInCurrentHiddenSession;
     private bool _lastObservedBelowEpisodeFloor;
 
@@ -211,6 +212,7 @@ internal sealed class QuiescenceWorkingSetTrimTracker
                 }
 
                 _lastObservedBelowEpisodeFloor = false;
+                _episodeTrimInFlight = true;
                 return new QuiescenceTrimDecision(
                     true,
                     tier,
@@ -344,6 +346,7 @@ internal sealed class QuiescenceWorkingSetTrimTracker
             _lastTrimAt = now;
             _settledWorkingSetBaseline = null;
             _episodeTrimAvailable = false;
+            _episodeTrimInFlight = false;
             _lastObservedBelowEpisodeFloor = false;
             _quietSince = now;
             _trimmedInCurrentHiddenSession =
@@ -360,7 +363,10 @@ internal sealed class QuiescenceWorkingSetTrimTracker
     /// </summary>
     internal void AbandonPendingEpisodeTrim()
     {
-        _episodeTrimInFlight = false;
+        lock (_gate)
+        {
+            _episodeTrimInFlight = false;
+        }
     }
 
     /// <summary>

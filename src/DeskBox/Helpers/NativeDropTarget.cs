@@ -575,8 +575,8 @@ public sealed partial class NativeDropTarget : IDisposable
             : [];
         DragEnterEvent?.Invoke(point.X, point.Y, HasFileData);
 
-        SourceOriginSnapshot sourceOrigin = _cachedDragSourceOriginSnapshot =
-            GetCachedHoverSourceOrigin(_dragPathHints);
+        SourceOriginSnapshot sourceOrigin = GetCachedHoverSourceOrigin(_dragPathHints);
+        _cachedDragSourceOriginSnapshot = sourceOrigin;
         effect = NativeDropEffectPolicy.ResolveFeedbackEffect(
             HasFileData,
             HasVirtualFileData,
@@ -626,8 +626,8 @@ public sealed partial class NativeDropTarget : IDisposable
             NativeDropEffectPolicy.IsRightButtonDrag(keyState);
         DragOverEvent?.Invoke(point.X, point.Y);
 
-        SourceOriginSnapshot sourceOrigin = _cachedDragSourceOriginSnapshot =
-            GetCachedHoverSourceOrigin(_dragPathHints);
+        SourceOriginSnapshot sourceOrigin = GetCachedHoverSourceOrigin(_dragPathHints);
+        _cachedDragSourceOriginSnapshot = sourceOrigin;
         effect = NativeDropEffectPolicy.ResolveFeedbackEffect(
             HasFileData,
             HasVirtualFileData,

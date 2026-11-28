@@ -944,7 +944,7 @@ public sealed partial class FileSurfaceContent
 
         if (sourcePaths.Length == 0)
         {
-            _elevatedDragSession.SourcePolicy = new SourcePolicyProbeSnapshot(
+            _elevatedDragSession.SourcePolicy = new DesktopOutboundDropCoordinator.SourcePolicyProbeSnapshot(
                 SourceOriginSnapshot.Empty,
                 IsProtectedCopyOnly: false);
             _elevatedDragSession.IsPreparing = false;

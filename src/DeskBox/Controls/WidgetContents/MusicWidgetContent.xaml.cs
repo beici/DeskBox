@@ -1064,7 +1064,6 @@ public sealed partial class MusicWidgetContent : UserControl, IDisposable
         if (ViewModel is not null && _isProgressDragging && host is not null)
         {
             UpdateSeekFromPointer(host, e);
-            await ViewModel.CommitSeekAsync();
         }
 
         // Reset only the view layer synchronously. The VM's _isSeeking flag

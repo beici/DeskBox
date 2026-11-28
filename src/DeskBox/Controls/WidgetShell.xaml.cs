@@ -7346,6 +7346,23 @@ public sealed partial class WidgetShell : UserControl
         TitlePointerReleased?.Invoke(this, e);
     }
 
+    public void SetTitleAlignment(HorizontalAlignment alignment)
+    {
+        TitleIdentityHost.HorizontalAlignment = alignment;
+        GroupTitleSwitcher.HorizontalAlignment = alignment == HorizontalAlignment.Right
+            ? HorizontalAlignment.Right
+            : HorizontalAlignment.Stretch;
+    }
+
+    /// <summary>
+    /// Replaces the title icon with a user-picked image, or restores the
+    /// built-in icon when the source is null.
+    /// </summary>
+    public void SetTitleCustomIcon(ImageSource? source)
+    {
+        TitleIcon.CustomImageSource = source;
+    }
+
     private bool CanCollapseFromTitleBarClick =>
         !_isCollapsed &&
         _isCollapseActionAvailable &&

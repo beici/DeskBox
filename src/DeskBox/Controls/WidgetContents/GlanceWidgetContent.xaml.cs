@@ -48,6 +48,7 @@ public sealed partial class GlanceWidgetContent : UserControl, IDisposable
     private bool _isAActive;
     private bool _isLoaded;
     private bool _isCalendarWheelGestureActive;
+    private bool _isCalendarPointerInside;
     private bool _isCalendarNavigationInProgress;
     private readonly GlanceBackgroundPresenterState _background = new();
     // Keeps the last accepted frame across short hides (Show desktop, tray

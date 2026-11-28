@@ -6,6 +6,8 @@ namespace DeskBox.Services;
 
 public sealed class DesktopOrganizationCoordinator
 {
+    private const uint SpiGetWorkArea = 0x0030;
+
     private readonly SettingsService _settingsService;
     private readonly WidgetManager _widgetManager;
     private readonly OrganizerService _organizerService;
