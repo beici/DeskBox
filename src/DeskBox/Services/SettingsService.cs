@@ -487,6 +487,10 @@ public const int DefaultSearchMaxResults = 100;
     // written back over a document this build never saw: that turned a
     // momentary lock into a full profile reset.
     private bool _settingsProfileUnreadable;
+    // A legacy profile that could not be durably migrated must keep the writer
+    // closed. Otherwise a later save could create a defaults file in the new
+    // location and mask the legacy source before the next launch retries.
+    private bool _legacySettingsMigrationBlocked;
     private Exception? _settingsLayoutRecoveryFailure;
     private readonly object _lock = new();
 
@@ -965,6 +969,8 @@ settings.FocusClickedWidgetOnRaise = false;
         // its previous behaviour; only an in-flight load is protected.
         _loadCompleted = false;
         _lastPersistedSettingsSha256 = null;
+        _settingsProfileUnreadable = false;
+        _legacySettingsMigrationBlocked = false;
         try
         {
             // Recover the cross-file transaction before migrations, loaders,
@@ -1035,7 +1041,8 @@ settings.FocusClickedWidgetOnRaise = false;
             _settingsProfileUnreadable =
                 loadResult.PrimaryUnreadable ||
                 (loadResult.Source == ResilientJsonLoadSource.DefaultAfterFailure &&
-                 File.Exists(_settingsPath));
+                 File.Exists(_settingsPath)) ||
+                _legacySettingsMigrationBlocked;
 
             lock (_lock)
             {
@@ -1502,6 +1509,7 @@ settings.FocusClickedWidgetOnRaise = false;
                 writeLayout: false).ConfigureAwait(false);
             if (!committed)
             {
+                _legacySettingsMigrationBlocked = true;
                 App.Log("[SettingsService] Legacy settings migration was rolled back by the pair transaction.");
             }
         }
@@ -1511,6 +1519,7 @@ settings.FocusClickedWidgetOnRaise = false;
         }
         catch (Exception ex)
         {
+            _legacySettingsMigrationBlocked = true;
             App.Log($"[SettingsService] Failed to migrate legacy settings: {ex.Message}");
         }
     }
@@ -1649,6 +1658,12 @@ settings.FocusClickedWidgetOnRaise = false;
                 // empty default graph the load holds before it deserializes.
                 return RefuseSave(
                     "settings load has not completed; refusing to commit the default profile");
+            }
+
+            if (_legacySettingsMigrationBlocked)
+            {
+                return RefuseSave(
+                    "legacy settings migration did not complete; refusing to create a replacement profile");
             }
 
             if (_settingsProfileUnreadable)
