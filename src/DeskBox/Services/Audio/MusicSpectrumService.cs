@@ -28,6 +28,8 @@ internal sealed unsafe class MusicSpectrumService
     private const long LoopbackBufferDurationHns = 500_000; // 50 ms
     private const int CapturePollIntervalMs = 16;
     private const long SessionMeterRefreshIntervalMs = 700;
+    private const int ComInitializationRetryBaseDelayMs = 500;
+    private const int ComInitializationRetryMaxDelayMs = 30_000;
 
     private static readonly Guid s_clsidMmDeviceEnumerator = new("BCDE0395-E52F-467C-8E3D-C4579291692E");
     private static readonly Guid s_iidMmDeviceEnumerator = new("A95664D2-9614-4F35-A746-DE8DB63617E6");
@@ -162,15 +164,21 @@ internal sealed unsafe class MusicSpectrumService
         var stopSignal = new ManualResetEvent(initialState: false);
         _stopSignal = stopSignal;
 
-        var thread = new Thread(() => RunCaptureLoop(generation, stopSignal))
+        Thread thread = CreateCaptureThread(generation, stopSignal, comInitializationFailures: 0);
+        _captureThread = thread;
+        thread.Start();
+    }
+
+    private Thread CreateCaptureThread(
+        int generation,
+        ManualResetEvent stopSignal,
+        int comInitializationFailures) =>
+        new(() => RunCaptureLoop(generation, stopSignal, comInitializationFailures))
         {
             IsBackground = true,
             Name = "DeskBox.MusicSpectrumCapture",
             Priority = ThreadPriority.Normal
         };
-        _captureThread = thread;
-        thread.Start();
-    }
 
     private (string AppId, string DisplayName) GetActiveSourceHint()
     {
@@ -198,13 +206,38 @@ internal sealed unsafe class MusicSpectrumService
         }
     }
 
-    private void RunCaptureLoop(int generation, ManualResetEvent stopSignal)
+    private void RunCaptureLoop(
+        int generation,
+        ManualResetEvent stopSignal,
+        int comInitializationFailures)
     {
-        int coInitHr = Ole32NativeMethods.CoInitializeEx(0, 0 /* COINIT_MULTITHREADED */);
-        bool shouldUninitCom = coInitHr is 0 or 1;
+        bool shouldUninitCom = false;
+        bool retryScheduled = false;
 
         try
         {
+            if (!ShouldContinueCapture(generation))
+            {
+                return;
+            }
+
+            int coInitHr = Ole32NativeMethods.CoInitializeEx(0, 0 /* COINIT_MULTITHREADED */);
+            shouldUninitCom = coInitHr is 0 or 1;
+            if (!shouldUninitCom)
+            {
+                _captureAvailable = false;
+                int failedAttempts = comInitializationFailures + 1;
+                int retryDelayMs = GetComInitializationRetryDelayMs(failedAttempts);
+                App.LogVerbose(
+                    $"[MusicSpectrum] CoInitializeEx failed hr=0x{coInitHr:X8}; retrying on a new thread after {retryDelayMs} ms");
+                retryScheduled = TryScheduleCaptureInitializationRetry(
+                    generation,
+                    stopSignal,
+                    failedAttempts,
+                    retryDelayMs);
+                return;
+            }
+
             while (ShouldContinueCapture(generation))
             {
                 if (!TryRunSingleEndpointSession(generation, stopSignal, out bool rebindImmediately))
@@ -226,13 +259,88 @@ internal sealed unsafe class MusicSpectrumService
         }
         finally
         {
-            _captureAvailable = false;
-            stopSignal.Dispose();
-            if (shouldUninitCom)
+            if (!retryScheduled)
             {
-                Ole32NativeMethods.CoUninitialize();
+                _captureAvailable = false;
+            }
+
+            try
+            {
+                if (shouldUninitCom)
+                {
+                    Ole32NativeMethods.CoUninitialize();
+                }
+            }
+            finally
+            {
+                if (!retryScheduled)
+                {
+                    CompleteCaptureWorker(stopSignal);
+                }
             }
         }
+    }
+
+    private bool TryScheduleCaptureInitializationRetry(
+        int generation,
+        ManualResetEvent stopSignal,
+        int failedAttempts,
+        int retryDelayMs)
+    {
+        if (stopSignal.WaitOne(retryDelayMs))
+        {
+            return false;
+        }
+
+        lock (_lifecycleGate)
+        {
+            if (generation != _captureGeneration ||
+                _subscriptions.Count == 0 ||
+                !ReferenceEquals(_stopSignal, stopSignal) ||
+                !ReferenceEquals(_captureThread, Thread.CurrentThread))
+            {
+                return false;
+            }
+
+            Thread retryThread = CreateCaptureThread(generation, stopSignal, failedAttempts);
+            _captureThread = retryThread;
+            try
+            {
+                retryThread.Start();
+                return true;
+            }
+            catch (Exception ex)
+            {
+                _captureThread = Thread.CurrentThread;
+                App.LogVerbose($"[MusicSpectrum] Could not start COM initialization retry thread: {ex.Message}");
+                return false;
+            }
+        }
+    }
+
+    private static int GetComInitializationRetryDelayMs(int failedAttempts)
+    {
+        int exponent = Math.Clamp(failedAttempts - 1, 0, 6);
+        int delay = ComInitializationRetryBaseDelayMs << exponent;
+        return Math.Min(delay, ComInitializationRetryMaxDelayMs);
+    }
+
+    private void CompleteCaptureWorker(ManualResetEvent stopSignal)
+    {
+        lock (_lifecycleGate)
+        {
+            if (ReferenceEquals(_captureThread, Thread.CurrentThread))
+            {
+                _captureThread = null;
+            }
+
+            if (ReferenceEquals(_stopSignal, stopSignal))
+            {
+                _stopSignal = null;
+            }
+        }
+
+        stopSignal.Dispose();
     }
 
     private bool TryRunSingleEndpointSession(

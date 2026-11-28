@@ -39,7 +39,6 @@ internal static class ShellLinkVtableInterop
     private const int SigdnDesktopAbsoluteParsing = unchecked((int)0x80028000);
     private const uint StgmRead = 0;
     private const uint CoInitApartmentThreaded = 0x2;
-    private const int RpcEChangedMode = unchecked((int)0x80010106);
     private const uint SlgpRawPath = 0x4;
     private const uint ExpSzIconSig = 0xA000_0007;
     private const uint SldfHasDarwinId = 0x0000_1000;
@@ -87,12 +86,16 @@ internal static class ShellLinkVtableInterop
 
     private readonly struct CoInitializeScope : IDisposable
     {
+        private readonly bool _isInitialized;
         private readonly bool _shouldUninitialize;
 
         private CoInitializeScope(bool shouldUninitialize)
         {
+            _isInitialized = true;
             _shouldUninitialize = shouldUninitialize;
         }
+
+        public bool IsInitialized => _isInitialized;
 
         public static CoInitializeScope Enter()
         {
@@ -102,12 +105,7 @@ internal static class ShellLinkVtableInterop
                 return new CoInitializeScope(shouldUninitialize: true);
             }
 
-            if (hr == RpcEChangedMode)
-            {
-                return new CoInitializeScope(shouldUninitialize: false);
-            }
-
-            return new CoInitializeScope(shouldUninitialize: false);
+            return default;
         }
 
         public void Dispose()
@@ -220,6 +218,11 @@ internal static class ShellLinkVtableInterop
     internal static bool TryCreateEmptyShortcut(string shortcutPath)
     {
         using CoInitializeScope comScope = CoInitializeScope.Enter();
+        if (!comScope.IsInitialized)
+        {
+            return false;
+        }
+
         IntPtr link = IntPtr.Zero;
         IntPtr persistFile = IntPtr.Zero;
         try
@@ -274,6 +277,11 @@ internal static class ShellLinkVtableInterop
     internal static string? TryReadTargetParsingName(string shortcutPath)
     {
         using CoInitializeScope comScope = CoInitializeScope.Enter();
+        if (!comScope.IsInitialized)
+        {
+            return null;
+        }
+
         IntPtr link = IntPtr.Zero;
         IntPtr persistFile = IntPtr.Zero;
         IntPtr shellItem = IntPtr.Zero;
@@ -439,6 +447,11 @@ internal static class ShellLinkVtableInterop
         }
 
         using CoInitializeScope comScope = CoInitializeScope.Enter();
+        if (!comScope.IsInitialized)
+        {
+            return false;
+        }
+
         IntPtr link = IntPtr.Zero;
         IntPtr persistFile = IntPtr.Zero;
         IntPtr nativePidl = IntPtr.Zero;
@@ -580,6 +593,11 @@ internal static class ShellLinkVtableInterop
         }
 
         using CoInitializeScope comScope = CoInitializeScope.Enter();
+        if (!comScope.IsInitialized)
+        {
+            return false;
+        }
+
         IntPtr link = IntPtr.Zero;
         IntPtr persistFile = IntPtr.Zero;
         IntPtr pidl = IntPtr.Zero;
@@ -646,6 +664,11 @@ internal static class ShellLinkVtableInterop
         }
 
         using CoInitializeScope comScope = CoInitializeScope.Enter();
+        if (!comScope.IsInitialized)
+        {
+            return false;
+        }
+
         IntPtr link = IntPtr.Zero;
         IntPtr persistFile = IntPtr.Zero;
         IntPtr dataList = IntPtr.Zero;
@@ -860,6 +883,11 @@ internal static class ShellLinkVtableInterop
         }
 
         using CoInitializeScope comScope = CoInitializeScope.Enter();
+        if (!comScope.IsInitialized)
+        {
+            return false;
+        }
+
         IntPtr link = IntPtr.Zero;
         IntPtr persistFile = IntPtr.Zero;
         IntPtr dataList = IntPtr.Zero;
