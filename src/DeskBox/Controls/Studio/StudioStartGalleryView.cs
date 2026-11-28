@@ -112,15 +112,16 @@ internal sealed class StudioStartGalleryView : IDisposable
                 continue;
             }
 
-            string? manifestJson = StudioManifestInspector.TryReadWidgetManifest(inst.Id, _hostBridge.Log);
-            if (string.IsNullOrWhiteSpace(manifestJson))
+            CustomWidgetDefinitionSnapshot? definition =
+                StudioManifestInspector.TryReadWidgetDefinitionSnapshot(inst.Id, _hostBridge.Log);
+            if (definition is null || string.IsNullOrWhiteSpace(definition.ManifestJson))
             {
                 continue;
             }
 
-            CustomWidgetDataStore store = CustomWidgetDataStore.ForWidget(inst.Id);
-            string? logicJs = store.ReadLogicJsOrNull();
-            CustomWidgetLocaleCatalog loadedCatalog = store.ReadLocaleCatalog();
+            string manifestJson = definition.ManifestJson;
+            string? logicJs = definition.LogicJs;
+            CustomWidgetLocaleCatalog loadedCatalog = definition.Locales;
             CustomWidgetLocaleCatalog? locales = loadedCatalog.HasAnyLocale ? loadedCatalog : null;
 
             CustomWidgetParseResult parsed = CustomWidgetManifestParser.Parse(manifestJson);
@@ -162,11 +163,7 @@ internal sealed class StudioStartGalleryView : IDisposable
             long fileTicks = 0;
             try
             {
-                string manifestPath = store.ManifestPath;
-                if (File.Exists(manifestPath))
-                {
-                    fileTicks = File.GetLastWriteTimeUtc(manifestPath).Ticks;
-                }
+                fileTicks = definition.ModifiedAt.UtcDateTime.Ticks;
             }
             catch
             {

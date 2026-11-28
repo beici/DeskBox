@@ -976,14 +976,22 @@ internal sealed class StudioCommitAndWorkspaceCoordinator : IDisposable
                     continue;
                 }
 
-                string? manifestJson = StudioManifestInspector.TryReadWidgetManifest(deferredWidgetId, _hostBridge.Log);
+                CustomWidgetDefinitionSnapshot? definition =
+                    StudioManifestInspector.TryReadWidgetDefinitionSnapshot(deferredWidgetId, _hostBridge.Log);
+                string? manifestJson = definition?.ManifestJson;
                 if (string.IsNullOrWhiteSpace(manifestJson))
                 {
                     continue;
                 }
 
-                string? logicJs = StudioManifestInspector.TryReadWidgetLogicJs(deferredWidgetId, _hostBridge.Log);
-                CustomWidgetLocaleCatalog? locales = StudioManifestInspector.TryReadWidgetLocales(deferredWidgetId, _hostBridge.Log);
+                string? logicJs = definition?.LogicJs;
+                if (string.IsNullOrWhiteSpace(logicJs))
+                {
+                    logicJs = null;
+                }
+                CustomWidgetLocaleCatalog? locales = definition?.Locales is { HasAnyLocale: true } loadedLocales
+                    ? loadedLocales
+                    : null;
                 string? diskName = CustomWidgetManifestParser.Parse(manifestJson).Manifest?.Name;
                 string widgetName = string.Equals(_session.TargetWidgetId, deferredWidgetId, StringComparison.OrdinalIgnoreCase)
                     ? (_session.TargetWidgetName ?? string.Empty)
@@ -1049,12 +1057,10 @@ internal sealed class StudioCommitAndWorkspaceCoordinator : IDisposable
 
     internal async Task OpenInCodeToolAsync(string? idea)
     {
-        bool useLiveWidgetWorkspace = _session.IsEditMode &&
-                                      !string.IsNullOrWhiteSpace(_session.TargetWidgetId) &&
-                                      !_session.HasUnsavedWork;
-        string workspace = useLiveWidgetWorkspace
-            ? CustomWidgetDataStore.ForWidget(_session.TargetWidgetId!).WidgetDirectory
-            : _sessionStore.GetCreateDraftDirectory();
+        // External editors write files directly and cannot participate in the
+        // definition-generation transaction. Always give them an isolated draft,
+        // including edit sessions; the normal Studio commit path publishes it.
+        string workspace = _sessionStore.GetCreateDraftDirectory();
         string seedJson = !string.IsNullOrWhiteSpace(_session.CurrentManifestJson)
             ? _session.CurrentManifestJson!
             : DraftSkeletonManifestJson;
@@ -1063,32 +1069,29 @@ internal sealed class StudioCommitAndWorkspaceCoordinator : IDisposable
         {
             Directory.CreateDirectory(workspace);
             string manifestPath = Path.Combine(workspace, "manifest.json");
-            if (!useLiveWidgetWorkspace)
+            _session.TouchDraftWriteTick();
+            CustomWidgetStorageFileOps.ReplaceTextFileAtomically(manifestPath, seedJson);
+
+            string logicPath = Path.Combine(workspace, CustomWidgetDataStore.LogicScriptFileName);
+            if (!string.IsNullOrWhiteSpace(_session.CurrentLogicJs))
             {
-                _session.TouchDraftWriteTick();
-                CustomWidgetStorageFileOps.ReplaceTextFileAtomically(manifestPath, seedJson);
-
-                string logicPath = Path.Combine(workspace, CustomWidgetDataStore.LogicScriptFileName);
-                if (!string.IsNullOrWhiteSpace(_session.CurrentLogicJs))
-                {
-                    CustomWidgetStorageFileOps.ReplaceTextFileAtomically(logicPath, _session.CurrentLogicJs!);
-                }
-                else
-                {
-                    CustomWidgetStorageFileOps.DeleteFileIfExists(logicPath);
-                }
-
-                string localesDir = Path.Combine(workspace, CustomWidgetDataStore.LocalesDirectoryName);
-                if (_session.CurrentLocales is { HasAnyLocale: true } draftLocales)
-                {
-                    draftLocales.WriteToDirectoryAtomically(localesDir);
-                }
-                else if (Directory.Exists(localesDir))
-                {
-                    CustomWidgetStorageFileOps.DeleteDirectoryRecursive(localesDir);
-                }
-                _session.TouchDraftWriteTick();
+                CustomWidgetStorageFileOps.ReplaceTextFileAtomically(logicPath, _session.CurrentLogicJs!);
             }
+            else
+            {
+                CustomWidgetStorageFileOps.DeleteFileIfExists(logicPath);
+            }
+
+            string localesDir = Path.Combine(workspace, CustomWidgetDataStore.LocalesDirectoryName);
+            if (_session.CurrentLocales is { HasAnyLocale: true } draftLocales)
+            {
+                draftLocales.WriteToDirectoryAtomically(localesDir);
+            }
+            else if (Directory.Exists(localesDir))
+            {
+                CustomWidgetStorageFileOps.DeleteDirectoryRecursive(localesDir);
+            }
+            _session.TouchDraftWriteTick();
 
             await SyncWorkspaceBriefAsync(workspace);
             await CustomWidgetTemplates.EnsureAgentWorkspacePreparedAsync(
@@ -1541,7 +1544,9 @@ internal sealed class StudioCommitAndWorkspaceCoordinator : IDisposable
             if (retryReceipt is null && wasEdit && !string.IsNullOrWhiteSpace(_session.TargetWidgetId))
             {
                 CustomWidgetDataStore targetStore = CustomWidgetDataStore.ForWidget(_session.TargetWidgetId!);
-                string? prevDiskManifestJson = StudioManifestInspector.TryReadWidgetManifest(_session.TargetWidgetId!, _hostBridge.Log);
+                CustomWidgetDefinitionSnapshot? previousDefinition =
+                    StudioManifestInspector.TryReadWidgetDefinitionSnapshot(_session.TargetWidgetId!, _hostBridge.Log);
+                string? prevDiskManifestJson = previousDefinition?.ManifestJson;
                 prevManifestForMigration = !string.IsNullOrWhiteSpace(prevDiskManifestJson)
                     ? CustomWidgetManifestParser.Parse(prevDiskManifestJson!).Manifest
                     : null;
@@ -2004,7 +2009,8 @@ internal sealed class StudioCommitAndWorkspaceCoordinator : IDisposable
 
         CustomWidgetDataStore store = CustomWidgetDataStore.ForWidget(widgetId);
         CustomWidgetStorePayload livePayload = await store.LoadAsync();
-        string? diskManifestJson = StudioManifestInspector.TryReadWidgetManifest(widgetId, _hostBridge.Log);
+        CustomWidgetDefinitionSnapshot? definition = await store.ReadDefinitionSnapshotAsync().ConfigureAwait(false);
+        string? diskManifestJson = definition?.ManifestJson;
         CustomWidgetManifest? prevManifest = !string.IsNullOrWhiteSpace(diskManifestJson)
             ? CustomWidgetManifestParser.Parse(diskManifestJson!).Manifest
             : null;

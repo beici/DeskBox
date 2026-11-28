@@ -215,6 +215,21 @@ internal static class CloudBackupDomains
         }
 
         string tail = rest[(slash + 1)..];
+        // The versioned definition store is an implementation detail. Scoped
+        // backups keep the portable legacy shape below, while the active
+        // generation is materialized explicitly from the definition snapshot.
+        // Never copy pointers, locks, or orphan generations as ordinary files:
+        // doing so can make a restore select a stale generation or expose an
+        // incomplete manifest/logic/locales bundle.
+        if (tail.Equals(CustomWidgetDataStore.ActiveDefinitionPointerFileName, StringComparison.OrdinalIgnoreCase) ||
+            tail.Equals(CustomWidgetDataStore.PreviousDefinitionPointerFileName, StringComparison.OrdinalIgnoreCase) ||
+            tail.Equals(CustomWidgetDataStore.DefinitionClearMarkerFileName, StringComparison.OrdinalIgnoreCase) ||
+            tail.Equals(".definition.lock", StringComparison.OrdinalIgnoreCase) ||
+            tail.StartsWith(CustomWidgetDataStore.DefinitionsDirectoryName + "/", StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
         if (tail.Equals("manifest.json", StringComparison.OrdinalIgnoreCase) ||
             tail.Equals(CustomWidgetDataStore.LogicJsFileName, StringComparison.OrdinalIgnoreCase) ||
             tail.Equals("store.json", StringComparison.OrdinalIgnoreCase) ||
@@ -241,4 +256,57 @@ internal static class CloudBackupDomains
 
     private static bool IsCustomWidgetDataPath(string normalizedPath) =>
         TryGetCustomWidgetId(normalizedPath) is not null;
+
+    internal static bool IsCustomWidgetDefinitionPath(string relativePath)
+    {
+        string normalized = relativePath.Replace('\\', '/');
+        const string prefix = CustomWidgetDataStore.SubdirectoryName + "/";
+        if (!normalized.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        string rest = normalized[prefix.Length..];
+        int slash = rest.IndexOf('/');
+        if (slash <= 0)
+        {
+            return false;
+        }
+
+        string tail = rest[(slash + 1)..];
+        return tail.Equals("manifest.json", StringComparison.OrdinalIgnoreCase) ||
+               tail.Equals(CustomWidgetDataStore.LogicJsFileName, StringComparison.OrdinalIgnoreCase) ||
+               tail.StartsWith(CustomWidgetDataStore.LocalesDirectoryName + "/", StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static bool IsCustomWidgetStablePath(string relativePath)
+    {
+        string normalized = relativePath.Replace('\\', '/');
+        return TryGetCustomWidgetId(normalized) is not null &&
+               !IsCustomWidgetDefinitionPath(normalized);
+    }
+
+    internal static bool IsCustomWidgetInternalPath(string relativePath)
+    {
+        string normalized = relativePath.Replace('\\', '/');
+        const string prefix = CustomWidgetDataStore.SubdirectoryName + "/";
+        if (!normalized.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        string rest = normalized[prefix.Length..];
+        int slash = rest.IndexOf('/');
+        if (slash <= 0)
+        {
+            return false;
+        }
+
+        string tail = rest[(slash + 1)..];
+        return tail.Equals(CustomWidgetDataStore.ActiveDefinitionPointerFileName, StringComparison.OrdinalIgnoreCase) ||
+               tail.Equals(CustomWidgetDataStore.PreviousDefinitionPointerFileName, StringComparison.OrdinalIgnoreCase) ||
+               tail.Equals(CustomWidgetDataStore.DefinitionClearMarkerFileName, StringComparison.OrdinalIgnoreCase) ||
+               tail.Equals(".definition.lock", StringComparison.OrdinalIgnoreCase) ||
+               tail.StartsWith(CustomWidgetDataStore.DefinitionsDirectoryName + "/", StringComparison.OrdinalIgnoreCase);
+    }
 }

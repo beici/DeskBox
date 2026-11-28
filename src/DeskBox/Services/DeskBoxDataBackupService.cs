@@ -563,12 +563,88 @@ public sealed partial class DeskBoxDataBackupService
                 continue;
             }
 
+            // Definition files are exported from one immutable active
+            // snapshot below. Copying the live legacy files here would allow
+            // manifest, logic.js, and locales to come from different
+            // generations while the pointer/definitions store is omitted.
+            if (scope.HasFlag(CloudBackupDomain.CustomWidgets) &&
+                CloudBackupDomains.IsCustomWidgetDefinitionPath(relativePath))
+            {
+                continue;
+            }
+
             App.MarkStartupProgress();
             string destinationPath = Path.Combine(
                 snapshotDataDirectory,
                 relativePath.Replace('/', Path.DirectorySeparatorChar));
             Directory.CreateDirectory(Path.GetDirectoryName(destinationPath)!);
             await CopyStableSnapshotFileAsync(sourcePath, destinationPath, cancellationToken);
+        }
+
+        if (scope.HasFlag(CloudBackupDomain.CustomWidgets))
+        {
+            await MaterializeActiveCustomWidgetDefinitionsAsync(
+                snapshotDataDirectory,
+                cancellationToken,
+                liveCustomIds);
+        }
+    }
+
+    private async Task MaterializeActiveCustomWidgetDefinitionsAsync(
+        string snapshotDataDirectory,
+        CancellationToken cancellationToken,
+        IReadOnlySet<string>? allowedWidgetIds = null)
+    {
+        string liveWidgetsDirectory = Path.Combine(DataDirectory, CustomWidgetDataStore.SubdirectoryName);
+        if (!Directory.Exists(liveWidgetsDirectory))
+        {
+            return;
+        }
+
+        foreach (string liveWidgetDirectory in Directory
+                     .EnumerateDirectories(liveWidgetsDirectory)
+                     .OrderBy(path => path, StringComparer.OrdinalIgnoreCase))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            string widgetId = Path.GetFileName(liveWidgetDirectory);
+            if (widgetId.Equals("_studio-draft", StringComparison.OrdinalIgnoreCase) ||
+                widgetId.StartsWith("__studio_template_", StringComparison.OrdinalIgnoreCase) ||
+                (allowedWidgetIds is not null && !allowedWidgetIds.Contains(widgetId)))
+            {
+                continue;
+            }
+
+            CustomWidgetDefinitionSnapshot? snapshot =
+                await new CustomWidgetDataStore(widgetId, DataDirectory, createDirectory: false)
+                    .ReadDefinitionSnapshotAsync()
+                    .ConfigureAwait(false);
+            if (snapshot is null)
+            {
+                continue;
+            }
+
+            string destinationWidgetDirectory = Path.Combine(
+                snapshotDataDirectory,
+                CustomWidgetDataStore.SubdirectoryName,
+                widgetId);
+            Directory.CreateDirectory(destinationWidgetDirectory);
+            await File.WriteAllTextAsync(
+                Path.Combine(destinationWidgetDirectory, CustomWidgetDataStore.ManifestFileName),
+                snapshot.ManifestJson,
+                cancellationToken);
+
+            string logicPath = Path.Combine(destinationWidgetDirectory, CustomWidgetDataStore.LogicJsFileName);
+            if (snapshot.LogicJs is null)
+            {
+                TryDeleteFile(logicPath);
+            }
+            else
+            {
+                await File.WriteAllTextAsync(logicPath, snapshot.LogicJs, cancellationToken);
+            }
+
+            snapshot.Locales.WriteToDirectoryAtomically(
+                Path.Combine(destinationWidgetDirectory, CustomWidgetDataStore.LocalesDirectoryName));
         }
     }
 
@@ -1658,6 +1734,30 @@ public sealed partial class DeskBoxDataBackupService
                     continue;
                 }
 
+                // Validate the staging root before any replace path can
+                // interpret a missing subtree as an intentionally empty
+                // snapshot. In particular, Custom Widgets would otherwise
+                // clear every live definition when the marker outlives its
+                // staging payload. An existing root with an absent domain is
+                // still a valid empty snapshot and retains replace semantics.
+                if (!Directory.Exists(stagedDataDirectory))
+                {
+                    throw new InvalidDataException(
+                        "The staged restore payload is missing; the live data was left untouched.");
+                }
+
+                if (domain == CloudBackupDomain.CustomWidgets)
+                {
+                    // A custom definition is one immutable bundle. Applying
+                    // manifest, logic.js, and locales through the generic
+                    // per-file loop would recreate the torn-generation
+                    // failure the versioned store is designed to prevent.
+                    await ApplyCustomWidgetsReplaceAsync(
+                        stagedDataDirectory,
+                        cancellationToken);
+                    continue;
+                }
+
                 // Snapshot-faithful domain replace: live domain files absent
                 // from the staged snapshot are deleted, then staged files
                 // are copied in. Non-domain paths are never enumerated.
@@ -1688,24 +1788,13 @@ public sealed partial class DeskBoxDataBackupService
                 // used to take the live store with it and then report
                 // success, because the copy phase silently skipped the
                 // missing directory.
-                string[] stagedFiles = Directory.Exists(stagedDataDirectory)
-                    ? Directory
-                        .EnumerateFiles(stagedDataDirectory, "*", SearchOption.AllDirectories)
-                        .Where(stagedFile => CloudBackupDomains.IsInDomain(
-                            domain,
-                            Path.GetRelativePath(stagedDataDirectory, stagedFile)
-                                .Replace(Path.DirectorySeparatorChar, '/')))
-                        .ToArray()
-                    : [];
-                if (!Directory.Exists(stagedDataDirectory))
-                {
-                    // The marker outlived its staging payload: nothing can be
-                    // restored, so fail loudly (the retry/abandon budget
-                    // handles the marker) instead of reporting a restore that
-                    // silently removed the live domain files.
-                    throw new InvalidDataException(
-                        "The staged restore payload is missing; the live data was left untouched.");
-                }
+                string[] stagedFiles = Directory
+                    .EnumerateFiles(stagedDataDirectory, "*", SearchOption.AllDirectories)
+                    .Where(stagedFile => CloudBackupDomains.IsInDomain(
+                        domain,
+                        Path.GetRelativePath(stagedDataDirectory, stagedFile)
+                            .Replace(Path.DirectorySeparatorChar, '/')))
+                    .ToArray();
 
                 if (stagedFiles.Length == 0)
                 {
@@ -1994,12 +2083,127 @@ public sealed partial class DeskBoxDataBackupService
     }
 
     /// <summary>
-    /// Merge-mode apply for the todo domain: every staged
-    /// widgets/&lt;id&gt;/todo.json folds its items into the live store at the
-    /// same path — remapped targets merge onto live widgets, unmapped
-    /// source ids still land on disk under their own id. Nothing is ever
-    /// deleted: live stores the snapshot does not carry keep their data.
+    /// Snapshot-faithful replace for Custom Widgets. Definitions are published
+    /// as complete generations; stable stores remain in the portable root
+    /// shape and attachments are intentionally preserved.
     /// </summary>
+    private async Task ApplyCustomWidgetsReplaceAsync(
+        string stagedDataDirectory,
+        CancellationToken cancellationToken)
+    {
+        string stagedWidgetsDirectory = Path.Combine(
+            stagedDataDirectory,
+            CustomWidgetDataStore.SubdirectoryName);
+        string liveWidgetsDirectory = Path.Combine(
+            DataDirectory,
+            CustomWidgetDataStore.SubdirectoryName);
+        var stagedIds = new HashSet<string>(StringComparer.Ordinal);
+        if (Directory.Exists(stagedWidgetsDirectory))
+        {
+            foreach (string directory in Directory.EnumerateDirectories(stagedWidgetsDirectory))
+            {
+                string widgetId = Path.GetFileName(directory);
+                if (!widgetId.Equals("_studio-draft", StringComparison.OrdinalIgnoreCase) &&
+                    !widgetId.StartsWith("__studio_template_", StringComparison.OrdinalIgnoreCase))
+                {
+                    stagedIds.Add(widgetId);
+                }
+            }
+        }
+
+        var liveIds = new HashSet<string>(stagedIds, StringComparer.Ordinal);
+        if (Directory.Exists(liveWidgetsDirectory))
+        {
+            foreach (string directory in Directory.EnumerateDirectories(liveWidgetsDirectory))
+            {
+                string widgetId = Path.GetFileName(directory);
+                if (!widgetId.Equals("_studio-draft", StringComparison.OrdinalIgnoreCase) &&
+                    !widgetId.StartsWith("__studio_template_", StringComparison.OrdinalIgnoreCase))
+                {
+                    liveIds.Add(widgetId);
+                }
+            }
+        }
+
+        var trustStore = new CustomWidgetTrustStore(DataDirectory);
+        foreach (string widgetId in liveIds.OrderBy(id => id, StringComparer.Ordinal))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            string stagedWidgetDirectory = Path.Combine(stagedWidgetsDirectory, widgetId);
+            string liveWidgetDirectory = Path.Combine(liveWidgetsDirectory, widgetId);
+            var liveStore = new CustomWidgetDataStore(widgetId, DataDirectory, createDirectory: true);
+            CustomWidgetDefinitionSnapshot? previous =
+                await liveStore.ReadDefinitionSnapshotAsync().ConfigureAwait(false);
+
+            CustomWidgetDefinitionSnapshot? published = null;
+            string stagedManifestPath = Path.Combine(
+                stagedWidgetDirectory,
+                CustomWidgetDataStore.ManifestFileName);
+            if (File.Exists(stagedManifestPath))
+            {
+                string manifest = await File.ReadAllTextAsync(stagedManifestPath, cancellationToken);
+                string? logic = await ReadCustomWidgetSurfaceFileAsync(
+                    Path.Combine(stagedWidgetDirectory, CustomWidgetDataStore.LogicJsFileName),
+                    cancellationToken);
+                CustomWidgetLocaleCatalog locales = CustomWidgetLocaleCatalog.LoadFromDirectory(
+                    Path.Combine(stagedWidgetDirectory, CustomWidgetDataStore.LocalesDirectoryName));
+                published = await liveStore.PublishDefinitionBundleAsync(
+                    manifest,
+                    logic,
+                    locales,
+                    origin: this).ConfigureAwait(false);
+            }
+            else
+            {
+                await liveStore.ClearDefinitionAsync(origin: this).ConfigureAwait(false);
+            }
+
+            if (published is not null || previous is not null)
+            {
+                RecordRestoredCustomWidgetSurface(
+                    trustStore,
+                    widgetId,
+                    published?.ManifestJson,
+                    published?.LogicJs,
+                    previous?.ManifestJson,
+                    previous?.LogicJs);
+            }
+            await ReplaceCustomWidgetStableFilesAsync(
+                stagedWidgetDirectory,
+                liveWidgetDirectory,
+                cancellationToken);
+        }
+    }
+
+    private static async Task ReplaceCustomWidgetStableFilesAsync(
+        string stagedWidgetDirectory,
+        string liveWidgetDirectory,
+        CancellationToken cancellationToken)
+    {
+        string[] stableFileNames =
+        [
+            "store.json",
+            CustomWidgetStudioSessionStore.BriefFileName,
+            CustomWidgetStudioSessionStore.RevisionsFileName
+        ];
+        foreach (string fileName in stableFileNames)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            string stagedPath = Path.Combine(stagedWidgetDirectory, fileName);
+            string livePath = Path.Combine(liveWidgetDirectory, fileName);
+            if (!File.Exists(stagedPath))
+            {
+                TryDeleteFile(livePath);
+                continue;
+            }
+
+            Directory.CreateDirectory(liveWidgetDirectory);
+            string temporaryPath = livePath + ".restore.tmp";
+            File.Copy(stagedPath, temporaryPath, overwrite: true);
+            File.Move(temporaryPath, livePath, overwrite: true);
+        }
+    }
+
     private async Task MergeStagedTodoStoresAsync(
         string stagedDataDirectory,
         CancellationToken cancellationToken)
@@ -2189,67 +2393,32 @@ public sealed partial class DeskBoxDataBackupService
 
             string liveWidgetDir = Path.Combine(liveWidgetsDirectory, widgetId);
             string stagedManifestPath = Path.Combine(stagedWidgetDir, "manifest.json");
-            string liveManifestPath = Path.Combine(liveWidgetDir, "manifest.json");
             string stagedLogicPath = Path.Combine(stagedWidgetDir, "logic.js");
-            string liveLogicPath = Path.Combine(liveWidgetDir, "logic.js");
             string? stagedManifestJson = await ReadCustomWidgetSurfaceFileAsync(stagedManifestPath, cancellationToken);
-            string? liveManifestJson = await ReadCustomWidgetSurfaceFileAsync(liveManifestPath, cancellationToken);
             string? stagedLogic = await ReadCustomWidgetSurfaceFileAsync(stagedLogicPath, cancellationToken);
-            string? liveLogic = await ReadCustomWidgetSurfaceFileAsync(liveLogicPath, cancellationToken);
+            var definitionStore = new CustomWidgetDataStore(widgetId, DataDirectory, createDirectory: true);
+            CustomWidgetDefinitionSnapshot? liveSnapshot =
+                await definitionStore.ReadDefinitionSnapshotAsync().ConfigureAwait(false);
+            string? liveManifestJson = liveSnapshot?.ManifestJson;
             bool stagedManifestWon = stagedManifestJson is not null &&
                 (liveManifestJson is null || ShouldRemoteCustomManifestWin(stagedManifestJson, liveManifestJson));
-            bool copyStagedLogic = stagedLogic is not null && (stagedManifestWon || liveLogic is null);
-            string? finalManifest = stagedManifestWon ? stagedManifestJson : liveManifestJson;
-            string? finalLogic = copyStagedLogic ? stagedLogic : stagedManifestWon ? null : liveLogic;
-
-            RecordRestoredCustomWidgetSurface(
-                trustStore, widgetId, finalManifest, finalLogic, liveManifestJson, liveLogic);
-
+            CustomWidgetDefinitionSnapshot? published = null;
             if (stagedManifestWon)
             {
-                CustomWidgetStorageFileOps.ReplaceTextFileAtomically(liveManifestPath, stagedManifestJson!);
-            }
-
-            if (copyStagedLogic)
-            {
-                CustomWidgetStorageFileOps.ReplaceTextFileAtomically(liveLogicPath, stagedLogic!);
-            }
-            else if (stagedManifestWon && liveLogic is not null)
-            {
-                CustomWidgetStorageFileOps.DeleteFileIfExists(liveLogicPath);
-            }
-
-            string stagedLocalesDir = Path.Combine(stagedWidgetDir, CustomWidgetDataStore.LocalesDirectoryName);
-            string liveLocalesDir = Path.Combine(liveWidgetDir, CustomWidgetDataStore.LocalesDirectoryName);
-            if (Directory.Exists(stagedLocalesDir))
-            {
-                Directory.CreateDirectory(liveLocalesDir);
-                var stagedLocaleNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                foreach (string stagedLocaleFile in Directory.EnumerateFiles(stagedLocalesDir, "*.json", SearchOption.TopDirectoryOnly))
-                {
-                    string localeFileName = Path.GetFileName(stagedLocaleFile);
-                    stagedLocaleNames.Add(localeFileName);
-                    string liveLocalePath = Path.Combine(liveLocalesDir, localeFileName);
-                    if (stagedManifestWon || !File.Exists(liveLocalePath))
-                    {
-                        CustomWidgetStorageFileOps.CopyFileOverwrite(stagedLocaleFile, liveLocalePath);
-                    }
-                }
-
-                if (stagedManifestWon)
-                {
-                    foreach (string liveLocaleFile in Directory.EnumerateFiles(liveLocalesDir, "*.json", SearchOption.TopDirectoryOnly).ToArray())
-                    {
-                        if (!stagedLocaleNames.Contains(Path.GetFileName(liveLocaleFile)))
-                        {
-                            CustomWidgetStorageFileOps.DeleteFileIfExists(liveLocaleFile);
-                        }
-                    }
-                }
-            }
-            else if (stagedManifestWon && Directory.Exists(liveLocalesDir))
-            {
-                TryDeleteDirectory(liveLocalesDir);
+                CustomWidgetLocaleCatalog stagedLocales = CustomWidgetLocaleCatalog.LoadFromDirectory(
+                    Path.Combine(stagedWidgetDir, CustomWidgetDataStore.LocalesDirectoryName));
+                published = await definitionStore.PublishDefinitionBundleAsync(
+                    stagedManifestJson!,
+                    stagedLogic,
+                    stagedLocales,
+                    origin: this).ConfigureAwait(false);
+                RecordRestoredCustomWidgetSurface(
+                    trustStore,
+                    widgetId,
+                    published.ManifestJson,
+                    published.LogicJs,
+                    liveSnapshot?.ManifestJson,
+                    liveSnapshot?.LogicJs);
             }
 
             string stagedBriefPath = Path.Combine(stagedWidgetDir, CustomWidgetStudioSessionStore.BriefFileName);
@@ -2436,9 +2605,10 @@ public sealed partial class DeskBoxDataBackupService
                 continue;
             }
 
-            string liveManifestPath = Path.Combine(DataDirectory, CustomWidgetDataStore.SubdirectoryName, widgetId, "manifest.json");
-            string liveStorePath = Path.Combine(DataDirectory, CustomWidgetDataStore.SubdirectoryName, widgetId, "store.json");
-            if (File.Exists(liveManifestPath) || File.Exists(liveStorePath))
+            var liveStore = new CustomWidgetDataStore(widgetId, DataDirectory, createDirectory: false);
+            CustomWidgetDefinitionSnapshot? liveDefinition =
+                await liveStore.ReadDefinitionSnapshotAsync().ConfigureAwait(false);
+            if (liveDefinition is not null || File.Exists(liveStore.StorePath))
             {
                 restoredIds.Add(widgetId);
             }
@@ -2475,7 +2645,8 @@ public sealed partial class DeskBoxDataBackupService
                 doc = new WidgetLayoutDocument { Layout = new WidgetLayoutSettingsSlice() };
             }
 
-            bool changed = RegisterRestoredCustomWidgetsInSlice(doc.Layout, restoredIds);
+            bool changed = await RegisterRestoredCustomWidgetsInSliceAsync(
+                doc.Layout, restoredIds).ConfigureAwait(false);
             if (changed)
             {
                 await ResilientJsonStore.SaveAsync(
@@ -2525,7 +2696,8 @@ public sealed partial class DeskBoxDataBackupService
                 continue;
             }
 
-            WidgetConfig config = BuildRestoredCustomWidgetConfig(widgetId, cascadeIndex++);
+            WidgetConfig config = await BuildRestoredCustomWidgetConfigAsync(
+                widgetId, cascadeIndex++).ConfigureAwait(false);
             var tempSlice = new WidgetLayoutSettingsSlice { Widgets = [config] };
             JsonNode? configNode = JsonSerializer.SerializeToNode(
                 tempSlice,
@@ -2552,7 +2724,7 @@ public sealed partial class DeskBoxDataBackupService
         }
     }
 
-    private bool RegisterRestoredCustomWidgetsInSlice(
+    private async Task<bool> RegisterRestoredCustomWidgetsInSliceAsync(
         WidgetLayoutSettingsSlice layout,
         IReadOnlyList<string> restoredIds)
     {
@@ -2575,7 +2747,8 @@ public sealed partial class DeskBoxDataBackupService
 
             if (existingIds.Add(widgetId))
             {
-                layout.Widgets.Add(BuildRestoredCustomWidgetConfig(widgetId, cascadeIndex++));
+                layout.Widgets.Add(await BuildRestoredCustomWidgetConfigAsync(
+                    widgetId, cascadeIndex++).ConfigureAwait(false));
                 changed = true;
             }
         }
@@ -2619,18 +2792,28 @@ public sealed partial class DeskBoxDataBackupService
         {
             cancellationToken.ThrowIfCancellationRequested();
             string widgetId = Path.GetFileName(stagedWidgetDirectory);
-            string targetWidgetDirectory = Path.Combine(
-                targetDataDirectory, CustomWidgetDataStore.SubdirectoryName, widgetId);
-            string? manifest = await ReadCustomWidgetSurfaceFileAsync(
-                Path.Combine(stagedWidgetDirectory, "manifest.json"), cancellationToken);
-            string? logic = await ReadCustomWidgetSurfaceFileAsync(
-                Path.Combine(stagedWidgetDirectory, "logic.js"), cancellationToken);
-            string? previousManifest = resetPermissions ? null : await ReadCustomWidgetSurfaceFileAsync(
-                Path.Combine(targetWidgetDirectory, "manifest.json"), cancellationToken);
-            string? previousLogic = resetPermissions ? null : await ReadCustomWidgetSurfaceFileAsync(
-                Path.Combine(targetWidgetDirectory, "logic.js"), cancellationToken);
+            var stagedStore = new CustomWidgetDataStore(
+                widgetId,
+                stagedDataDirectory,
+                createDirectory: false);
+            CustomWidgetDefinitionSnapshot? stagedSnapshot =
+                await stagedStore.ReadDefinitionSnapshotAsync().ConfigureAwait(false);
+            CustomWidgetDefinitionSnapshot? previousSnapshot = null;
+            if (!resetPermissions)
+            {
+                var targetStore = new CustomWidgetDataStore(
+                    widgetId,
+                    targetDataDirectory,
+                    createDirectory: false);
+                previousSnapshot = await targetStore.ReadDefinitionSnapshotAsync().ConfigureAwait(false);
+            }
             RecordRestoredCustomWidgetSurface(
-                trustStore, widgetId, manifest, logic, previousManifest, previousLogic);
+                trustStore,
+                widgetId,
+                stagedSnapshot?.ManifestJson,
+                stagedSnapshot?.LogicJs,
+                previousSnapshot?.ManifestJson,
+                previousSnapshot?.LogicJs);
         }
     }
 
@@ -2661,15 +2844,19 @@ public sealed partial class DeskBoxDataBackupService
         catch (DirectoryNotFoundException) { return null; }
     }
 
-    private WidgetConfig BuildRestoredCustomWidgetConfig(string widgetId, int cascadeIndex)
+    private async Task<WidgetConfig> BuildRestoredCustomWidgetConfigAsync(
+        string widgetId,
+        int cascadeIndex)
     {
         CustomWidgetManifest? manifest = null;
-        string manifestPath = Path.Combine(DataDirectory, CustomWidgetDataStore.SubdirectoryName, widgetId, "manifest.json");
-        if (File.Exists(manifestPath))
+        var widgetStore = new CustomWidgetDataStore(widgetId, DataDirectory, createDirectory: false);
+        CustomWidgetDefinitionSnapshot? snapshot =
+            await widgetStore.ReadDefinitionSnapshotAsync().ConfigureAwait(false);
+        if (!string.IsNullOrWhiteSpace(snapshot?.ManifestJson))
         {
             try
             {
-                manifest = CustomWidgetManifestParser.Parse(File.ReadAllText(manifestPath)).Manifest;
+                manifest = CustomWidgetManifestParser.Parse(snapshot.ManifestJson).Manifest;
             }
             catch
             {
@@ -2679,7 +2866,7 @@ public sealed partial class DeskBoxDataBackupService
 
         string templateId = !string.IsNullOrWhiteSpace(manifest?.Id) ? manifest!.Id : widgetId;
         string culture = LocalizationService.ResolveAmbientCultureName();
-        var locales = CustomWidgetLocaleCatalog.LoadFromDirectory(Path.Combine(Path.GetDirectoryName(manifestPath)!, CustomWidgetLocaleCatalog.DirectoryName));
+        CustomWidgetLocaleCatalog locales = snapshot?.Locales ?? CustomWidgetLocaleCatalog.Empty;
         bool isBuiltIn = CustomWidgetTemplates.IsKnownBuiltInTemplate(templateId) && !string.Equals(manifest?.Origin, CustomWidgetOriginKinds.Community, StringComparison.OrdinalIgnoreCase);
         if (locales.IsEmpty && isBuiltIn) locales = CustomWidgetTemplates.ResolveEffectiveTemplateBundle(templateId, culture).Locales;
         string? localizedName = (manifest is not null && locales is { IsEmpty: false } ? manifest.WithLocales(locales) : manifest)?.ResolveLocalizedName(culture);
@@ -4531,6 +4718,13 @@ public sealed partial class DeskBoxDataBackupService
             await CopyStableSnapshotFileAsync(sourcePath, destinationPath, cancellationToken);
         }
 
+        // Custom Widget definitions are versioned on disk. The portable
+        // archive intentionally keeps the legacy root shape, populated from
+        // the one active generation rather than copied file-by-file.
+        await MaterializeActiveCustomWidgetDefinitionsAsync(
+            snapshotDataDirectory,
+            cancellationToken);
+
         if (string.Equals(backupKind, "manual", StringComparison.OrdinalIgnoreCase) && includeClipboard)
         {
             await Backup.PortableBackupProcessor.MaterializePortableClipboardSnapshotAsync(snapshotDataDirectory, cancellationToken);
@@ -4915,6 +5109,19 @@ public sealed partial class DeskBoxDataBackupService
         }
 
         if (!includeClipboard && relativePath.StartsWith("clipboard/", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+        if (CloudBackupDomains.IsCustomWidgetDefinitionPath(relativePath) ||
+            CloudBackupDomains.IsCustomWidgetInternalPath(relativePath))
+        {
+            return false;
+        }
+        // Settings/layout transaction files are recovery internals. They can
+        // disappear while an archive is being assembled and must never be
+        // restored as user data; recovery should replay only the live pair.
+        if (string.Equals(relativePath, ".settings-layout-transaction.json", StringComparison.OrdinalIgnoreCase) ||
+            relativePath.StartsWith(".settings-layout-transactions/", StringComparison.OrdinalIgnoreCase))
         {
             return false;
         }

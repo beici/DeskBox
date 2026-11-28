@@ -1140,7 +1140,7 @@ public sealed partial class WidgetManager
         }
         else
         {
-            await store.ReadOrCreateManifestJsonAsync(templateId);
+            await store.ReadOrCreateDefinitionSnapshotAsync(templateId).ConfigureAwait(false);
         }
 
         if (initialSecrets is { Count: > 0 })
@@ -1464,7 +1464,11 @@ public sealed partial class WidgetManager
         if (mutation.Permissions is { Count: > 0 })
         {
             CustomWidgetTrustStore.Shared.InvalidateCache();
-            string? diskManifestJson = await CustomWidgetDataStore.ForWidget(widgetId).TryReadExistingManifestJsonAsync();
+            CustomWidgetDefinitionSnapshot? diskDefinition = await CustomWidgetDataStore
+                .ForWidget(widgetId)
+                .ReadDefinitionSnapshotAsync()
+                .ConfigureAwait(false);
+            string? diskManifestJson = diskDefinition?.ManifestJson;
             string? diskOrigin = !string.IsNullOrWhiteSpace(diskManifestJson)
                 ? CustomWidgetManifestParser.Parse(diskManifestJson).Manifest?.Origin
                 : null;

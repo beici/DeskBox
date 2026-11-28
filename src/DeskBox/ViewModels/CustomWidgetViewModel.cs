@@ -773,56 +773,35 @@ public sealed partial class CustomWidgetViewModel : ObservableObject, IDisposabl
             ? tpl
             : CustomWidgetTemplates.SystemPulseTemplateId;
 
-        string rawJson;
-        string? rawLogicJs = null;
-        if (_isPreviewOnly)
+        CustomWidgetDefinitionSnapshot? definition = await _store.ReadOrCreateDefinitionSnapshotAsync(
+            defaultTemplateId,
+            _remoteCatalogService,
+            createIfMissing: !_isPreviewOnly,
+            activeCultureName: ActiveCultureName,
+            lazyRuntimeLocales: true);
+        if (_isDisposed)
         {
-            rawJson = await _store.ReadOrCreateManifestJsonAsync(
-                defaultTemplateId,
-                _remoteCatalogService,
-                createIfMissing: false);
-            if (_isDisposed)
-            {
-                return;
-            }
-            if (!string.IsNullOrWhiteSpace(rawJson))
-            {
-                rawLogicJs = await _store.ReadLogicJsOrNullAsync();
-                if (_isDisposed)
-                {
-                    return;
-                }
-                _loadedLocales = await _store.ReadLazyRuntimeLocalesAsync(ActiveCultureName);
-                if (_isDisposed)
-                {
-                    return;
-                }
-            }
-            else
-            {
-                CustomWidgetTemplateBundle bundle = CustomWidgetTemplates.ResolveEffectiveTemplateBundle(defaultTemplateId, ActiveCultureName);
-                rawJson = bundle.ManifestJson;
-                rawLogicJs = bundle.LogicJs;
-                _loadedLocales = bundle.Locales;
-            }
+            return;
+        }
+
+        string rawJson;
+        string? rawLogicJs;
+        if (definition is not null)
+        {
+            rawJson = definition.ManifestJson;
+            rawLogicJs = definition.LogicJs;
+            _loadedLocales = definition.Locales;
+        }
+        else if (_isPreviewOnly)
+        {
+            CustomWidgetTemplateBundle bundle = CustomWidgetTemplates.ResolveEffectiveTemplateBundle(defaultTemplateId, ActiveCultureName);
+            rawJson = bundle.ManifestJson;
+            rawLogicJs = bundle.LogicJs;
+            _loadedLocales = bundle.Locales;
         }
         else
         {
-            rawJson = await _store.ReadOrCreateManifestJsonAsync(defaultTemplateId, _remoteCatalogService);
-            if (_isDisposed)
-            {
-                return;
-            }
-            rawLogicJs = await _store.ReadLogicJsOrNullAsync();
-            if (_isDisposed)
-            {
-                return;
-            }
-            _loadedLocales = await _store.ReadLazyRuntimeLocalesAsync(ActiveCultureName);
-            if (_isDisposed)
-            {
-                return;
-            }
+            throw new InvalidDataException($"Custom widget definition for '{Config.Id}' could not be loaded.");
         }
         _scriptRuntime.RawLogicJs = rawLogicJs;
         CustomWidgetStorePayload payload = await _store.LoadAsync();
@@ -836,7 +815,7 @@ public sealed partial class CustomWidgetViewModel : ObservableObject, IDisposabl
             return;
         }
         SyncManifestEmojiToTitleIcon(previousManifestIcon: null, isReload: false);
-        StampInitializedWorkspaceTimestamps();
+        StampInitializedWorkspaceTimestamps(definition);
 
         if (!_isPreviewOnly)
         {
@@ -876,24 +855,23 @@ public sealed partial class CustomWidgetViewModel : ObservableObject, IDisposabl
                                        !string.IsNullOrWhiteSpace(tpl)
                 ? tpl
                 : CustomWidgetTemplates.SystemPulseTemplateId;
-            string rawJson = await _store.ReadOrCreateManifestJsonAsync(
+            CustomWidgetDefinitionSnapshot? definition = await _store.ReadOrCreateDefinitionSnapshotAsync(
                 defaultTemplateId,
                 _remoteCatalogService,
-                createIfMissing: false);
-            if (string.IsNullOrWhiteSpace(rawJson) || _isDisposed)
+                createIfMissing: false,
+                activeCultureName: ActiveCultureName,
+                lazyRuntimeLocales: !_isPreviewOnly);
+            if (definition is null || string.IsNullOrWhiteSpace(definition.ManifestJson) || _isDisposed)
             {
                 App.LogVerbose($"[CustomWidget] Reload skipped for {Config.Id}: manifest missing on disk or disposed.");
                 return;
             }
+            string rawJson = definition.ManifestJson;
             string? rawLogicJs = _scriptRuntime.RawLogicJs;
             if (!_isPreviewOnly)
             {
-                rawLogicJs = await _store.ReadLogicJsOrNullAsync();
-                if (_isDisposed)
-                {
-                    return;
-                }
-                _loadedLocales = await _store.ReadLazyRuntimeLocalesAsync(ActiveCultureName);
+                rawLogicJs = definition.LogicJs;
+                _loadedLocales = definition.Locales;
                 if (_isDisposed)
                 {
                     return;
@@ -946,7 +924,7 @@ public sealed partial class CustomWidgetViewModel : ObservableObject, IDisposabl
 
             _capabilityHost.FileText.ClearFetchTimestamps();
             _capabilityHost.Command.ClearFetchTimestamps();
-            StampInitializedWorkspaceTimestamps();
+            StampInitializedWorkspaceTimestamps(definition);
             UpdateSourceSubscriptions();
             if (ManifestUsesFileTextSources() && !_isDisposed)
             {
@@ -1536,7 +1514,9 @@ public sealed partial class CustomWidgetViewModel : ObservableObject, IDisposabl
                 defaultTrustedIfNew: wasTrusted);
             _capabilityHost.FileText.ClearFetchTimestamps();
             _capabilityHost.Command.ClearFetchTimestamps();
-            StampInitializedWorkspaceTimestamps();
+            CustomWidgetDefinitionSnapshot? definition =
+                await _store.ReadDefinitionSnapshotAsync(ActiveCultureName, lazyRuntimeLocales: true).ConfigureAwait(false);
+            StampInitializedWorkspaceTimestamps(definition);
             UpdateSourceSubscriptions();
             if (ManifestUsesNetworkSources() && IsPermissionAllowed(CustomWidgetPermissionKind.PublicNetwork, isReadOnlyPublicGet: true))
             {
@@ -2062,26 +2042,9 @@ public sealed partial class CustomWidgetViewModel : ObservableObject, IDisposabl
         await _store.SaveAsync(payload, origin: this).ConfigureAwait(false);
     }
 
-    private void StampInitializedWorkspaceTimestamps()
+    private void StampInitializedWorkspaceTimestamps(CustomWidgetDefinitionSnapshot? definition)
     {
-        long maxTicks = 0;
-        static long ReadTicks(string path) => File.Exists(path) ? File.GetLastWriteTimeUtc(path).Ticks : 0;
-        maxTicks = Math.Max(maxTicks, ReadTicks(_store.ManifestPath));
-        maxTicks = Math.Max(maxTicks, ReadTicks(_store.LogicJsPath));
-        if (Directory.Exists(_store.LocalesDirectoryPath))
-        {
-            try
-            {
-                foreach (string file in Directory.EnumerateFiles(_store.LocalesDirectoryPath, "*.json"))
-                {
-                    maxTicks = Math.Max(maxTicks, ReadTicks(file));
-                }
-            }
-            catch
-            {
-            }
-        }
-
+        long maxTicks = definition?.ModifiedAt.UtcDateTime.Ticks ?? 0;
         if (maxTicks <= 0)
         {
             maxTicks = DateTime.UtcNow.Ticks;

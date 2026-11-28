@@ -1486,22 +1486,26 @@ public static partial class DeskBoxAgentCliEntry
         {
             foreach (string dir in Directory.GetDirectories(root))
             {
-                string manifestPath = Path.Combine(dir, "manifest.json");
-                if (!File.Exists(manifestPath))
+                string folderName = Path.GetFileName(dir);
+                CustomWidgetDataStore store = new(folderName, createDirectory: false);
+                CustomWidgetDefinitionSnapshot? definition =
+                    await store.ReadDefinitionSnapshotAsync().ConfigureAwait(false);
+                if (definition is null)
                 {
                     continue;
                 }
 
-                string folderName = Path.GetFileName(dir);
                 CustomWidgetManifest? m = null;
                 try
                 {
-                    string raw = await File.ReadAllTextAsync(manifestPath, Encoding.UTF8);
-                    m = CustomWidgetManifestParser.Parse(raw).Manifest;
+                    m = CustomWidgetManifestParser.Parse(definition.ManifestJson).Manifest;
                 }
                 catch
                 {
                 }
+                string manifestPath = Path.Combine(
+                    definition.DefinitionDirectory,
+                    CustomWidgetDataStore.ManifestFileName);
                 items.Add((folderName, m, dir, manifestPath));
             }
         }
@@ -1540,18 +1544,19 @@ public static partial class DeskBoxAgentCliEntry
 
         foreach (string dir in Directory.GetDirectories(root))
         {
-            string manifestPath = Path.Combine(dir, "manifest.json");
-            if (!File.Exists(manifestPath))
+            string folderName = Path.GetFileName(dir);
+            CustomWidgetDataStore store = new(folderName, createDirectory: false);
+            CustomWidgetDefinitionSnapshot? definition =
+                await store.ReadDefinitionSnapshotAsync().ConfigureAwait(false);
+            if (definition is null)
             {
                 continue;
             }
 
-            string folderName = Path.GetFileName(dir);
-            string rawJson;
+            string rawJson = definition.ManifestJson;
             CustomWidgetManifest? m;
             try
             {
-                rawJson = await File.ReadAllTextAsync(manifestPath, Encoding.UTF8);
                 m = CustomWidgetManifestParser.Parse(rawJson).Manifest;
             }
             catch
@@ -1565,14 +1570,17 @@ public static partial class DeskBoxAgentCliEntry
                 continue;
             }
 
-            string logicPath = Path.Combine(dir, CustomWidgetDataStore.LogicJsFileName);
-            string? logicJs = null;
-            if (File.Exists(logicPath))
-            {
-                try { logicJs = await File.ReadAllTextAsync(logicPath, Encoding.UTF8); } catch { }
-            }
-            string localesDir = Path.Combine(dir, CustomWidgetDataStore.LocalesDirectoryName);
-            CustomWidgetLocaleCatalog? offlineLocales = CustomWidgetLocaleCatalog.LoadFromDirectory(localesDir);
+            string manifestPath = Path.Combine(
+                definition.DefinitionDirectory,
+                CustomWidgetDataStore.ManifestFileName);
+            string logicPath = Path.Combine(
+                definition.DefinitionDirectory,
+                CustomWidgetDataStore.LogicScriptFileName);
+            string? logicJs = definition.LogicJs;
+            string localesDir = Path.Combine(
+                definition.DefinitionDirectory,
+                CustomWidgetDataStore.LocalesDirectoryName);
+            CustomWidgetLocaleCatalog? offlineLocales = definition.Locales;
 
             var buffer = new ArrayBufferWriter<byte>(1024);
             using (var w = new Utf8JsonWriter(buffer, new JsonWriterOptions { Indented = true, Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping }))
@@ -1587,7 +1595,7 @@ public static partial class DeskBoxAgentCliEntry
                     dir,
                     manifestPath,
                     rawJson,
-                    logicPath: null,
+                    logicPath,
                     logicJs,
                     localesDir,
                     offlineLocales,

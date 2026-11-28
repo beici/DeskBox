@@ -1280,7 +1280,8 @@ public sealed partial class CustomWidgetSettingsSection : UserControl
     {
         if (string.IsNullOrEmpty(fileName) ||
             (!fileName.Equals("store.json", StringComparison.OrdinalIgnoreCase) &&
-             !fileName.Equals("manifest.json", StringComparison.OrdinalIgnoreCase)))
+             !fileName.Equals(CustomWidgetDataStore.ManifestFileName, StringComparison.OrdinalIgnoreCase) &&
+             !fileName.Equals(CustomWidgetDataStore.ActiveDefinitionPointerFileName, StringComparison.OrdinalIgnoreCase)))
         {
             return;
         }
@@ -1333,7 +1334,8 @@ public sealed partial class CustomWidgetSettingsSection : UserControl
 
                 try
                 {
-                    if (fileName.Equals("manifest.json", StringComparison.OrdinalIgnoreCase))
+                    if (fileName.Equals(CustomWidgetDataStore.ManifestFileName, StringComparison.OrdinalIgnoreCase) ||
+                        fileName.Equals(CustomWidgetDataStore.ActiveDefinitionPointerFileName, StringComparison.OrdinalIgnoreCase))
                     {
                         await RefreshStudioAsync();
                         return;
@@ -1990,14 +1992,10 @@ public sealed partial class CustomWidgetSettingsSection : UserControl
             string trimmedEmoji = newEmoji.Trim();
             Interlocked.Exchange(ref _lastLocalDetailWriteTick, Environment.TickCount64);
             CustomWidgetDataStore store = CustomWidgetDataStore.ForWidget(widgetId);
-            string rawJson = await store.ReadOrCreateManifestJsonAsync(createIfMissing: false);
-            if (string.IsNullOrWhiteSpace(rawJson))
-            {
-                return;
-            }
-
-            string updatedJson = CustomWidgetTemplates.WithUpdatedIconJson(rawJson, trimmedEmoji);
-            await store.WriteManifestJsonAsync(updatedJson, origin: this);
+            CustomWidgetDefinitionSnapshot published = await store.MutateManifestJsonAsync(
+                manifestJson => CustomWidgetTemplates.WithUpdatedIconJson(manifestJson, trimmedEmoji),
+                origin: this);
+            string updatedJson = published.ManifestJson;
             await EmojiPickerFlyoutHelper.SyncHostWidgetManifestIconAsync(widgetId, updatedJson);
             if (_widgetActions is { IsHostAvailable: true })
             {
@@ -2038,13 +2036,14 @@ public sealed partial class CustomWidgetSettingsSection : UserControl
                 savedValues = new Dictionary<string, string>(payload.Settings, StringComparer.Ordinal);
             }
 
-            if (File.Exists(store.ManifestPath))
+            CustomWidgetDefinitionSnapshot? definition =
+                await store.ReadDefinitionSnapshotAsync(Localization.CurrentCultureName);
+            if (definition is not null)
             {
-                string raw = await File.ReadAllTextAsync(store.ManifestPath);
-                CustomWidgetParseResult parsed = CustomWidgetManifestParser.Parse(raw);
+                CustomWidgetParseResult parsed = CustomWidgetManifestParser.Parse(definition.ManifestJson);
                 if (parsed.Manifest is { } manifest)
                 {
-                    CustomWidgetLocaleCatalog locales = store.ReadLocaleCatalog();
+                    CustomWidgetLocaleCatalog locales = definition.Locales;
                     if (!locales.HasAnyLocale &&
                         CustomWidgetTemplates.TryNormalizeKnownTemplateId(manifest.Id) is { } knownTplId &&
                         CustomWidgetTemplates.GetTemplateBundle(knownTplId).Locales is { HasAnyLocale: true } tplLocales)
@@ -2086,9 +2085,7 @@ public sealed partial class CustomWidgetSettingsSection : UserControl
 
                     bool usesAi = manifest.Capabilities.Any(static c =>
                         string.Equals(c, "ai.run", StringComparison.OrdinalIgnoreCase));
-                    string? logicJs = File.Exists(store.LogicJsPath)
-                        ? await File.ReadAllTextAsync(store.LogicJsPath)
-                        : null;
+                    string? logicJs = definition.LogicJs;
 
                     return new InstanceCardMetadata(
                         glyph,

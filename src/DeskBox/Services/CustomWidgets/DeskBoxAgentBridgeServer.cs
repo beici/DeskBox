@@ -865,23 +865,27 @@ public sealed class DeskBoxAgentBridgeServer : IAsyncDisposable
         foreach (GlanceWidgetInstanceInfo inst in instances)
         {
             CustomWidgetDataStore store = CustomWidgetDataStore.ForWidget(inst.Id);
+            CustomWidgetDefinitionSnapshot? definition =
+                await store.ReadDefinitionSnapshotAsync(manager.ActiveCultureName).ConfigureAwait(false);
             CustomWidgetManifest? parsedManifest = null;
-            if (File.Exists(store.ManifestFilePath))
+            if (definition is not null)
             {
                 try
                 {
-                    string raw = await File.ReadAllTextAsync(store.ManifestFilePath, Encoding.UTF8);
-                    parsedManifest = CustomWidgetManifestParser.Parse(raw).Manifest;
-                    if (parsedManifest is not null && await store.ReadLocaleCatalogAsync() is { HasAnyLocale: true } locales)
+                    parsedManifest = CustomWidgetManifestParser.Parse(definition.ManifestJson).Manifest;
+                    if (parsedManifest is not null && definition.Locales.HasAnyLocale)
                     {
-                        parsedManifest = parsedManifest.WithLocales(locales);
+                        parsedManifest = parsedManifest.WithLocales(definition.Locales);
                     }
                 }
                 catch
                 {
                 }
             }
-            items.Add((inst, parsedManifest, store.WidgetDirectory, store.ManifestFilePath));
+            string manifestPath = definition is not null
+                ? Path.Combine(definition.DefinitionDirectory, CustomWidgetDataStore.ManifestFileName)
+                : Path.Combine(store.WidgetDirectory, CustomWidgetDataStore.ManifestFileName);
+            items.Add((inst, parsedManifest, store.WidgetDirectory, manifestPath));
         }
 
         return BuildSuccessJson(writer =>
@@ -924,12 +928,19 @@ public sealed class DeskBoxAgentBridgeServer : IAsyncDisposable
         }
 
         CustomWidgetDataStore store = CustomWidgetDataStore.ForWidget(config.Id);
-        string manifestJson = await store.ReadOrCreateManifestJsonAsync();
+        CustomWidgetDefinitionSnapshot definition =
+            await store.ReadOrCreateDefinitionSnapshotAsync(activeCultureName: manager.ActiveCultureName)
+                .ConfigureAwait(false)
+            ?? throw new InvalidOperationException($"Custom widget '{config.Id}' has no definition.");
+        string manifestJson = definition.ManifestJson;
         CustomWidgetManifest? parsedManifest = CustomWidgetManifestParser.Parse(manifestJson).Manifest;
-        string? logicJs = await store.ReadLogicJsOrNullAsync();
-        CustomWidgetLocaleCatalog? locales = await store.ReadLocaleCatalogAsync();
+        string? logicJs = definition.LogicJs;
+        CustomWidgetLocaleCatalog? locales = definition.Locales.HasAnyLocale ? definition.Locales : null;
         CustomWidgetLiveRuntimeSnapshot? liveSnapshot = await manager.TryGetCustomWidgetLiveSnapshotAsync(config.Id);
         CustomWidgetStorePayload? diskPayload = liveSnapshot is null ? await store.LoadAsync() : null;
+        string manifestPath = Path.Combine(definition.DefinitionDirectory, CustomWidgetDataStore.ManifestFileName);
+        string logicPath = Path.Combine(definition.DefinitionDirectory, CustomWidgetDataStore.LogicScriptFileName);
+        string localesDirectory = Path.Combine(definition.DefinitionDirectory, CustomWidgetDataStore.LocalesDirectoryName);
 
         return BuildSuccessJson(writer =>
         {
@@ -940,11 +951,11 @@ public sealed class DeskBoxAgentBridgeServer : IAsyncDisposable
                 parsedManifest,
                 config.IsVisible && !config.IsDisabled,
                 store.WidgetDirectory,
-                store.ManifestFilePath,
+                manifestPath,
                 manifestJson,
-                store.LogicJsPath,
+                logicPath,
                 logicJs,
-                store.LocalesDirectoryPath,
+                localesDirectory,
                 locales,
                 liveSnapshot,
                 diskPayload,
@@ -1256,12 +1267,11 @@ public sealed class DeskBoxAgentBridgeServer : IAsyncDisposable
         CustomWidgetDataStore? existingStore = existingTarget is not null
             ? CustomWidgetDataStore.ForWidget(existingTarget.Id)
             : null;
-        string? existingDiskManifest = existingStore is not null
-            ? await existingStore.TryReadExistingManifestJsonAsync()
+        CustomWidgetDefinitionSnapshot? existingDefinition = existingStore is not null
+            ? await existingStore.ReadDefinitionSnapshotAsync(activeCulture).ConfigureAwait(false)
             : null;
-        string? existingDiskLogicJs = existingStore is not null
-            ? await existingStore.ReadLogicJsOrNullAsync()
-            : null;
+        string? existingDiskManifest = existingDefinition?.ManifestJson;
+        string? existingDiskLogicJs = existingDefinition?.LogicJs;
         CustomWidgetStorePayload? existingLiveStore = existingStore is not null
             ? await existingStore.LoadAsync()
             : null;
@@ -1315,9 +1325,7 @@ public sealed class DeskBoxAgentBridgeServer : IAsyncDisposable
             : existingDiskLogicJs;
         CustomWidgetLocaleCatalog? validationLocales = updateLocales
             ? locales
-            : (existingStore is not null
-                ? await existingStore.ReadLocaleCatalogAsync()
-                : null);
+            : existingDefinition?.Locales;
 
         CustomWidgetCompilerResult compiled = CustomWidgetCompilerPipeline.Compile(
             effectiveManifestJson,
@@ -1579,6 +1587,9 @@ public sealed class DeskBoxAgentBridgeServer : IAsyncDisposable
         }
 
         CustomWidgetDataStore store = CustomWidgetDataStore.ForWidget(info.Id);
+        CustomWidgetDefinitionSnapshot? committedDefinition = await store
+            .ReadDefinitionSnapshotAsync(activeCulture)
+            .ConfigureAwait(false);
         CustomWidgetAgentStageStore.CompleteCommit(stageId!, info.Id);
 
         return BuildSuccessJson(writer =>
@@ -1589,7 +1600,9 @@ public sealed class DeskBoxAgentBridgeServer : IAsyncDisposable
             writer.WriteBoolean("staged", false);
             writer.WriteBoolean("enabled", info.IsEnabled);
             writer.WriteString("directory", store.WidgetDirectory);
-            writer.WriteString("manifestPath", store.ManifestFilePath);
+            writer.WriteString("manifestPath", committedDefinition is null
+                ? Path.Combine(store.WidgetDirectory, CustomWidgetDataStore.ManifestFileName)
+                : Path.Combine(committedDefinition.DefinitionDirectory, CustomWidgetDataStore.ManifestFileName));
             WriteCompilerWarningsArray(writer, compiled);
         });
     }

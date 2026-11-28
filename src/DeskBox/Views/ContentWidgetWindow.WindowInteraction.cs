@@ -28,7 +28,7 @@ public sealed partial class ContentWidgetWindow
         TimeSpan.FromMilliseconds(450);
     private bool _groupKeyboardTabGestureActive;
     private DateTimeOffset _lastGroupKeyboardSwitchAt;
-    private readonly Dictionary<string, (DateTime LastWriteUtc, bool Accepts)>
+    private readonly Dictionary<string, (string GenerationId, bool Accepts)>
         _customMemberFileDropCache = new(StringComparer.Ordinal);
 
     private static bool IsSelfWidgetDrag(DataPackageView dataView, string targetWidgetId)
@@ -336,22 +336,28 @@ public sealed partial class ContentWidgetWindow
         try
         {
             var store = new CustomWidgetDataStore(memberWidgetId, createDirectory: false);
-            string manifestPath = store.ManifestPath;
-            if (!File.Exists(manifestPath))
+            if (!Directory.Exists(store.WidgetDirectory))
             {
                 return false;
             }
 
-            DateTime writeUtc = File.GetLastWriteTimeUtc(manifestPath);
+            CustomWidgetDefinitionSnapshot? definition = store
+                .ReadDefinitionSnapshotAsync()
+                .GetAwaiter()
+                .GetResult();
+            if (definition is null)
+            {
+                return false;
+            }
+
             if (_customMemberFileDropCache.TryGetValue(memberWidgetId, out var cachedEntry) &&
-                cachedEntry.LastWriteUtc == writeUtc)
+                string.Equals(cachedEntry.GenerationId, definition.GenerationId, StringComparison.Ordinal))
             {
                 return cachedEntry.Accepts;
             }
 
-            string rawJson = File.ReadAllText(manifestPath);
-            bool accepts = ViewModels.CustomWidgetViewModel.DoesManifestJsonAcceptFileDrops(rawJson);
-            _customMemberFileDropCache[memberWidgetId] = (writeUtc, accepts);
+            bool accepts = ViewModels.CustomWidgetViewModel.DoesManifestJsonAcceptFileDrops(definition.ManifestJson);
+            _customMemberFileDropCache[memberWidgetId] = (definition.GenerationId, accepts);
             return accepts;
         }
         catch

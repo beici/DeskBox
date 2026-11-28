@@ -90,13 +90,14 @@ public sealed partial class WidgetManager
             try
             {
                 CustomWidgetDataStore store = CustomWidgetDataStore.ForWidget(w.Id);
-                if (!File.Exists(store.ManifestPath))
+                CustomWidgetDefinitionSnapshot? definition =
+                    store.ReadDefinitionSnapshotAsync().GetAwaiter().GetResult();
+                if (definition is null)
                 {
                     continue;
                 }
 
-                using var fs = new FileStream(store.ManifestPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-                using JsonDocument doc = JsonDocument.Parse(fs);
+                using JsonDocument doc = JsonDocument.Parse(definition.ManifestJson);
                 if (doc.RootElement.ValueKind != JsonValueKind.Object)
                 {
                     continue;
@@ -189,12 +190,14 @@ public sealed partial class WidgetManager
         string? forkedFromId = manifest.ForkedFromId;
         string? forkedFromVersion = manifest.ForkedFromVersion;
         string? createdAtUtc = manifest.CreatedAtUtc;
-        if (File.Exists(store.ManifestPath))
+        CustomWidgetDefinitionSnapshot? previousDefinition =
+            await store.ReadDefinitionSnapshotAsync().ConfigureAwait(false);
+        if (previousDefinition is not null)
         {
             try
             {
-                string prevRaw = await File.ReadAllTextAsync(store.ManifestPath);
-                CustomWidgetParseResult prevParsed = CustomWidgetManifestParser.Parse(prevRaw);
+                CustomWidgetParseResult prevParsed =
+                    CustomWidgetManifestParser.Parse(previousDefinition.ManifestJson);
                 if (prevParsed.Manifest is { } prevManifest)
                 {
                     if (string.IsNullOrWhiteSpace(createdAtUtc) && !string.IsNullOrWhiteSpace(prevManifest.CreatedAtUtc))
@@ -246,21 +249,17 @@ public sealed partial class WidgetManager
                 forkedFromVersion: forkedFromVersion,
                 createdAtUtc: createdAtUtc);
 
-        await store.WriteWorkspaceBundleAsync(
+        CustomWidgetDefinitionSnapshot published = await store.WriteWorkspaceBundleSnapshotAsync(
             stampedJson,
             logicJs: logicJs,
             updateLogicJs: updateLogicJs,
             locales: locales,
-            updateLocales: updateLocales);
+            updateLocales: updateLocales).ConfigureAwait(false);
 
         // Channel-scoped executable-surface fingerprint: Studio saves (Local/Official
         // origin) extend trust silently; Agent/Community overwrites with a changed
         // surface revoke positive privileged overrides.
-        string? effectiveSurfaceLogicJs = updateLogicJs
-            ? logicJs
-            : (File.Exists(store.LogicJsPath)
-                ? await File.ReadAllTextAsync(store.LogicJsPath)
-                : null);
+        string? effectiveSurfaceLogicJs = published.LogicJs;
         bool isExternalOrigin =
             string.Equals(manifest.Origin, CustomWidgetOriginKinds.Agent, StringComparison.OrdinalIgnoreCase) ||
             string.Equals(manifest.Origin, CustomWidgetOriginKinds.Community, StringComparison.OrdinalIgnoreCase);
@@ -276,9 +275,7 @@ public sealed partial class WidgetManager
             await CustomWidgetTemplates.EnsureAgentWorkspacePreparedAsync(store.WidgetDirectory, config.Id);
         }
 
-        CustomWidgetLocaleCatalog? effectiveLocales = updateLocales
-            ? locales
-            : await store.ReadLazyRuntimeLocalesAsync(_localizationService.CurrentCultureName);
+        CustomWidgetLocaleCatalog? effectiveLocales = published.Locales;
         if (effectiveLocales is { HasAnyLocale: true })
         {
             manifest = manifest.WithLocales(effectiveLocales);
@@ -371,13 +368,12 @@ public sealed partial class WidgetManager
         }
 
         CustomWidgetDataStore store = CustomWidgetDataStore.ForWidget(config.Id);
-        string? existingManifestJson = await store.TryReadExistingManifestJsonAsync();
-        if (string.IsNullOrWhiteSpace(existingManifestJson))
+        if (await store.ReadDefinitionSnapshotAsync() is null)
         {
             if (config.Metadata.TryGetValue(CustomWidgetViewModel.TemplateMetadataKey, out string? tpl) &&
                 CustomWidgetTemplates.IsKnownBuiltInTemplate(tpl))
             {
-                existingManifestJson = await store.ReadOrCreateManifestJsonAsync(tpl);
+                await store.ReadOrCreateDefinitionSnapshotAsync(tpl);
             }
             else
             {
@@ -385,20 +381,18 @@ public sealed partial class WidgetManager
             }
         }
 
-        string updatedManifestJson;
+        string? trimmedEmoji = null;
         if (!string.IsNullOrEmpty(emojiIcon))
         {
-            string trimmedEmoji = emojiIcon.Trim();
-            updatedManifestJson = CustomWidgetTemplates.WithUpdatedIconJson(existingManifestJson, trimmedEmoji);
-            WidgetTitleIconCustomization.SetEmojiOverride(config, trimmedEmoji);
-        }
-        else
-        {
-            updatedManifestJson = ClearEmojiIconPropertiesJson(existingManifestJson);
-            WidgetTitleIconCustomization.SetEmojiOverride(config, null);
+            trimmedEmoji = emojiIcon.Trim();
         }
 
-        await store.WriteManifestJsonAsync(updatedManifestJson);
+        await store.MutateManifestJsonAsync(
+            manifestJson => trimmedEmoji is { } emoji
+                ? CustomWidgetTemplates.WithUpdatedIconJson(manifestJson, emoji)
+                : ClearEmojiIconPropertiesJson(manifestJson),
+            origin: this);
+        WidgetTitleIconCustomization.SetEmojiOverride(config, trimmedEmoji);
 
         _settingsService.UpdateWidget(config);
         await _settingsService.SaveAsync();
@@ -546,7 +540,11 @@ public sealed partial class WidgetManager
         bool preserveCommunityOrigin = incomingIsCommunity;
         if (!preserveCommunityOrigin && resolvedExisting is not null)
         {
-            string? diskManifestJson = await CustomWidgetDataStore.ForWidget(resolvedExisting.Id).TryReadExistingManifestJsonAsync();
+            CustomWidgetDefinitionSnapshot? diskDefinition = await CustomWidgetDataStore
+                .ForWidget(resolvedExisting.Id)
+                .ReadDefinitionSnapshotAsync()
+                .ConfigureAwait(false);
+            string? diskManifestJson = diskDefinition?.ManifestJson;
             string? diskOrigin = !string.IsNullOrWhiteSpace(diskManifestJson)
                 ? CustomWidgetManifestParser.Parse(diskManifestJson).Manifest?.Origin
                 : null;
@@ -652,7 +650,8 @@ public sealed partial class WidgetManager
 
         CustomWidgetDataStore store = CustomWidgetDataStore.ForWidget(config.Id);
         CustomWidgetStorePayload payload = await store.LoadAsync();
-        string? rawManifestJson = await store.TryReadExistingManifestJsonAsync();
+        CustomWidgetDefinitionSnapshot? definition = await store.ReadDefinitionSnapshotAsync().ConfigureAwait(false);
+        string? rawManifestJson = definition?.ManifestJson;
         CustomWidgetManifest? diskManifest = !string.IsNullOrWhiteSpace(rawManifestJson)
             ? CustomWidgetManifestParser.Parse(rawManifestJson).Manifest
             : null;
@@ -1140,13 +1139,18 @@ public sealed partial class WidgetManager
         CustomWidgetDataStore? existingStore = existingConfig is not null
             ? CustomWidgetDataStore.ForWidget(existingConfig.Id)
             : null;
+        CustomWidgetDefinitionSnapshot? existingDefinition = existingStore is not null
+            ? await existingStore.ReadDefinitionSnapshotAsync(
+                _localizationService.CurrentCultureName,
+                lazyRuntimeLocales: true).ConfigureAwait(false)
+            : null;
         string? logicJs = stagedBundle.HasLogicJs
             ? stagedBundle.LogicJs
-            : existingStore?.ReadLogicJsOrNull();
+            : existingDefinition?.LogicJs;
 
         CustomWidgetLocaleCatalog? locales = stagedBundle.HasLocales
             ? CustomWidgetLocaleCatalog.ParseCatalogJson(stagedBundle.LocalesJson)
-            : (existingStore is not null && existingStore.ReadLocaleCatalog() is { HasAnyLocale: true } diskCat
+            : (existingDefinition?.Locales is { HasAnyLocale: true } diskCat
                 ? diskCat
                 : null);
 

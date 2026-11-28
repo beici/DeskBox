@@ -244,9 +244,17 @@ public sealed partial class CustomWidgetStudioWindow : Window
         if (_session.IsEditMode)
         {
             _startGallery.ActiveStartGalleryMode = StartGallerySourceMode.MyWidgets;
-            string? existingJson = StudioManifestInspector.TryReadWidgetManifest(_session.TargetWidgetId!, _hostBridge.Log);
-            string? existingLogicJs = StudioManifestInspector.TryReadWidgetLogicJs(_session.TargetWidgetId!, _hostBridge.Log);
-            CustomWidgetLocaleCatalog? existingLocales = StudioManifestInspector.TryReadWidgetLocales(_session.TargetWidgetId!, _hostBridge.Log);
+            CustomWidgetDefinitionSnapshot? existingDefinition =
+                StudioManifestInspector.TryReadWidgetDefinitionSnapshot(_session.TargetWidgetId!, _hostBridge.Log);
+            string? existingJson = existingDefinition?.ManifestJson;
+            string? existingLogicJs = existingDefinition?.LogicJs;
+            if (string.IsNullOrWhiteSpace(existingLogicJs))
+            {
+                existingLogicJs = null;
+            }
+            CustomWidgetLocaleCatalog? existingLocales = existingDefinition?.Locales is { HasAnyLocale: true } locales
+                ? locales
+                : null;
             _session.TargetWidgetName = _hostBridge.GetCustomWidgetInstances()
                 .FirstOrDefault(i => string.Equals(i.Id, _session.TargetWidgetId, StringComparison.Ordinal))?.Name;
             if (_hostBridge.ResolveCustomWidgetConfig(_session.TargetWidgetId!) is { } existingWidgetCfg)
@@ -625,9 +633,17 @@ public sealed partial class CustomWidgetStudioWindow : Window
             _session.TargetWidgetId = existingTarget.Id;
             _session.TargetWidgetName = existingTarget.Name;
             _session.StageChromeMode = WidgetChromeModeNames.GetOverrideMode(existingTarget);
-            string? existingJson = StudioManifestInspector.TryReadWidgetManifest(_session.TargetWidgetId, _hostBridge.Log);
-            string? existingLogicJs = StudioManifestInspector.TryReadWidgetLogicJs(_session.TargetWidgetId, _hostBridge.Log);
-            CustomWidgetLocaleCatalog? existingLocales = StudioManifestInspector.TryReadWidgetLocales(_session.TargetWidgetId, _hostBridge.Log);
+            CustomWidgetDefinitionSnapshot? existingDefinition =
+                StudioManifestInspector.TryReadWidgetDefinitionSnapshot(_session.TargetWidgetId, _hostBridge.Log);
+            string? existingJson = existingDefinition?.ManifestJson;
+            string? existingLogicJs = existingDefinition?.LogicJs;
+            if (string.IsNullOrWhiteSpace(existingLogicJs))
+            {
+                existingLogicJs = null;
+            }
+            CustomWidgetLocaleCatalog? existingLocales = existingDefinition?.Locales is { HasAnyLocale: true } locales
+                ? locales
+                : null;
             if (!string.IsNullOrWhiteSpace(existingJson))
             {
                 CustomWidgetParseResult existingParsed = CustomWidgetManifestParser.Parse(existingJson);
@@ -882,7 +898,9 @@ public sealed partial class CustomWidgetStudioWindow : Window
         bool autoStartGeneration = true)
     {
         string trimmedSourceId = sourceWidgetId.Trim();
-        string? existingJson = StudioManifestInspector.TryReadWidgetManifest(trimmedSourceId, _hostBridge.Log);
+        CustomWidgetDefinitionSnapshot? sourceDefinition =
+            StudioManifestInspector.TryReadWidgetDefinitionSnapshot(trimmedSourceId, _hostBridge.Log);
+        string? existingJson = sourceDefinition?.ManifestJson;
         if (string.IsNullOrWhiteSpace(existingJson))
         {
             Initialize(null, initialIdea, autoStartGeneration);
@@ -895,8 +913,14 @@ public sealed partial class CustomWidgetStudioWindow : Window
             .GetProfile(trimmedSourceId, sourceManifest?.Origin)
             .TrustedLocalAuthoring;
 
-        string? existingLogicJs = StudioManifestInspector.TryReadWidgetLogicJs(trimmedSourceId, _hostBridge.Log);
-        CustomWidgetLocaleCatalog? existingLocales = StudioManifestInspector.TryReadWidgetLocales(trimmedSourceId, _hostBridge.Log);
+        string? existingLogicJs = sourceDefinition?.LogicJs;
+        if (string.IsNullOrWhiteSpace(existingLogicJs))
+        {
+            existingLogicJs = null;
+        }
+        CustomWidgetLocaleCatalog? existingLocales = sourceDefinition?.Locales is { HasAnyLocale: true } locales
+            ? locales
+            : null;
         CustomWidgetForkBundleResult forkBundle = CustomWidgetOnboardingHelper.CreateForkBundle(
             existingJson!,
             existingLogicJs,

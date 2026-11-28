@@ -15,7 +15,7 @@ public static class CustomWidgetChromeCategoryClassifier
     internal const int MaxDiskCacheEntries = 256;
 
     private readonly record struct CachedManifestCategory(
-        long LastWriteUtcTicks,
+        string GenerationId,
         WidgetChromeCategory Category,
         long CachedAtUtcTicks);
 
@@ -94,23 +94,30 @@ public static class CustomWidgetChromeCategoryClassifier
         try
         {
             var store = new CustomWidgetDataStore(widgetId, rootDataDirectory, createDirectory: false);
-            string manifestPath = store.ManifestFilePath;
-            if (!File.Exists(manifestPath))
+            if (!Directory.Exists(store.WidgetDirectory))
             {
                 return WidgetChromeCategory.Interactive;
             }
 
-            long lastWriteTicks = File.GetLastWriteTimeUtc(manifestPath).Ticks;
-            if (DiskCache.TryGetValue(manifestPath, out CachedManifestCategory cached) &&
-                cached.LastWriteUtcTicks == lastWriteTicks)
+            CustomWidgetDefinitionSnapshot? definition = store
+                .ReadDefinitionSnapshotAsync()
+                .GetAwaiter()
+                .GetResult();
+            if (definition is null)
+            {
+                return WidgetChromeCategory.Interactive;
+            }
+
+            string cacheKey = store.WidgetDirectory;
+            if (DiskCache.TryGetValue(cacheKey, out CachedManifestCategory cached) &&
+                string.Equals(cached.GenerationId, definition.GenerationId, StringComparison.Ordinal))
             {
                 return cached.Category;
             }
 
-            string json = File.ReadAllText(manifestPath);
-            CustomWidgetParseResult parsed = CustomWidgetManifestParser.Parse(json);
+            CustomWidgetParseResult parsed = CustomWidgetManifestParser.Parse(definition.ManifestJson);
             WidgetChromeCategory resolved = Classify(parsed.Manifest);
-            RecordBoundedDiskCache(manifestPath, lastWriteTicks, resolved);
+            RecordBoundedDiskCache(cacheKey, definition.GenerationId, resolved);
             return resolved;
         }
         catch
@@ -120,11 +127,11 @@ public static class CustomWidgetChromeCategoryClassifier
     }
 
     private static void RecordBoundedDiskCache(
-        string manifestPath,
-        long lastWriteTicks,
+        string cacheKey,
+        string generationId,
         WidgetChromeCategory category)
     {
-        if (!DiskCache.ContainsKey(manifestPath) && DiskCache.Count >= MaxDiskCacheEntries)
+        if (!DiskCache.ContainsKey(cacheKey) && DiskCache.Count >= MaxDiskCacheEntries)
         {
             string? oldestKey = null;
             long oldestTicks = long.MaxValue;
@@ -143,8 +150,8 @@ public static class CustomWidgetChromeCategoryClassifier
             }
         }
 
-        DiskCache[manifestPath] = new CachedManifestCategory(
-            lastWriteTicks,
+        DiskCache[cacheKey] = new CachedManifestCategory(
+            generationId,
             category,
             DateTimeOffset.UtcNow.UtcTicks);
     }

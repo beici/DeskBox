@@ -248,7 +248,23 @@ internal sealed partial class CustomWidgetStoreJsonContext : JsonSerializerConte
 /// </summary>
 public sealed class CustomWidgetDataStore
 {
-    private sealed record DefinitionPointer(int SchemaVersion, string CurrentGenerationId, string? PreviousGenerationId, string BundleSha256);
+    private sealed record DefinitionPointer(
+        int SchemaVersion,
+        string CurrentGenerationId,
+        string? PreviousGenerationId,
+        string BundleSha256,
+        bool IsCleared = false);
+    private enum DefinitionPointerReadStatus
+    {
+        Missing,
+        Valid,
+        Cleared,
+        Invalid,
+        UnsupportedSchema
+    }
+    private readonly record struct DefinitionPointerReadResult(
+        DefinitionPointerReadStatus Status,
+        DefinitionPointer? Pointer = null);
     private readonly record struct DefinitionPaths(string ManifestPath, string LogicJsPath, string LocalesDirectory);
 
     public const string SubdirectoryName = "custom-widgets";
@@ -256,12 +272,14 @@ public sealed class CustomWidgetDataStore
     public const string LogicScriptFileName = "logic.js";
     public const string ActiveDefinitionPointerFileName = "active-definition.json";
     public const string PreviousDefinitionPointerFileName = "active-definition.previous.json";
+    // Retained only for migration and backup compatibility with older releases.
     public const string DefinitionClearMarkerFileName = "definition-cleared.json";
     public const string DefinitionsDirectoryName = "definitions";
     public const string LogicJsFileName = LogicScriptFileName;
     public const string SidecarLogicFileName = LogicScriptFileName;
     public const string LocalesDirectoryName = CustomWidgetLocaleCatalog.DirectoryName;
     public const int MaxLogicJsBytes = 128 * 1024;
+    public const int MaxManifestBytes = 2 * 1024 * 1024;
     public const int MaxSingleLocaleBytes = CustomWidgetLocaleCatalog.MaxSingleLocaleBytes;
     public const int MaxLocaleCatalogBytes = CustomWidgetLocaleCatalog.MaxTotalCatalogBytes;
 
@@ -434,13 +452,25 @@ public sealed class CustomWidgetDataStore
     public async Task<string> ReadOrCreateManifestJsonAsync(
         string defaultTemplateId = CustomWidgetTemplates.SystemPulseTemplateId,
         CustomWidgetRemoteCatalogService? catalogOverride = null,
-        bool createIfMissing = true)
+        bool createIfMissing = true) =>
+        (await ReadOrCreateDefinitionSnapshotAsync(
+            defaultTemplateId,
+            catalogOverride,
+            createIfMissing).ConfigureAwait(false))?.ManifestJson ?? string.Empty;
+
+    public async Task<CustomWidgetDefinitionSnapshot?> ReadOrCreateDefinitionSnapshotAsync(
+        string defaultTemplateId = CustomWidgetTemplates.SystemPulseTemplateId,
+        CustomWidgetRemoteCatalogService? catalogOverride = null,
+        bool createIfMissing = true,
+        string? activeCultureName = null,
+        bool lazyRuntimeLocales = false)
     {
         await _gate.WaitAsync();
         try
         {
             await using FileStream definitionLock = await AcquireDefinitionLockAsync().ConfigureAwait(false);
-            CustomWidgetDefinitionSnapshot? active = await ReadDefinitionSnapshotNoLockAsync().ConfigureAwait(false);
+            CustomWidgetDefinitionSnapshot? active =
+                await ReadDefinitionSnapshotNoLockAsync(activeCultureName, lazyRuntimeLocales).ConfigureAwait(false);
             if (active is not null)
             {
                 string existing = active.ManifestJson;
@@ -464,6 +494,7 @@ public sealed class CustomWidgetDataStore
                                 trustedLocalAuthoring: false,
                                 preserveTrustedAuthoringOnExternalWrite: true);
                             existing = stampedBuiltIn;
+                            active = committed;
                         }
 
                         CustomWidgetRemoteCatalogService effectiveCatalog =
@@ -493,17 +524,17 @@ public sealed class CustomWidgetDataStore
                                 trustedLocalAuthoring: false,
                                 preserveTrustedAuthoringOnExternalWrite: true);
 
-                            return stampedRemote;
+                            return WithRuntimeLocales(committed, activeCultureName, lazyRuntimeLocales);
                         }
                     }
 
-                    return existing;
+                    return WithRuntimeLocales(active, activeCultureName, lazyRuntimeLocales);
                 }
             }
 
             if (!createIfMissing)
             {
-                return string.Empty;
+                return null;
             }
 
             CustomWidgetTemplateBundle bundle =
@@ -521,13 +552,30 @@ public sealed class CustomWidgetDataStore
                 bundle.ManifestJson,
                 origin: CustomWidgetOriginKinds.Official,
                 isCustomized: false);
-            await CommitDefinitionBundleNoLockAsync(templateJson, bundle.LogicJs, bundle.Locales).ConfigureAwait(false);
-            return templateJson;
+            CustomWidgetDefinitionSnapshot created = await CommitDefinitionBundleNoLockAsync(
+                templateJson, bundle.LogicJs, bundle.Locales).ConfigureAwait(false);
+            return WithRuntimeLocales(created, activeCultureName, lazyRuntimeLocales);
         }
         finally
         {
             _gate.Release();
         }
+    }
+
+    private static CustomWidgetDefinitionSnapshot WithRuntimeLocales(
+        CustomWidgetDefinitionSnapshot snapshot,
+        string? activeCultureName,
+        bool lazyRuntimeLocales)
+    {
+        if (!lazyRuntimeLocales)
+        {
+            return snapshot;
+        }
+
+        string localesDirectory = Path.Combine(snapshot.DefinitionDirectory, LocalesDirectoryName);
+        CustomWidgetLocaleCatalog locales = CustomWidgetLocaleCatalog.LoadLazyForRuntimeCulture(
+            localesDirectory, activeCultureName);
+        return snapshot with { Locales = locales };
     }
 
     private static bool TryResolveNewerBuiltInBundle(
@@ -623,6 +671,62 @@ public sealed class CustomWidgetDataStore
         StoreChanged?.Invoke(_activeDefinitionPointerPath, _widgetId);
     }
 
+    /// <summary>
+    /// Applies a synchronous manifest-only transformation to the latest complete
+    /// definition while holding both the in-process gate and cross-process lock.
+    /// The callback must be a pure transformation and must not perform I/O or call
+    /// back into this store. Logic and locales are carried forward from that same
+    /// snapshot, and the exact published generation is returned.
+    /// </summary>
+    public async Task<CustomWidgetDefinitionSnapshot> MutateManifestJsonAsync(
+        Func<string, string> mutateManifest,
+        object? origin = null)
+    {
+        ArgumentNullException.ThrowIfNull(mutateManifest);
+
+        CustomWidgetDefinitionSnapshot published;
+        await _gate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            await using FileStream definitionLock = await AcquireDefinitionLockAsync().ConfigureAwait(false);
+            CustomWidgetDefinitionSnapshot current = await ReadDefinitionSnapshotNoLockAsync().ConfigureAwait(false)
+                ?? throw new InvalidOperationException("A custom widget definition must exist before its manifest can be mutated.");
+
+            string nextManifest = mutateManifest(current.ManifestJson);
+            ArgumentException.ThrowIfNullOrWhiteSpace(nextManifest);
+            if (Encoding.UTF8.GetByteCount(nextManifest) > MaxManifestBytes)
+            {
+                throw new InvalidOperationException($"Custom widget manifest exceeds maximum allowed size ({MaxManifestBytes / 1024} KB).");
+            }
+
+            using (JsonDocument document = JsonDocument.Parse(nextManifest))
+            {
+                if (document.RootElement.ValueKind != JsonValueKind.Object)
+                {
+                    throw new InvalidDataException("Custom widget manifest must be a JSON object.");
+                }
+            }
+
+            if (string.Equals(current.ManifestJson, nextManifest, StringComparison.Ordinal))
+            {
+                return current;
+            }
+
+            published = await CommitDefinitionBundleNoLockAsync(
+                nextManifest,
+                current.LogicJs,
+                current.Locales).ConfigureAwait(false);
+        }
+        finally
+        {
+            _gate.Release();
+        }
+
+        StoreMutated?.Invoke(origin, true);
+        StoreChanged?.Invoke(_activeDefinitionPointerPath, _widgetId);
+        return published;
+    }
+
     public async Task<string?> ReadLogicJsOrNullAsync()
     {
         return (await TryReadDefinitionSnapshotAsync().ConfigureAwait(false))?.LogicJs;
@@ -677,7 +781,22 @@ public sealed class CustomWidgetDataStore
         finally { _gate.Release(); }
     }
 
-    public async Task WriteWorkspaceBundleAsync(
+    public Task WriteWorkspaceBundleAsync(
+        string manifestJson,
+        string? logicJs = null,
+        bool updateLogicJs = true,
+        CustomWidgetLocaleCatalog? locales = null,
+        bool updateLocales = true,
+        object? origin = null) =>
+        WriteWorkspaceBundleSnapshotAsync(
+            manifestJson,
+            logicJs,
+            updateLogicJs,
+            locales,
+            updateLocales,
+            origin);
+
+    public async Task<CustomWidgetDefinitionSnapshot> WriteWorkspaceBundleSnapshotAsync(
         string manifestJson,
         string? logicJs = null,
         bool updateLogicJs = true,
@@ -686,6 +805,7 @@ public sealed class CustomWidgetDataStore
         object? origin = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(manifestJson);
+        CustomWidgetDefinitionSnapshot published;
         await _gate.WaitAsync();
         try
         {
@@ -695,7 +815,7 @@ public sealed class CustomWidgetDataStore
             CustomWidgetLocaleCatalog nextLocales = updateLocales
                 ? locales ?? CustomWidgetLocaleCatalog.Empty
                 : current?.Locales ?? CustomWidgetLocaleCatalog.Empty;
-            await CommitDefinitionBundleNoLockAsync(manifestJson, nextLogic, nextLocales).ConfigureAwait(false);
+            published = await CommitDefinitionBundleNoLockAsync(manifestJson, nextLogic, nextLocales).ConfigureAwait(false);
         }
         finally
         {
@@ -704,6 +824,7 @@ public sealed class CustomWidgetDataStore
 
         StoreMutated?.Invoke(origin, true);
         StoreChanged?.Invoke(_activeDefinitionPointerPath, _widgetId);
+        return published;
     }
 
     /// <summary>Reads the active definition as one immutable generation snapshot.</summary>
@@ -736,6 +857,9 @@ public sealed class CustomWidgetDataStore
         try
         {
             await using FileStream definitionLock = await AcquireDefinitionLockAsync().ConfigureAwait(false);
+            // Recover a damaged pointer or migrate the legacy layout before deriving
+            // previous-generation metadata for this publish.
+            _ = await ReadDefinitionSnapshotNoLockAsync().ConfigureAwait(false);
             snapshot = await CommitDefinitionBundleNoLockAsync(
                 manifestJson, logicJs, locales ?? CustomWidgetLocaleCatalog.Empty).ConfigureAwait(false);
         }
@@ -756,15 +880,11 @@ public sealed class CustomWidgetDataStore
         try
         {
             await using FileStream definitionLock = await AcquireDefinitionLockAsync().ConfigureAwait(false);
-            CustomWidgetStorageFileOps.ReplaceTextFileAtomically(
-                _definitionClearMarkerPath,
-                JsonSerializer.Serialize(new
-                {
-                    schemaVersion = 1,
-                    clearedAtUtcTicks = DateTimeOffset.UtcNow.UtcTicks
-                }));
-            CustomWidgetStorageFileOps.DeleteFileIfExists(_activeDefinitionPointerPath);
+            // Keep an atomic tombstone at the pointer path so a stale legacy writer
+            // cannot cause a deleted definition to be migrated back on next read.
+            WriteDefinitionPointerNoLock(new DefinitionPointer(1, string.Empty, null, string.Empty, IsCleared: true));
             CustomWidgetStorageFileOps.DeleteFileIfExists(_previousDefinitionPointerPath);
+            CustomWidgetStorageFileOps.DeleteFileIfExists(_definitionClearMarkerPath);
             CustomWidgetStorageFileOps.DeleteFileIfExists(_legacyManifestPath);
             CustomWidgetStorageFileOps.DeleteFileIfExists(_legacyLogicJsPath);
             if (Directory.Exists(_legacyLocalesDirectory))
@@ -812,46 +932,96 @@ public sealed class CustomWidgetDataStore
         string? activeCultureName = null,
         bool lazyRuntimeLocales = false)
     {
-        if (File.Exists(_definitionClearMarkerPath))
+        DefinitionPointerReadResult activeResult = ReadDefinitionPointerNoLock();
+        if (activeResult.Status == DefinitionPointerReadStatus.Cleared)
         {
             return null;
         }
 
-        DefinitionPointer? pointer = TryReadDefinitionPointerNoLock();
-        if (pointer is null && File.Exists(_legacyManifestPath))
+        if (activeResult.Status == DefinitionPointerReadStatus.UnsupportedSchema)
         {
-            string? legacyManifest = ReadBoundedTextFileOrNullNoLock(_legacyManifestPath, 512 * 1024);
-            if (!string.IsNullOrWhiteSpace(legacyManifest))
-            {
-                string? legacyLogic = ReadBoundedTextFileOrNullNoLock(_legacyLogicJsPath, MaxLogicJsBytes);
-                CustomWidgetLocaleCatalog legacyLocales = CustomWidgetLocaleCatalog.LoadFromDirectory(_legacyLocalesDirectory);
-                _ = await CommitDefinitionBundleNoLockAsync(legacyManifest, legacyLogic, legacyLocales).ConfigureAwait(false);
-                pointer = TryReadDefinitionPointerNoLock();
-            }
+            throw new InvalidDataException("Custom widget definition pointer uses an unsupported schema version.");
         }
 
-        if (pointer is null)
+        if (activeResult.Status == DefinitionPointerReadStatus.Missing && File.Exists(_definitionClearMarkerPath))
         {
+            // Older releases stored the clear state separately. Promote it to the
+            // current atomic pointer protocol before considering legacy migration.
+            DefinitionPointer clearedPointer = new(1, string.Empty, null, string.Empty, IsCleared: true);
+            WriteDefinitionPointerNoLock(clearedPointer);
+            CustomWidgetStorageFileOps.DeleteFileIfExists(_previousDefinitionPointerPath);
+            CustomWidgetStorageFileOps.DeleteFileIfExists(_definitionClearMarkerPath);
             return null;
         }
 
-        if (TryReadGenerationSnapshotNoLock(pointer.CurrentGenerationId, pointer.BundleSha256, activeCultureName, lazyRuntimeLocales, out CustomWidgetDefinitionSnapshot? current))
+        DefinitionPointer? pointer = activeResult.Pointer;
+        if (activeResult.Status == DefinitionPointerReadStatus.Valid && pointer is not null &&
+            TryReadGenerationSnapshotNoLock(pointer.CurrentGenerationId, pointer.BundleSha256, activeCultureName, lazyRuntimeLocales, out CustomWidgetDefinitionSnapshot? current))
         {
             return current;
         }
 
-        if (!string.IsNullOrWhiteSpace(pointer.PreviousGenerationId) &&
-            TryReadGenerationSnapshotNoLock(pointer.PreviousGenerationId!, null, activeCultureName, lazyRuntimeLocales, out CustomWidgetDefinitionSnapshot? previous))
+        DefinitionPointerReadResult previousResult = ReadDefinitionPointerNoLock(_previousDefinitionPointerPath);
+        if (previousResult.Status == DefinitionPointerReadStatus.UnsupportedSchema)
+        {
+            throw new InvalidDataException("Custom widget recovery pointer uses an unsupported schema version.");
+        }
+
+        DefinitionPointer? previousPointer = previousResult.Pointer;
+        if (previousResult.Status == DefinitionPointerReadStatus.Cleared && previousPointer is not null)
+        {
+            WriteDefinitionPointerNoLock(previousPointer);
+            return null;
+        }
+
+        if (previousResult.Status == DefinitionPointerReadStatus.Valid && previousPointer is not null &&
+            TryReadGenerationSnapshotNoLock(previousPointer.CurrentGenerationId, previousPointer.BundleSha256, activeCultureName, lazyRuntimeLocales, out CustomWidgetDefinitionSnapshot? recovered))
+        {
+            WriteDefinitionPointerNoLock(previousPointer);
+            return recovered;
+        }
+
+        if (pointer is not null && !string.IsNullOrWhiteSpace(pointer.PreviousGenerationId) &&
+            TryReadGenerationSnapshotNoLock(pointer.PreviousGenerationId!, null, activeCultureName, lazyRuntimeLocales, out CustomWidgetDefinitionSnapshot? priorGeneration))
         {
             DefinitionPointer repaired = new(
                 SchemaVersion: 1,
-                CurrentGenerationId: previous.GenerationId,
+                CurrentGenerationId: priorGeneration.GenerationId,
                 PreviousGenerationId: null,
-                BundleSha256: previous.BundleSha256);
+                BundleSha256: priorGeneration.BundleSha256);
             WriteDefinitionPointerNoLock(repaired);
-            return previous;
+            return priorGeneration;
         }
 
+        bool hasPointerArtifact = activeResult.Status != DefinitionPointerReadStatus.Missing ||
+                                  previousResult.Status != DefinitionPointerReadStatus.Missing;
+        if (hasPointerArtifact)
+        {
+            // A malformed or damaged pointer is not equivalent to an absent
+            // definition. Preserve the files and fail closed rather than allowing
+            // ReadOrCreate to replace recoverable user data with a default bundle.
+            throw new InvalidDataException("Custom widget definition pointers are invalid and no complete generation could be recovered.");
+        }
+
+        if (File.Exists(_legacyManifestPath))
+        {
+            string? legacyManifest = ReadBoundedTextFileOrNullNoLock(_legacyManifestPath, MaxManifestBytes);
+            if (string.IsNullOrWhiteSpace(legacyManifest))
+            {
+                throw new InvalidDataException("Legacy custom widget manifest is empty or exceeds the supported size limit.");
+            }
+
+            string? legacyLogic = ReadBoundedTextFileOrNullNoLock(_legacyLogicJsPath, MaxLogicJsBytes);
+            if (File.Exists(_legacyLogicJsPath) && legacyLogic is null)
+            {
+                throw new InvalidDataException("Legacy custom widget logic.js is empty or exceeds the supported size limit.");
+            }
+
+            CustomWidgetLocaleCatalog legacyLocales = CustomWidgetLocaleCatalog.LoadFromDirectory(_legacyLocalesDirectory);
+            CustomWidgetDefinitionSnapshot migrated = await CommitDefinitionBundleNoLockAsync(
+                legacyManifest, legacyLogic, legacyLocales).ConfigureAwait(false);
+            return WithRuntimeLocales(migrated, activeCultureName, lazyRuntimeLocales);
+        }
         return null;
     }
 
@@ -875,7 +1045,7 @@ public sealed class CustomWidgetDataStore
         }
 
         string manifestPath = Path.Combine(generationDirectory, ManifestFileName);
-        string? manifestJson = ReadBoundedTextFileOrNullNoLock(manifestPath, 512 * 1024);
+        string? manifestJson = ReadBoundedTextFileOrNullNoLock(manifestPath, MaxManifestBytes);
         if (string.IsNullOrWhiteSpace(manifestJson))
         {
             return false;
@@ -915,54 +1085,111 @@ public sealed class CustomWidgetDataStore
         return true;
     }
 
-    private DefinitionPointer? TryReadDefinitionPointerNoLock()
+    private DefinitionPointerReadResult ReadDefinitionPointerNoLock(string? pointerPath = null)
     {
-        string? raw = ReadBoundedTextFileOrNullNoLock(_activeDefinitionPointerPath, 16 * 1024);
+        string resolvedPath = pointerPath ?? _activeDefinitionPointerPath;
+        string? raw = ReadBoundedTextFileOrNullNoLock(resolvedPath, 16 * 1024);
         if (string.IsNullOrWhiteSpace(raw))
         {
-            return null;
+            return File.Exists(resolvedPath)
+                ? new DefinitionPointerReadResult(DefinitionPointerReadStatus.Invalid)
+                : new DefinitionPointerReadResult(DefinitionPointerReadStatus.Missing);
         }
 
         try
         {
             using JsonDocument doc = JsonDocument.Parse(raw);
             JsonElement root = doc.RootElement;
-            if (root.ValueKind != JsonValueKind.Object ||
-                !root.TryGetProperty("currentGenerationId", out JsonElement currentEl) ||
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                return new DefinitionPointerReadResult(DefinitionPointerReadStatus.Invalid);
+            }
+
+            if (!root.TryGetProperty("schemaVersion", out JsonElement schemaEl) ||
+                schemaEl.ValueKind != JsonValueKind.Number ||
+                !schemaEl.TryGetInt32(out int schemaVersion))
+            {
+                return new DefinitionPointerReadResult(DefinitionPointerReadStatus.Invalid);
+            }
+
+            if (schemaVersion != 1)
+            {
+                return new DefinitionPointerReadResult(DefinitionPointerReadStatus.UnsupportedSchema);
+            }
+
+            bool hasCleared = root.TryGetProperty("isCleared", out JsonElement clearedEl);
+            if (hasCleared && clearedEl.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+            {
+                return new DefinitionPointerReadResult(DefinitionPointerReadStatus.Invalid);
+            }
+
+            if (hasCleared && clearedEl.ValueKind == JsonValueKind.True)
+            {
+                if (!root.TryGetProperty("currentGenerationId", out JsonElement clearedCurrentEl) ||
+                    clearedCurrentEl.ValueKind != JsonValueKind.String ||
+                    !string.IsNullOrEmpty(clearedCurrentEl.GetString()) ||
+                    !root.TryGetProperty("previousGenerationId", out JsonElement clearedPreviousEl) ||
+                    clearedPreviousEl.ValueKind != JsonValueKind.Null ||
+                    !root.TryGetProperty("bundleSha256", out JsonElement clearedHashEl) ||
+                    clearedHashEl.ValueKind != JsonValueKind.String ||
+                    !string.IsNullOrEmpty(clearedHashEl.GetString()))
+                {
+                    return new DefinitionPointerReadResult(DefinitionPointerReadStatus.Invalid);
+                }
+
+                return new DefinitionPointerReadResult(
+                    DefinitionPointerReadStatus.Cleared,
+                    new DefinitionPointer(1, string.Empty, null, string.Empty, IsCleared: true));
+            }
+
+            if (!root.TryGetProperty("currentGenerationId", out JsonElement currentEl) ||
                 currentEl.ValueKind != JsonValueKind.String)
             {
-                return null;
+                return new DefinitionPointerReadResult(DefinitionPointerReadStatus.Invalid);
             }
 
             string current = currentEl.GetString() ?? string.Empty;
             if (!TryNormalizeGenerationId(current, out string normalizedCurrent))
             {
-                return null;
+                return new DefinitionPointerReadResult(DefinitionPointerReadStatus.Invalid);
             }
 
-            string? previous = root.TryGetProperty("previousGenerationId", out JsonElement previousEl) &&
-                               previousEl.ValueKind == JsonValueKind.String
-                ? previousEl.GetString()
-                : null;
+            if (!root.TryGetProperty("previousGenerationId", out JsonElement previousEl) ||
+                previousEl.ValueKind is not (JsonValueKind.String or JsonValueKind.Null))
+            {
+                return new DefinitionPointerReadResult(DefinitionPointerReadStatus.Invalid);
+            }
+
+            string? previous = previousEl.ValueKind == JsonValueKind.String ? previousEl.GetString() : null;
             if (!string.IsNullOrWhiteSpace(previous) &&
                 !TryNormalizeGenerationId(previous, out string normalizedPrevious))
             {
-                previous = null;
+                return new DefinitionPointerReadResult(DefinitionPointerReadStatus.Invalid);
             }
             else if (!string.IsNullOrWhiteSpace(previous))
             {
                 previous = normalizedPrevious;
             }
 
-            string hash = root.TryGetProperty("bundleSha256", out JsonElement hashEl) &&
-                          hashEl.ValueKind == JsonValueKind.String
-                ? hashEl.GetString() ?? string.Empty
-                : string.Empty;
-            return new DefinitionPointer(1, normalizedCurrent, previous, hash);
+            if (!root.TryGetProperty("bundleSha256", out JsonElement hashEl) ||
+                hashEl.ValueKind != JsonValueKind.String)
+            {
+                return new DefinitionPointerReadResult(DefinitionPointerReadStatus.Invalid);
+            }
+
+            string hash = hashEl.GetString() ?? string.Empty;
+            if (hash.Length != 64 || hash.Any(static ch => ch is not (>= '0' and <= '9') and not (>= 'a' and <= 'f') and not (>= 'A' and <= 'F')))
+            {
+                return new DefinitionPointerReadResult(DefinitionPointerReadStatus.Invalid);
+            }
+
+            return new DefinitionPointerReadResult(
+                DefinitionPointerReadStatus.Valid,
+                new DefinitionPointer(1, normalizedCurrent, previous, hash));
         }
         catch
         {
-            return null;
+            return new DefinitionPointerReadResult(DefinitionPointerReadStatus.Invalid);
         }
     }
 
@@ -971,9 +1198,9 @@ public sealed class CustomWidgetDataStore
         string? logicJs,
         CustomWidgetLocaleCatalog locales)
     {
-        if (Encoding.UTF8.GetByteCount(manifestJson) > 512 * 1024)
+        if (Encoding.UTF8.GetByteCount(manifestJson) > MaxManifestBytes)
         {
-            throw new InvalidOperationException("Custom widget manifest exceeds maximum allowed size (512 KB).");
+            throw new InvalidOperationException($"Custom widget manifest exceeds maximum allowed size ({MaxManifestBytes / 1024} KB).");
         }
 
         if (logicJs is not null && Encoding.UTF8.GetByteCount(logicJs) > MaxLogicJsBytes)
@@ -1005,18 +1232,37 @@ public sealed class CustomWidgetDataStore
             string bundleSha256 = ComputeDefinitionBundleHashNoLock(pendingDirectory);
             Directory.Move(pendingDirectory, generationDirectory);
 
-            DefinitionPointer? oldPointer = TryReadDefinitionPointerNoLock();
-            string? previousGeneration = oldPointer?.CurrentGenerationId;
-            var pointer = new DefinitionPointer(1, generationId, previousGeneration, bundleSha256);
-            CustomWidgetStorageFileOps.DeleteFileIfExists(_definitionClearMarkerPath);
-            WriteDefinitionPointerNoLock(pointer);
-
+            // Validate the complete immutable bundle before publishing any pointer.
+            // If the read-back fails, only an orphan generation remains and the
+            // currently active definition is untouched.
             if (!TryReadGenerationSnapshotNoLock(generationId, bundleSha256, null, false, out CustomWidgetDefinitionSnapshot? snapshot) ||
                 snapshot is null)
             {
-                throw new InvalidDataException("Published custom widget definition could not be re-read.");
+                throw new InvalidDataException("Staged custom widget definition could not be verified before publication.");
             }
 
+            DefinitionPointerReadResult oldPointerResult = ReadDefinitionPointerNoLock();
+            if (oldPointerResult.Status is DefinitionPointerReadStatus.Invalid or DefinitionPointerReadStatus.UnsupportedSchema)
+            {
+                throw new InvalidDataException("Cannot publish a custom widget definition while its active pointer is invalid or uses an unsupported schema.");
+            }
+
+            DefinitionPointer? oldPointer = oldPointerResult.Pointer;
+            string? previousGeneration = oldPointer is { IsCleared: false } ? oldPointer.CurrentGenerationId : null;
+            var pointer = new DefinitionPointer(1, generationId, previousGeneration, bundleSha256);
+            if (oldPointer is { IsCleared: false })
+            {
+                WriteDefinitionPointerNoLock(oldPointer, _previousDefinitionPointerPath);
+            }
+            else if (oldPointerResult.Status == DefinitionPointerReadStatus.Cleared)
+            {
+                // A clear tombstone intentionally severs history. Do not allow a
+                // stale previous pointer left by an interrupted clear to resurrect
+                // the deleted generation if this newly published one is damaged.
+                CustomWidgetStorageFileOps.DeleteFileIfExists(_previousDefinitionPointerPath);
+            }
+            CustomWidgetStorageFileOps.DeleteFileIfExists(_definitionClearMarkerPath);
+            WriteDefinitionPointerNoLock(pointer);
             return snapshot;
         }
         catch
@@ -1029,14 +1275,32 @@ public sealed class CustomWidgetDataStore
         }
     }
 
-    private void WriteDefinitionPointerNoLock(DefinitionPointer pointer)
+    private void WriteDefinitionPointerNoLock(DefinitionPointer pointer, string? pointerPath = null)
     {
-        string raw = JsonSerializer.Serialize(pointer, new JsonSerializerOptions
+        var buffer = new ArrayBufferWriter<byte>();
+        using (var writer = new Utf8JsonWriter(buffer, new JsonWriterOptions
         {
-            WriteIndented = true,
-            PropertyNamingPolicy = JsonNamingPolicy.CamelCase
-        });
-        CustomWidgetStorageFileOps.ReplaceTextFileAtomically(_activeDefinitionPointerPath, raw);
+            Indented = true
+        }))
+        {
+            writer.WriteStartObject();
+            writer.WriteNumber("schemaVersion", pointer.SchemaVersion);
+            writer.WriteString("currentGenerationId", pointer.CurrentGenerationId);
+            if (pointer.PreviousGenerationId is null)
+            {
+                writer.WriteNull("previousGenerationId");
+            }
+            else
+            {
+                writer.WriteString("previousGenerationId", pointer.PreviousGenerationId);
+            }
+            writer.WriteString("bundleSha256", pointer.BundleSha256);
+            writer.WriteBoolean("isCleared", pointer.IsCleared);
+            writer.WriteEndObject();
+        }
+
+        string raw = Encoding.UTF8.GetString(buffer.WrittenSpan);
+        CustomWidgetStorageFileOps.ReplaceTextFileAtomically(pointerPath ?? _activeDefinitionPointerPath, raw);
     }
 
     private string ComputeDefinitionBundleHashNoLock(string generationDirectory)
@@ -1070,29 +1334,84 @@ public sealed class CustomWidgetDataStore
 
     private DefinitionPaths ResolveDefinitionPaths()
     {
-        if (File.Exists(_definitionClearMarkerPath))
+        DefinitionPointerReadResult activeResult = ReadDefinitionPointerNoLock();
+        if (activeResult.Status == DefinitionPointerReadStatus.Cleared)
         {
-            string clearedDirectory = Path.Combine(_definitionsDirectory, ".cleared");
-            return new DefinitionPaths(
-                Path.Combine(clearedDirectory, ManifestFileName),
-                Path.Combine(clearedDirectory, LogicScriptFileName),
-                Path.Combine(clearedDirectory, LocalesDirectoryName));
+            return ResolveDefinitionPathsInDirectory(".cleared");
         }
 
-        DefinitionPointer? pointer = TryReadDefinitionPointerNoLock();
-        if (pointer is not null && TryNormalizeGenerationId(pointer.CurrentGenerationId, out string generationId))
+        if (activeResult.Status == DefinitionPointerReadStatus.Valid && activeResult.Pointer is not null)
         {
-            string generationDirectory = Path.Combine(_definitionsDirectory, generationId);
-            if (Directory.Exists(generationDirectory) && IsInsideWidgetDirectory(generationDirectory))
+            DefinitionPaths? activePaths = TryResolveDefinitionPathsForPointer(activeResult.Pointer);
+            if (activePaths is not null)
             {
-                return new DefinitionPaths(
-                    Path.Combine(generationDirectory, ManifestFileName),
-                    Path.Combine(generationDirectory, LogicScriptFileName),
-                    Path.Combine(generationDirectory, LocalesDirectoryName));
+                return activePaths.Value;
             }
         }
 
-        return new DefinitionPaths(_legacyManifestPath, _legacyLogicJsPath, _legacyLocalesDirectory);
+        if ((activeResult.Status is DefinitionPointerReadStatus.Missing or DefinitionPointerReadStatus.Invalid) ||
+            (activeResult.Status == DefinitionPointerReadStatus.Valid && activeResult.Pointer is not null &&
+             TryResolveDefinitionPathsForPointer(activeResult.Pointer) is null))
+        {
+            if (activeResult.Status == DefinitionPointerReadStatus.Missing &&
+                File.Exists(_definitionClearMarkerPath))
+            {
+                return ResolveDefinitionPathsInDirectory(".cleared");
+            }
+
+            DefinitionPointerReadResult previousResult = ReadDefinitionPointerNoLock(_previousDefinitionPointerPath);
+            if (previousResult.Status == DefinitionPointerReadStatus.Cleared)
+            {
+                return ResolveDefinitionPathsInDirectory(".cleared");
+            }
+
+            if (previousResult.Status == DefinitionPointerReadStatus.Valid && previousResult.Pointer is not null)
+            {
+                DefinitionPaths? previousPaths = TryResolveDefinitionPathsForPointer(previousResult.Pointer);
+                if (previousPaths is not null)
+                {
+                    return previousPaths.Value;
+                }
+            }
+
+            if (previousResult.Status == DefinitionPointerReadStatus.Missing)
+            {
+                return new DefinitionPaths(_legacyManifestPath, _legacyLogicJsPath, _legacyLocalesDirectory);
+            }
+        }
+
+        // Do not expose stale legacy flat files when a pointer artifact exists but
+        // cannot be trusted or resolved. Legacy path APIs remain available only
+        // for stores that have not yet migrated to pointer-based storage.
+        return ResolveDefinitionPathsInDirectory(".unresolved");
+    }
+
+    private DefinitionPaths? TryResolveDefinitionPathsForPointer(DefinitionPointer pointer)
+    {
+        if (!TryNormalizeGenerationId(pointer.CurrentGenerationId, out string generationId))
+        {
+            return null;
+        }
+
+        string generationDirectory = Path.Combine(_definitionsDirectory, generationId);
+        if (!Directory.Exists(generationDirectory) || !IsInsideWidgetDirectory(generationDirectory))
+        {
+            return null;
+        }
+
+        return new DefinitionPaths(
+            Path.Combine(generationDirectory, ManifestFileName),
+            Path.Combine(generationDirectory, LogicScriptFileName),
+            Path.Combine(generationDirectory, LocalesDirectoryName));
+    }
+
+    private DefinitionPaths ResolveDefinitionPathsInDirectory(string directoryName)
+    {
+        string directory = Path.Combine(_definitionsDirectory, directoryName);
+        return new DefinitionPaths(
+            Path.Combine(directory, ManifestFileName),
+            Path.Combine(directory, LogicScriptFileName),
+            Path.Combine(directory, LocalesDirectoryName));
     }
 
     private static string? ReadBoundedTextFileOrNullNoLock(string filePath, int maxBytes)

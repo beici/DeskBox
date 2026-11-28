@@ -349,13 +349,13 @@ public static partial class CustomWidgetPackageService
         ArgumentException.ThrowIfNullOrWhiteSpace(destinationPath);
 
         CustomWidgetDataStore store = CustomWidgetDataStore.ForWidget(widgetId);
-        string rawManifestJson = await store.ReadOrCreateManifestJsonAsync();
-        string? rawLogicJs = await store.ReadLogicJsOrNullAsync();
-        CustomWidgetLocaleCatalog? locales = await store.ReadLocaleCatalogAsync();
+        CustomWidgetDefinitionSnapshot definition =
+            await store.ReadOrCreateDefinitionSnapshotAsync().ConfigureAwait(false)
+            ?? throw new InvalidOperationException($"Custom widget '{widgetId}' has no definition to export.");
         return await ExportSharePackageFromBundleAsync(
-            rawManifestJson,
-            rawLogicJs,
-            locales,
+            definition.ManifestJson,
+            definition.LogicJs,
+            definition.Locales,
             destinationPath,
             sanitizeForSharing);
     }

@@ -484,7 +484,10 @@ internal sealed class CustomWidgetPreviewAndReloadCoordinator : IDisposable
 
         try
         {
-            string? existingJson = await _vm.Store.TryReadExistingManifestJsonAsync().ConfigureAwait(false);
+            CustomWidgetDefinitionSnapshot? definition = await _vm.Store
+                .ReadDefinitionSnapshotAsync()
+                .ConfigureAwait(false);
+            string? existingJson = definition?.ManifestJson;
             if (_vm.IsDisposedInternal ||
                 string.IsNullOrWhiteSpace(existingJson) ||
                 !CustomWidgetManifestMetadataStamper.ShouldAllowAutomaticOfficialUpgrade(existingJson) ||
@@ -704,20 +707,19 @@ internal sealed class CustomWidgetPreviewAndReloadCoordinator : IDisposable
                 return;
             }
 
+            CustomWidgetDefinitionSnapshot? definition = _vm.Store
+                .ReadDefinitionSnapshotAsync(_vm.ActiveCultureName, lazyRuntimeLocales: true)
+                .GetAwaiter()
+                .GetResult();
             if (!_vm.IsPreviewOnlyInternal)
             {
-                _vm.LoadedLocalesInternal = _vm.Store.ReadLazyRuntimeLocales(_vm.ActiveCultureName);
+                _vm.LoadedLocalesInternal = definition?.Locales ?? CustomWidgetLocaleCatalog.Empty;
                 _vm.ManifestInternal = _vm.ManifestInternal.WithLocales(_vm.LoadedLocalesInternal);
             }
-            else if (!string.IsNullOrWhiteSpace(_vm.Store.LocalesDirectoryPath) &&
-                     Directory.Exists(_vm.Store.LocalesDirectoryPath))
+            else if (definition?.Locales is { HasAnyLocale: true } reloadedLocales)
             {
-                CustomWidgetLocaleCatalog reloadedLocales = _vm.Store.ReadLazyRuntimeLocales(_vm.ActiveCultureName);
-                if (reloadedLocales.HasAnyLocale)
-                {
-                    _vm.LoadedLocalesInternal = reloadedLocales;
-                    _vm.ManifestInternal = _vm.ManifestInternal.WithLocales(reloadedLocales);
-                }
+                _vm.LoadedLocalesInternal = reloadedLocales;
+                _vm.ManifestInternal = _vm.ManifestInternal.WithLocales(reloadedLocales);
             }
 
             TrySyncAutoLocalizedTitle(notifyIdentityChange: true);

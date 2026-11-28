@@ -519,53 +519,18 @@ internal static class StudioManifestInspector
         }
     }
 
-    internal static string? TryReadWidgetManifest(string widgetId, Action<string>? log = null)
+    internal static CustomWidgetDefinitionSnapshot? TryReadWidgetDefinitionSnapshot(
+        string widgetId,
+        Action<string>? log = null)
     {
         try
         {
             CustomWidgetDataStore store = CustomWidgetDataStore.ForWidget(widgetId);
-            return File.Exists(store.ManifestPath)
-                ? File.ReadAllText(store.ManifestPath, Encoding.UTF8)
-                : null;
+            return store.ReadDefinitionSnapshotAsync().GetAwaiter().GetResult();
         }
         catch (Exception ex)
         {
-            log?.Invoke($"[CustomWidgetStudio] Read manifest failed: {ex.Message}");
-            return null;
-        }
-    }
-
-    internal static string? TryReadWidgetLogicJs(string widgetId, Action<string>? log = null)
-    {
-        try
-        {
-            CustomWidgetDataStore store = CustomWidgetDataStore.ForWidget(widgetId);
-            if (!File.Exists(store.LogicScriptPath))
-            {
-                return null;
-            }
-
-            string text = File.ReadAllText(store.LogicScriptPath, Encoding.UTF8);
-            return string.IsNullOrWhiteSpace(text) ? null : text;
-        }
-        catch (Exception ex)
-        {
-            log?.Invoke($"[CustomWidgetStudio] Read logic.js failed: {ex.Message}");
-            return null;
-        }
-    }
-
-    internal static CustomWidgetLocaleCatalog? TryReadWidgetLocales(string widgetId, Action<string>? log = null)
-    {
-        try
-        {
-            CustomWidgetDataStore store = CustomWidgetDataStore.ForWidget(widgetId);
-            CustomWidgetLocaleCatalog catalog = store.ReadLocaleCatalog();
-            return catalog.HasAnyLocale ? catalog : null;
-        }
-        catch (Exception ex)
-        {
-            log?.Invoke($"[CustomWidgetStudio] Read locales failed: {ex.Message}");
+            log?.Invoke($"[CustomWidgetStudio] Read definition failed: {ex.Message}");
             return null;
         }
     }
