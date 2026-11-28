@@ -167,7 +167,6 @@ public abstract class WidgetContentAdapterBase : IWidgetContent, IDisposable
         !_isDisposed &&
         _view is not null &&
         this is not IWidgetGroupContentCacheable { HasActiveOutboundDrag: true };
-    }
 
     /// <summary>
     /// Raised immediately before the leaf view factory runs so adapters can
